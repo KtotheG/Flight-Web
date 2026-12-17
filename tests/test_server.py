@@ -110,6 +110,93 @@ class ServerTests(unittest.TestCase):
         status, _, body = self.get("/../server.py")
         self.assertNotIn(b"def make_server", body)
 
+    def test_errors_are_sanitized(self):
+        orig = server.fetch
+
+        def explode(url, ttl=0, data=None, headers=None, max_bytes=0):
+            raise RuntimeError("SECRET_TOKEN traceback /opt/server.py line 12")
+
+        server.fetch = explode
+        try:
+            status, _, body = self.get("/api/rainviewer")
+        finally:
+            server.fetch = orig
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body), {"error": "internal error"})
+        self.assertNotIn(b"SECRET_TOKEN", body)
+        self.assertNotIn(b"Traceback", body)
+        self.assertNotIn(b"server.py", body)
+
+        def upstream(url, ttl=0, data=None, headers=None, max_bytes=0):
+            raise server.Bad("upstream unavailable", 502, "upstream HTTP 503 from https://internal.example/secret")
+
+        server.fetch = upstream
+        try:
+            status, _, body = self.get("/api/rainviewer")
+        finally:
+            server.fetch = orig
+        self.assertEqual(status, 502)
+        self.assertEqual(json.loads(body), {"error": "upstream unavailable"})
+        self.assertNotIn(b"internal.example", body)
+        self.assertNotIn(b"503", body)
+        self.assertNotIn(b"secret", body)
+
+    def test_strict_query_validation(self):
+        app_wx = ("/api/weather?latitude=32.100,32.200&longitude=-110.900,-110.800"
+                  "&current=temperature_2m,wind_speed_10m,wind_direction_10m,cloud_cover,precipitation"
+                  "&temperature_unit=fahrenheit&wind_speed_unit=kn")
+        self.calls.clear()
+        self.assertEqual(self.get(app_wx)[0], 200)
+        self.assertTrue(any("temperature_unit=fahrenheit" in u and "wind_speed_unit=kn" in u for u in self.calls))
+        for path in ("/api/adsb?lat=0&lon=0&dist=10&extra=1",
+                     "/api/aircraft?lat=0&lon=0&dist=10&x=1",
+                     "/api/adsb?lat=0&lon=0&dist=10.5",
+                     "/api/weather?latitude=32&longitude=-110&bogus=1",
+                     "/api/weather?latitude=91&longitude=0",
+                     "/api/weather?latitude=1,2&longitude=1",
+                     "/api/weather?latitude=1&longitude=1&temperature_unit=kelvin",
+                     "/api/weather?latitude=1&longitude=1&current=../etc",
+                     "/api/metar?bbox=1,2,3,4&x=1",
+                     "/api/metar?bbox=0,-181,1,0",
+                     "/api/metar?bbox=1e2,0,2,1",
+                     "/api/geocode?q=tucson&x=1",
+                     "/api/weather-report?type=metar&ids=KTUS&x=1",
+                     "/api/weather-report?type=metar&ids=KTU",
+                     "/api/rainviewer?x=1",
+                     "/tiles/eox/2/1/1.jpg?x=1"):
+            status, _, body = self.get(path)
+            self.assertEqual(status, 400, path)
+            err = json.loads(body)["error"]
+            self.assertNotIn("\n", err)
+            self.assertNotIn("Traceback", err)
+            self.assertNotIn("Exception", err)
+
+    def test_rate_limit(self):
+        server._buckets.clear()
+        old = server.API_LIMIT
+        server.API_LIMIT = 3
+        try:
+            for _ in range(3):
+                self.assertEqual(self.get("/api/rainviewer")[0], 200)
+            status, _, body = self.get("/api/rainviewer")
+            self.assertEqual(status, 429)
+            self.assertEqual(json.loads(body), {"error": "too many requests"})
+            self.assertNotIn(b"Traceback", body)
+            self.assertEqual(self.get("/")[0], 200)
+            self.assertEqual(self.get("/healthz")[0], 200)
+        finally:
+            server.API_LIMIT = old
+            server._buckets.clear()
+        old_cap = server.MAX_INFLIGHT
+        server.MAX_INFLIGHT = 0
+        try:
+            with self.assertRaises(server.Bad) as caught:
+                self.orig_fetch("https://example.invalid/nope")
+            self.assertEqual(caught.exception.status, 429)
+            self.assertNotIn("example.invalid", str(caught.exception))
+        finally:
+            server.MAX_INFLIGHT = old_cap
+
     def test_js_syntax(self):
         node = shutil.which("node")
         if not node:

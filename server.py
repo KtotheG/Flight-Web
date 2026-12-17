@@ -24,6 +24,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,27 +35,110 @@ WEB_ROOT = os.path.join(HERE, "web")
 USER_AGENT = "Flight-Web/1.0 (personal Airspace Personal PWA; github.com/KtotheG/Flight-Web)"
 TIMEOUT = 20
 MAX_BYTES = 8 * 1024 * 1024
+# One iPad panning the map stays under these. Enough to stop an open proxy loop.
+API_LIMIT = 90
+TILE_LIMIT = 600
+RATE_WINDOW = 10.0
+MAX_INFLIGHT = 24
+_NUM = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 
 _cache = {}
 _cache_lock = threading.Lock()
 _nominatim_lock = threading.Lock()
 _nominatim_last = [0.0]
+_buckets = {}
+_bucket_lock = threading.Lock()
+_inflight = 0
+_inflight_lock = threading.Lock()
 
 
 class Bad(Exception):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, detail=None):
         super().__init__(message)
         self.status = status
+        self.detail = detail or message
+
+
+def _log(detail):
+    sys.stderr.write("flight-web: %s\n" % detail)
+    sys.stderr.flush()
+
+
+def _only(params, allowed):
+    if any(k not in allowed for k in params):
+        raise Bad("unexpected parameter")
+    for vals in params.values():
+        if len(vals) != 1:
+            raise Bad("unexpected parameter")
+
+
+def _client_ip(handler):
+    """Visitor address. Behind a proxy, the last X-Forwarded-For hop is the one the proxy added."""
+    peer = handler.client_address[0] if handler.client_address else ""
+    xff = handler.headers.get("X-Forwarded-For", "")
+    if xff:
+        last = xff.split(",")[-1].strip()
+        if re.fullmatch(r"[0-9A-Fa-f:.]+", last) and len(last) <= 64:
+            return last
+    return peer or "unknown"
+
+
+def _allow(ip, kind):
+    limit = TILE_LIMIT if kind == "tile" else API_LIMIT
+    now = time.time()
+    with _bucket_lock:
+        bucket = _buckets.get((ip, kind))
+        if not bucket or now - bucket[0] >= RATE_WINDOW:
+            bucket = [now, 0]
+            _buckets[(ip, kind)] = bucket
+        bucket[1] += 1
+        if len(_buckets) > 4000:
+            _buckets.clear()
+            _buckets[(ip, kind)] = bucket
+        return bucket[1] <= limit
 
 
 def _num(params, name, lo, hi):
     try:
-        v = float(params[name][0])
-    except (KeyError, ValueError, IndexError):
+        raw = params[name][0]
+    except (KeyError, IndexError):
         raise Bad("missing or invalid " + name)
+    if not _NUM.fullmatch(raw):
+        raise Bad("missing or invalid " + name)
+    v = float(raw)
     if not math.isfinite(v) or v < lo or v > hi:
         raise Bad(name + " out of range")
     return v
+
+
+def _coord_list(raw, limit):
+    parts = raw.split(",")
+    if not parts or len(parts) > 110:
+        raise Bad("too many points" if len(parts) > 110 else "invalid coordinate")
+    out = []
+    for part in parts:
+        if not _NUM.fullmatch(part):
+            raise Bad("invalid coordinate")
+        f = float(part)
+        if not math.isfinite(f) or abs(f) > limit:
+            raise Bad("coordinate out of range")
+        out.append(f)
+    return out
+
+
+def _acquire():
+    global _inflight
+    with _inflight_lock:
+        if _inflight >= MAX_INFLIGHT:
+            return False
+        _inflight += 1
+        return True
+
+
+def _release():
+    global _inflight
+    with _inflight_lock:
+        _inflight -= 1
 
 
 def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES):
@@ -66,6 +150,8 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES):
             hit = _cache.get(key)
             if hit and hit[0] > now:
                 return hit[1]
+    if not _acquire():
+        raise Bad("too many requests", 429, "inflight cap")
     h = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     if headers:
         h.update(headers)
@@ -74,15 +160,17 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES):
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             body = resp.read(max_bytes + 1)
             if len(body) > max_bytes:
-                raise Bad("upstream response too large", 502)
+                raise Bad("upstream unavailable", 502, "upstream response too large")
             result = (resp.status, resp.headers.get("Content-Type", "application/octet-stream"), body)
     except urllib.error.HTTPError as e:
         if e.code == 204:
             result = (204, "application/json", b"")
         else:
-            raise Bad("upstream HTTP %d" % e.code, 502)
-    except (urllib.error.URLError, OSError) as e:
-        raise Bad("upstream unreachable: %s" % getattr(e, "reason", e), 502)
+            raise Bad("upstream unavailable", 502, "upstream HTTP %d" % e.code)
+    except (urllib.error.URLError, OSError):
+        raise Bad("upstream unavailable", 502, "upstream unreachable")
+    finally:
+        _release()
     if ttl and result[0] == 200:
         with _cache_lock:
             if len(_cache) > 3000:
@@ -93,19 +181,26 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES):
 
 # ---------------------------------------------------------------- API routes
 def api_adsb(p):
+    _only(p, {"lat", "lon", "dist"})
     lat, lon = _num(p, "lat", -90, 90), _num(p, "lon", -180, 180)
-    dist = int(_num(p, "dist", 1, 250))
+    dist_raw = p["dist"][0]
+    if not re.fullmatch(r"\d{1,3}", dist_raw):
+        raise Bad("missing or invalid dist")
+    dist = int(dist_raw)
+    if dist < 1 or dist > 250:
+        raise Bad("dist out of range")
     return fetch("https://api.adsb.lol/v2/lat/%.4f/lon/%.4f/dist/%d" % (lat, lon, dist), ttl=3)
 
 
 def api_metar(p):
+    _only(p, {"bbox"})
     try:
-        parts = [float(x) for x in p["bbox"][0].split(",")]
-    except (KeyError, ValueError, IndexError):
+        raw = p["bbox"][0].split(",")
+    except (KeyError, IndexError):
         raise Bad("bbox must be south,west,north,east")
-    if len(parts) != 4 or not all(math.isfinite(x) for x in parts):
+    if len(raw) != 4 or any(not _NUM.fullmatch(x) for x in raw):
         raise Bad("bbox must be south,west,north,east")
-    s, w, n, e = parts
+    s, w, n, e = (float(x) for x in raw)
     if not (-90 <= s < n <= 90 and -180 <= w <= 180 and -180 <= e <= 180):
         raise Bad("bbox out of range")
     url = "https://aviationweather.gov/api/data/metar?bbox=%.3f,%.3f,%.3f,%.3f&format=json" % (s, w, n, e)
@@ -114,34 +209,68 @@ def api_metar(p):
 
 _WX_KEYS = {"latitude", "longitude", "current", "hourly", "temperature_unit", "wind_speed_unit",
             "precipitation_unit", "timezone", "forecast_days", "past_days"}
+_WX_ENUM = {
+    "temperature_unit": {"celsius", "fahrenheit"},
+    "wind_speed_unit": {"kmh", "ms", "mph", "kn"},
+    "precipitation_unit": {"mm", "inch"},
+}
+_WX_VAR = re.compile(r"[a-z0-9_]{1,48}")
+_TZ = re.compile(r"[A-Za-z0-9+\-]{1,32}(?:/[A-Za-z0-9+\-_]{1,32}){0,2}")
+
+
+def _wx_vars(raw, name):
+    parts = raw.split(",")
+    if not 1 <= len(parts) <= 16 or any(not _WX_VAR.fullmatch(part) for part in parts):
+        raise Bad("invalid " + name)
+    return ",".join(parts)
 
 
 def api_weather(p):
-    q = {k: v[0] for k, v in p.items() if k in _WX_KEYS}
-    if "latitude" not in q or "longitude" not in q:
+    _only(p, _WX_KEYS)
+    if "latitude" not in p or "longitude" not in p:
         raise Bad("latitude and longitude required")
-    for k, lim in (("latitude", 90), ("longitude", 180)):
-        vals = q[k].split(",")
-        if len(vals) > 110:
-            raise Bad("too many points")
-        for v in vals:
-            try:
-                f = float(v)
-            except ValueError:
-                raise Bad("invalid " + k)
-            if not math.isfinite(f) or abs(f) > lim:
-                raise Bad(k + " out of range")
+    lats = _coord_list(p["latitude"][0], 90)
+    lons = _coord_list(p["longitude"][0], 180)
+    if len(lats) != len(lons):
+        raise Bad("latitude and longitude count mismatch")
+    q = {"latitude": ",".join("%.4f" % v for v in lats), "longitude": ",".join("%.4f" % v for v in lons)}
+    for name in ("current", "hourly"):
+        if name in p:
+            q[name] = _wx_vars(p[name][0], name)
+    for name, allowed in _WX_ENUM.items():
+        if name in p:
+            if p[name][0] not in allowed:
+                raise Bad("invalid " + name)
+            q[name] = p[name][0]
+    if "timezone" in p:
+        if not _TZ.fullmatch(p["timezone"][0]):
+            raise Bad("invalid timezone")
+        q["timezone"] = p["timezone"][0]
+    if "forecast_days" in p:
+        raw = p["forecast_days"][0]
+        if not re.fullmatch(r"\d{1,2}", raw) or not 1 <= int(raw) <= 16:
+            raise Bad("invalid forecast_days")
+        q["forecast_days"] = raw
+    if "past_days" in p:
+        raw = p["past_days"][0]
+        if not re.fullmatch(r"\d{1,2}", raw) or not 0 <= int(raw) <= 92:
+            raise Bad("invalid past_days")
+        q["past_days"] = raw
     return fetch("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(q), ttl=300)
 
 
 def _station(p):
-    ids = (p.get("ids") or [""])[0].upper()
+    try:
+        ids = p["ids"][0].upper()
+    except (KeyError, IndexError):
+        raise Bad("ids must be a 4-character station code")
     if not re.fullmatch(r"[A-Z0-9]{4}", ids):
         raise Bad("ids must be a 4-character station code")
     return ids
 
 
 def api_report(p):
+    _only(p, {"type", "ids"})
     kind = (p.get("type") or ["metar"])[0].lower()
     ids = _station(p)
     if kind in ("metar", "taf"):
@@ -176,12 +305,14 @@ def api_report(p):
 
 
 def api_rainviewer(p):
+    _only(p, set())
     return fetch("https://api.rainviewer.com/public/weather-maps.json", ttl=120)
 
 
 def api_geocode(p):
+    _only(p, {"q"})
     q = (p.get("q") or [""])[0].strip()
-    if not q or len(q) > 120:
+    if not q or len(q) > 120 or any(ord(ch) < 32 or ch in "<>{}\\|`^" for ch in q):
         raise Bad("q required (max 120 chars)")
     try:
         with _nominatim_lock:  # Nominatim usage policy: max 1 request/second
@@ -197,7 +328,10 @@ def api_geocode(p):
             out = {"lat": float(hits[0]["lat"]), "lon": float(hits[0]["lon"]),
                    "label": hits[0].get("display_name", q), "source": "nominatim"}
             return (200, "application/json", json.dumps(out).encode())
-    except (Bad, ValueError, KeyError):
+    except Bad as e:
+        if e.status != 502:
+            raise
+    except (ValueError, KeyError):
         pass
     # Fallback: Open-Meteo geocoding understands city / ZIP names.
     try:
@@ -210,7 +344,10 @@ def api_geocode(p):
             label = ", ".join(x for x in (r.get("name"), r.get("admin1"), r.get("country_code")) if x)
             out = {"lat": float(r["latitude"]), "lon": float(r["longitude"]), "label": label, "source": "open-meteo"}
             return (200, "application/json", json.dumps(out).encode())
-    except (Bad, ValueError, KeyError):
+    except Bad as e:
+        if e.status != 502:
+            raise
+    except (ValueError, KeyError):
         pass
     raise Bad("not found", 404)
 
@@ -280,9 +417,17 @@ class Handler(SimpleHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _error(self, e):
-        body = json.dumps({"error": str(e)}).encode()
-        self._send(getattr(e, "status", 500), "application/json", body)
+    def _public(self, status):
+        msg = {429: "too many requests", 502: "upstream unavailable"}.get(status, "internal error")
+        self._send(status, "application/json", json.dumps({"error": msg}).encode())
+
+    def _fail(self, e):
+        # 400/404 text is a short message we wrote. Everything else stays generic.
+        msg = str(e)
+        if e.status in (400, 404) and "\n" not in msg and len(msg) <= 160:
+            return self._send(e.status, "application/json", json.dumps({"error": msg}).encode())
+        _log("%s %s" % (e.status, getattr(e, "detail", msg)))
+        self._public(e.status if e.status in (429, 500, 502) else 500)
 
     def do_HEAD(self):
         self.do_GET()
@@ -293,18 +438,28 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             if path == "/healthz":
                 return self._send(200, "application/json", b'{"ok": true}')
+            proxied = path.startswith("/api/") or path.startswith("/tiles/")
+            if proxied:
+                if len(path) > 512 or len(parts.query) > 4096:
+                    raise Bad("bad request")
+                kind = "tile" if path.startswith("/tiles/") else "api"
+                if not _allow(_client_ip(self), kind):
+                    raise Bad("too many requests", 429, "rate limit")
             if path in API_ROUTES:
                 status, ctype, body = API_ROUTES[path](urllib.parse.parse_qs(parts.query))
                 return self._send(status, ctype, body)
             if path.startswith("/api/"):
                 raise Bad("unknown API route", 404)
             if path.startswith("/tiles/"):
+                if parts.query:
+                    raise Bad("unexpected parameter")
                 status, ctype, body = tile_route(path)
                 return self._send(status, ctype, body, cache="public, max-age=3600")
         except Bad as e:
-            return self._error(e)
-        except Exception as e:  # never crash the server on one bad request
-            return self._error(Bad("internal error: %s" % e, 500))
+            return self._fail(e)
+        except Exception:
+            _log(traceback.format_exc().rstrip())
+            return self._public(500)
         if path == "/":
             self.path = "/index.html"
         return super().do_GET()
