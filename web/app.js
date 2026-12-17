@@ -893,8 +893,9 @@ function updateChrome() {
   $('btn-demo').textContent = 'Demo simulation: ' + (S.demo ? 'On' : 'Off');
   var online = navigator.onLine !== false;
   $('btm-wifi').textContent = demo() ? (autoDemo && !S.demo ? 'Live feed unreachable' : 'Demo mode') : online ? (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)') : 'Offline';
-  $('hdr-location').textContent = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'Home location required';
-  $('hdr-status').textContent = notice || (demo() ? 'Simulated traffic' : feedOk ? (provider || 'Live') : 'Connecting');
+  var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
+  $('home-current').textContent = 'Current home: ' + homeLine;
+  $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
   $('traffic').textContent = order.length ? visibleCount() + ' aircraft shown' : 'Traffic unavailable';
   var lbs = document.querySelectorAll('.layer');
   for (var i = 0; i < lbs.length; i++) lbs[i].classList.toggle('on', !!(S.layers & (1 << i)));
@@ -962,6 +963,9 @@ function renderDetail() {
   if ($('detail-body').textContent !== txt) $('detail-body').textContent = txt;
   $('detail-source').textContent = (a.type ? a.type + '  ' : '') + (a.reg ? a.reg + '  ' : '') + SYMBOL_NAMES[symbolFor(a.category)] +
     (followHex === a.hex ? '\nFollowing: path shows last ' + followTrail.length + ' positions' : '');
+  var following = followHex === a.hex;
+  $('btn-follow').textContent = following ? 'Stop following' : 'Follow';
+  $('btn-follow').classList.toggle('on', following);
 }
 function pad3(n) { return (n < 10 ? '00' : n < 100 ? '0' : '') + n; }
 
@@ -981,6 +985,14 @@ function startFollow(hex) {
   followHex = hex;
   followLocked = false; acquireStart = Date.now(); acquireFrom = { lat: view.lat, lon: view.lon };
   schedule(200);
+  renderDetail();
+  updateChrome();
+}
+function stopFollow() {
+  followHex = '';
+  followTrail = [];
+  followLocked = false;
+  if (selected && aircraft[selected]) renderDetail();
   updateChrome();
 }
 function doFind(q) {
@@ -1028,7 +1040,7 @@ function showReport() {
 }
 function cycleFavorite() {
   var fav = S.favorites;
-  if (!fav.length) { notice = 'No saved airports yet'; updateChrome(); return; }
+  if (!fav.length) { $('weather-report').textContent = 'No saved airports yet'; return; }
   var idx = fav.indexOf(station);
   var next = idx < 0 ? fav[0] : fav[idx + 1];
   if (!next) { station = ''; $('station').value = ''; $('weather-report').textContent = 'Weather unavailable'; return; }
@@ -1157,6 +1169,11 @@ $('btn-home').addEventListener('click', function () { show($('confirm'), true); 
 $('confirm-cancel').addEventListener('click', function () { show($('confirm'), false); });
 $('confirm-ok').addEventListener('click', function () { show($('confirm'), false); closeOverlays(); show($('settings'), true); $('home-text').focus(); syncPanels(); });
 $('detail-close').addEventListener('click', function () { selectAircraft(''); });
+$('btn-follow').addEventListener('click', function () {
+  if (!selected) return;
+  if (followHex === selected) stopFollow();
+  else startFollow(selected);
+});
 document.querySelectorAll('.layer').forEach(function (b) {
   b.addEventListener('click', function () {
     S.layers ^= 1 << (+b.getAttribute('data-layer')); persist();
