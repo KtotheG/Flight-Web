@@ -77,6 +77,7 @@ class ServerTests(unittest.TestCase):
     def test_api_routes(self):
         self.calls.clear()
         self.assertEqual(self.get("/api/adsb?lat=32.1161&lon=-110.941&dist=40")[0], 200)
+        self.assertEqual(self.get("/api/aircraft?lat=32.1161&lon=-110.941&dist=40")[0], 200)
         self.assertIn("https://api.adsb.lol/v2/lat/32.1161/lon/-110.9410/dist/40", self.calls)
         self.assertEqual(self.get("/api/metar?bbox=31.6,-111.6,32.7,-110.3")[0], 200)
         self.assertEqual(self.get("/api/weather?latitude=32.1&longitude=-110.9&current=temperature_2m")[0], 200)

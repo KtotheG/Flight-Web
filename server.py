@@ -5,6 +5,7 @@ Python 3 standard library only. Serves ./web and proxies the free, no-key data
 sources used by the app so Safari never hits cross-origin (CORS) restrictions:
 
   /api/adsb?lat=&lon=&dist=          api.adsb.lol live aircraft
+  /api/aircraft?lat=&lon=&dist=      same live aircraft feed
   /api/metar?bbox=s,w,n,e            aviationweather.gov METAR stations (JSON)
   /api/weather?latitude=..&...       api.open-meteo.com forecast grid
   /api/weather-report?type=&ids=     METAR / TAF / ASOS / AWOS / ATIS text
@@ -216,6 +217,7 @@ def api_geocode(p):
 
 API_ROUTES = {
     "/api/adsb": api_adsb,
+    "/api/aircraft": api_adsb,
     "/api/metar": api_metar,
     "/api/weather": api_weather,
     "/api/weather-report": api_report,
