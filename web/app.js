@@ -1260,7 +1260,19 @@ requestAnimationFrame(frame);
 setInterval(updateChrome, 2000);
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); });
+  var swRefreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', function () {
+    if (swRefreshing) return;
+    swRefreshing = true;
+    window.location.reload();
+  });
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(function (reg) {
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') reg.update();
+      });
+    }).catch(function () {});
+  });
 }
 window.FlightWeb = { state: function () { return { S: S, selected: selected, followHex: followHex, view: view, count: order.length, demo: demo() }; } };
 })();

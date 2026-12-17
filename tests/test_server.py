@@ -64,6 +64,29 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.get("/icons/apple-touch-icon.png")[0], 200)
         self.assertEqual(self.get("/healthz")[0], 200)
 
+    def test_shell_ignores_fixed_mtime(self):
+        """Container builds stamp files with 20 Oct 2018. That date must not 304 the app shell."""
+        ims = "Sat, 20 Oct 2018 01:46:40 GMT"
+        for path in ("/", "/app.js", "/sw.js", "/app.css", "/index.html"):
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path),
+                                         headers={"If-Modified-Since": ims})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200, path)
+                cc = r.headers.get("Cache-Control") or ""
+                self.assertIn("no-store", cc, path)
+                self.assertIn("must-revalidate", cc, path)
+                self.assertIsNone(r.headers.get("Last-Modified"), path)
+                etag = r.headers.get("ETag")
+                self.assertTrue(etag and etag.startswith('"') and etag.endswith('"'), path)
+            req304 = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path),
+                                             headers={"If-None-Match": etag, "If-Modified-Since": ims})
+            try:
+                urllib.request.urlopen(req304, timeout=10)
+                self.fail("expected 304 for %s" % path)
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 304, path)
+                self.assertIsNone(e.headers.get("Last-Modified"), path)
+
     def test_pwa_meta(self):
         _, _, html = self.get("/")
         for needle in (b"viewport-fit=cover", b"black-translucent", b"apple-touch-icon", b"manifest.json"):

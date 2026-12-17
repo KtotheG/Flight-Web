@@ -17,6 +17,7 @@ sources used by the app so Safari never hits cross-origin (CORS) restrictions:
   /tiles/rain/v2/radar/{hash}/256/{z}/{x}/{y}/2/1_1.png   RainViewer radar
   /healthz                           {"ok": true}
 """
+import hashlib
 import json
 import math
 import os
@@ -32,6 +33,18 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(HERE, "web")
+# App shell. Container builds stamp every file with the same 2018 mtime, so
+# If-Modified-Since must not produce a 304. Freshness is the content hash.
+SHELL_FILES = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/app.js": "app.js",
+    "/app.css": "app.css",
+    "/config.js": "config.js",
+    "/sw.js": "sw.js",
+    "/manifest.json": "manifest.json",
+}
+SHELL_NO_STORE = {"/", "/index.html", "/sw.js"}
 USER_AGENT = "Flight-Web/1.0 (personal Airspace Personal PWA; github.com/KtotheG/Flight-Web)"
 TIMEOUT = 20
 MAX_BYTES = 8 * 1024 * 1024
@@ -460,12 +473,45 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             _log(traceback.format_exc().rstrip())
             return self._public(500)
-        if path == "/":
-            self.path = "/index.html"
+        if path in SHELL_FILES:
+            return self._serve_shell(path)
         return super().do_GET()
 
+    def _shell_cache(self, path):
+        if path in SHELL_NO_STORE:
+            return "no-store, must-revalidate"
+        return "no-cache, no-store, must-revalidate"
+
+    def _serve_shell(self, path):
+        """Serve an app-shell file. 304 only when If-None-Match equals the content hash."""
+        try:
+            with open(os.path.join(WEB_ROOT, SHELL_FILES[path]), "rb") as fh:
+                data = fh.read()
+        except OSError:
+            self.send_error(404, "File not found")
+            return
+        etag = '"%s"' % hashlib.sha256(data).hexdigest()[:32]
+        cache = self._shell_cache(path)
+        inm = self.headers.get("If-None-Match", "")
+        tags = [p.strip() for p in inm.split(",")] if inm else []
+        if etag in tags or inm.strip() == "*":
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", self.guess_type(SHELL_FILES[path]))
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
     def end_headers(self):
-        if not self.path.startswith(("/api/", "/tiles/")):
+        path = urllib.parse.urlsplit(self.path).path
+        if path not in SHELL_FILES and not path.startswith(("/api/", "/tiles/")):
             self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
