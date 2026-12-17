@@ -1,5 +1,5 @@
 /* Offline shell cache for the PWA. API and tiles always go to the network. */
-var CACHE = 'flight-web-v1';
+var CACHE = 'flight-web-v2';
 var SHELL = ['./', './index.html', './app.css', './app.js', './config.js', './manifest.json', './icons/icon.svg', './icons/icon-192.png', './icons/apple-touch-icon.png'];
 self.addEventListener('install', function (e) { e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(SHELL); })); self.skipWaiting(); });
 self.addEventListener('activate', function (e) { e.waitUntil(caches.keys().then(function (ks) { return Promise.all(ks.filter(function (k) { return k !== CACHE; }).map(function (k) { return caches.delete(k); })); })); });

@@ -73,12 +73,15 @@ input { background: var(--navy2); border: 1px solid var(--cyan); border-radius: 
 .detail-body { background: #07101d; border-radius: 5px; padding: 12px 14px; line-height: 1.8; color: #fff; }
 .source { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
 
-.layers { display: flex; align-items: center; gap: 5px; padding: 5px 8px; z-index: 14; }
+.layers { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 5px 8px; z-index: 14; }
 .layers-title { color: var(--cyan); letter-spacing: 1px; font-size: 12px; margin-right: 4px; }
-.layer { padding: 7px 4px; flex: 1 1 0; min-width: 0; font-size: 13px; }
-.toolbar { position: absolute; z-index: 14; display: flex; gap: 6px; }
-.toolbar .btn { padding: 8px 6px; font-size: 13px; }
+.layer { padding: 7px 8px; flex: 0 0 auto; font-size: 13px; white-space: nowrap; }
+.toolbar { position: absolute; z-index: 14; display: flex; flex-wrap: wrap; gap: 6px; }
+.toolbar .btn { padding: 8px 8px; font-size: 13px; flex: 0 0 auto; }
 .corner { position: absolute; z-index: 15; background: rgba(11, 30, 48, 0.9); }
+#sheet { position: static; pointer-events: none; }
+#sheet-head, #control-stack, #sheet .side, #sheet .layers, #sheet .toolbar, #sheet .corner { pointer-events: auto; }
+.scroll-y { overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain; }
 
 /* Overlays */
 .overlay { position: absolute; left: 0; right: 0; z-index: 30; background: rgba(6, 18, 31, 0.96); padding: 16px calc(24px + var(--sar)) 16px calc(24px + var(--sal)); overflow-y: auto; -webkit-overflow-scrolling: touch; }
@@ -106,27 +109,48 @@ input { background: var(--navy2); border: 1px solid var(--cyan); border-radius: 
 .ring-swatch { color: #000 !important; }
 .ring-swatch.on { border: 3px solid #000; }
 
-/* ---------- Landscape (iPad Air 2 1024x768, iPhone landscape) ---------- */
-body.landscape #follow-chip { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 38px); }
-body.landscape #map-status { top: calc(var(--sat) + var(--top) + 64px); }
-body.landscape #rain-status { top: calc(var(--sat) + var(--top) + 84px); }
-body.landscape #wx-status { top: calc(var(--sat) + var(--top) + 106px); }
-body.landscape .banner { top: calc(var(--sat) + var(--top) + 8px); }
-body.landscape #header-card { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 3px); }
-body.landscape #map-status { left: calc(16px + var(--sal)); top: calc(var(--sat) + var(--top) + 36px); }
-body.landscape #rain-status { left: calc(16px + var(--sal)); top: calc(var(--sat) + var(--top) + 56px); }
-body.landscape #wx-status { left: calc(16px + var(--sal)); top: calc(var(--sat) + var(--top) + 78px); }
-body.landscape #demo-badge { right: calc(12px + var(--sar)); top: calc(var(--sat) + var(--top) + 6px); }
-body.landscape .side { right: calc(16px + var(--sar)); width: var(--side); }
-body.landscape #weather-panel { top: calc(var(--sat) + var(--top) + 22px); bottom: calc(var(--sab) + var(--bottom) + 64px); }
-body.landscape #detail-panel { top: calc(var(--sat) + var(--top) + 82px); bottom: calc(var(--sab) + var(--bottom) + 72px); }
-body.landscape .layers { left: calc(16px + var(--sal)); bottom: calc(var(--sab) + var(--bottom) + 52px); width: 600px; max-width: calc(100% - var(--side) - 48px); }
-body.landscape .toolbar { left: calc(16px + var(--sal)); bottom: calc(var(--sab) + var(--bottom) + 4px); }
-body.landscape #btn-controls { right: calc(16px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 5px); width: 116px; height: 42px; }
-body.landscape #btn-rain { right: calc(146px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 5px); width: 146px; height: 42px; line-height: 1.15; padding: 2px; }
-body.landscape .overlay { top: calc(var(--sat) + var(--top)); bottom: calc(var(--sab) + var(--bottom)); }
+/* Secondary attribution steps aside while Controls is open so it cannot cover buttons. */
+body.controls-open #map-status,
+body.controls-open #rain-status,
+body.controls-open #wx-status { display: none !important; }
 
-/* ---------- Portrait (iPhone 390x844, iPad Air 2 768x1024) ---------- */
+/* ---------- Landscape (iPad 1024x768 and iPhone 844x390) ---------- */
+body.landscape #header-card { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 6px); max-width: calc(100% - var(--side) - 40px); }
+body.landscape .banner { left: calc(8px + var(--sal)); right: auto; transform: none; top: calc(var(--sat) + var(--top) + 6px);
+  width: calc(100% - var(--side) - 36px - var(--sal) - var(--sar)); max-width: 460px; max-height: 44px; overflow: hidden; }
+body.landscape.has-banner #header-card { top: calc(var(--sat) + var(--top) + 52px); }
+body.landscape #follow-chip { left: calc(8px + var(--sal)); right: auto; top: calc(var(--sat) + var(--top) + 40px); }
+body.landscape.has-banner #follow-chip { top: calc(var(--sat) + var(--top) + 86px); }
+body.landscape #map-status { left: calc(12px + var(--sal)); top: calc(var(--sat) + var(--top) + 68px); max-width: calc(100% - var(--side) - 48px); }
+body.landscape #rain-status { left: calc(12px + var(--sal)); top: calc(var(--sat) + var(--top) + 90px); max-width: calc(100% - var(--side) - 48px); }
+body.landscape #wx-status { left: calc(12px + var(--sal)); top: calc(var(--sat) + var(--top) + 112px); max-width: calc(100% - var(--side) - 48px); }
+body.landscape.has-banner #map-status { top: calc(var(--sat) + var(--top) + 114px); }
+body.landscape.has-banner #rain-status { top: calc(var(--sat) + var(--top) + 136px); }
+body.landscape.has-banner #wx-status { top: calc(var(--sat) + var(--top) + 158px); }
+body.landscape #demo-badge { left: calc(12px + var(--sal)); top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); right: auto; }
+body.landscape.controls-open #demo-badge { display: none; }
+body.landscape .side { right: calc(10px + var(--sar)); width: var(--side); display: block;
+  top: calc(var(--sat) + var(--top) + 8px); bottom: calc(var(--sab) + var(--bottom) + 58px);
+  overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain; }
+body.landscape .side .side-head, body.landscape .side .row, body.landscape .side .tabs, body.landscape .side .report, body.landscape .side .source { flex: none; }
+body.landscape .report { overflow: visible; min-height: 0; max-height: none; }
+body.landscape #control-stack { position: absolute; z-index: 14; left: calc(8px + var(--sal));
+  bottom: calc(var(--sab) + var(--bottom) + 6px); width: calc(100% - var(--side) - 28px - var(--sal) - var(--sar));
+  display: flex; flex-direction: column; gap: 6px; max-height: calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 150px);
+  overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
+body.landscape #control-stack .layers, body.landscape #control-stack .toolbar { position: static; width: auto; max-width: none; left: auto; right: auto; bottom: auto; }
+body.landscape #btn-controls { right: calc(10px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 100px; height: 42px; }
+body.landscape #btn-rain { right: calc(118px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 132px; height: 42px; line-height: 1.15; padding: 2px; }
+body.landscape .overlay { top: calc(var(--sat) + var(--top)); bottom: calc(var(--sab) + var(--bottom)); }
+@media (orientation: landscape) and (max-height: 520px) {
+  body.landscape { --side: 300px; --top: 32px; }
+  body.landscape .tb { height: 24px; padding: 0 6px; font-size: 12px; }
+  body.landscape .side { top: calc(var(--sat) + var(--top) + 4px); bottom: calc(var(--sab) + var(--bottom) + 52px); right: calc(6px + var(--sar)); }
+  body.landscape #btn-controls { width: 72px; height: 36px; }
+  body.landscape #btn-rain { width: 108px; height: 36px; right: calc(84px + var(--sar)); }
+}
+
+/* ---------- Portrait (iPhone 390x844, iPad 768x1024) ---------- */
 body.portrait { --top: 70px; }
 body.portrait #topbar { flex-direction: column; align-items: stretch; justify-content: flex-start; padding-top: calc(var(--sat) + 4px); }
 body.portrait .brand { padding: 2px 0 4px 12px; font-size: 13px; }
@@ -134,66 +158,51 @@ body.portrait .topbtns { padding: 0 calc(6px + var(--sar)) 0 calc(6px + var(--sa
 body.portrait .tb { flex: 1 1 0; min-width: 0; padding: 0 1px; font-size: 11px; height: 30px; overflow: hidden; }
 body.portrait #bottom span { padding: 0 6px; font-size: 12px; }
 body.portrait #btm-age { flex: 1.2 1 0; }
-body.portrait .banner { top: calc(var(--sat) + var(--top) + 58px); max-width: 92%; }
-body.portrait #demo-badge { top: calc(var(--sat) + var(--top) + 34px); }
-body.portrait.following #demo-badge { top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); }
-body.portrait #follow-chip { left: calc(6px + var(--sal)); top: calc(var(--sat) + var(--top) + 34px); }
-body.portrait .banner { top: calc(var(--sat) + var(--top) + 36px); max-width: 94%; font-size: 13px; }
-body.portrait #header-card { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); top: calc(var(--sat) + var(--top) + 3px); max-width: none; justify-content: space-between; font-size: 12px; }
-body.portrait #map-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 62px); }
-body.portrait #rain-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 82px); }
-body.portrait #wx-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 102px); }
-body.portrait #demo-badge { right: calc(8px + var(--sar)); top: calc(var(--sat) + var(--top) + 34px); }
+body.portrait #header-card { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); top: calc(var(--sat) + var(--top) + 4px); max-width: none; justify-content: space-between; font-size: 12px; }
+body.portrait .banner { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); transform: none; top: calc(var(--sat) + var(--top) + 44px); max-width: none; width: auto; font-size: 13px; }
+body.portrait #map-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 44px); max-width: calc(100% - 24px); }
+body.portrait #rain-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 66px); max-width: calc(100% - 24px); }
+body.portrait #wx-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 88px); max-width: calc(100% - 24px); }
+body.portrait.has-banner #map-status { top: calc(var(--sat) + var(--top) + 88px); }
+body.portrait.has-banner #rain-status { top: calc(var(--sat) + var(--top) + 110px); }
+body.portrait.has-banner #wx-status { top: calc(var(--sat) + var(--top) + 132px); }
+body.portrait #follow-chip { left: auto; right: calc(6px + var(--sar)); top: calc(var(--sat) + var(--top) + 44px); }
+body.portrait.has-banner #follow-chip { top: calc(var(--sat) + var(--top) + 88px); }
+body.portrait #demo-badge { top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); right: auto; left: calc(8px + var(--sal)); }
+body.portrait #btn-controls { right: calc(8px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 112px; height: 40px; }
 body.portrait .side { left: 0; right: 0; bottom: calc(var(--sab) + var(--bottom)); width: auto; border-radius: 14px 14px 0 0; max-height: 52%;
-  padding: 8px 12px 10px; background: rgba(6, 18, 31, 0.97); }
+  padding: 8px 12px 10px; background: rgba(6, 18, 31, 0.97);
+  overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain; }
 body.portrait .side:before { content: ""; display: block; width: 44px; height: 4px; border-radius: 2px; background: #2a6a88; margin: 0 auto 6px; }
-body.portrait .detail-body { min-height: 160px; }
-body.portrait #weather-panel { max-height: 56%; }
-body.portrait #weather-report { min-height: 110px; }
-body.portrait .layers { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 92px); flex-wrap: wrap; }
-body.portrait .layer { flex: 1 1 28%; }
-body.portrait .layers-title { flex: 1 1 100%; }
-body.portrait .toolbar { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 48px); flex-wrap: wrap; }
-body.portrait .toolbar .btn { flex: 1 1 30%; min-width: 0; padding: 8px 2px; font-size: 12px; }
-body.portrait #btn-controls { right: calc(6px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 4px); width: 32%; height: 40px; }
-body.portrait #btn-rain { left: calc(6px + var(--sal)); bottom: calc(var(--sab) + var(--bottom) + 4px); width: 44%; height: 40px; line-height: 1.1; padding: 2px; font-size: 12px; }
+body.portrait .detail-body { min-height: 120px; }
 body.portrait .overlay { top: calc(var(--sat) + var(--top)); bottom: calc(var(--sab) + var(--bottom)); padding-left: calc(14px + var(--sal)); padding-right: calc(14px + var(--sar)); }
 body.portrait .legend-grid { grid-template-columns: 1fr; }
 body.portrait .legend-item canvas { width: 36px; height: 36px; }
-body.portrait .legend-close { position: static; margin-top: 12px; float: right; }
+body.portrait .legend-close { position: static; float: none; display: block; margin: 14px 0 20px auto; }
 body.portrait .btnrow .btn { min-width: 70px; flex: 1 1 28%; }
+
+/* One scrollable drawer: toolbar, layers, weather radar, and the report cannot overlap. */
+body.portrait.controls-open #sheet {
+  position: absolute; left: 0; right: 0; bottom: calc(var(--sab) + var(--bottom)); z-index: 18; pointer-events: auto;
+  display: flex; flex-direction: column; gap: 8px;
+  max-height: calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 64px);
+  padding: 8px 10px 10px; border-radius: 16px 16px 0 0;
+  background: rgba(6, 18, 31, 0.97); border: 1px solid var(--line); border-bottom: 0;
+  overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain;
+}
+body.portrait.controls-open.has-banner #sheet { max-height: calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 108px); }
+body.portrait.controls-open #sheet-head { position: sticky; top: 0; z-index: 2; display: flex; gap: 8px; padding-bottom: 4px; background: rgba(6, 18, 31, 0.98); }
+body.portrait.controls-open #sheet-head .btn { position: static; flex: 1 1 0; width: auto; height: 40px; margin: 0; }
+body.portrait.controls-open #control-stack { position: static; display: flex; flex-direction: column; gap: 8px; width: auto; max-height: none; overflow: visible; }
+body.portrait.controls-open #layers-panel,
+body.portrait.controls-open #toolbar,
+body.portrait.controls-open .side { position: static; display: block; left: auto; right: auto; top: auto; bottom: auto; width: auto; max-width: none; max-height: none; height: auto; margin: 0; overflow: visible; }
+body.portrait.controls-open .layers-title { flex: 1 1 100%; }
+body.portrait.controls-open .toolbar .btn { flex: 1 1 30%; }
+body.portrait.controls-open .report { overflow: visible; min-height: 0; max-height: none; flex: none; }
+body.portrait.controls-open #demo-badge { display: none; }
 
 @media (max-width: 430px) and (orientation: portrait) {
   body.portrait .tb { font-size: 10px; letter-spacing: 0; }
   body.portrait #btn-find, body.portrait #btn-settings { letter-spacing: 0; }
-}
-body.portrait #demo-badge { top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); right: auto; left: calc(8px + var(--sal)); }
-
-/* Portrait: keep Controls / layers / toolbar reachable above an open bottom sheet. */
-body.portrait.controls-open #weather-panel { max-height: 40%; }
-body.portrait.controls-open .toolbar { bottom: calc(var(--sab) + var(--bottom) + 40% + 6px); }
-body.portrait.controls-open .layers { bottom: calc(var(--sab) + var(--bottom) + 40% + 92px); }
-body.portrait.sheet-open #btn-controls, body.portrait.sheet-open #btn-rain { bottom: calc(var(--sab) + var(--bottom) + var(--sheet-h, 45%) + 6px); }
-body.portrait.sheet-open #demo-badge { bottom: calc(var(--sab) + var(--bottom) + var(--sheet-h, 45%) + 8px); }
-body.portrait .legend-close { position: static; float: none; display: block; margin: 14px 0 20px auto; }
-body.portrait.sheet-open #demo-badge, body.portrait.following #demo-badge { top: auto; }
-body.portrait #follow-chip { left: auto; right: calc(6px + var(--sar)); }
-body.portrait #follow-chip { top: calc(var(--sat) + var(--top) + 104px); }
-/* Short landscape phones (iPhone landscape, ~844x390): compact side panel and stacked bars. */
-@media (orientation: landscape) and (max-height: 480px) {
-  body.landscape { --side: 330px; }
-  body.landscape #weather-panel { top: calc(var(--sat) + var(--top) + 4px); bottom: calc(var(--sab) + var(--bottom) + 46px); }
-  body.landscape #detail-panel { top: calc(var(--sat) + var(--top) + 40px); bottom: calc(var(--sab) + var(--bottom) + 46px); }
-  body.landscape .layers { bottom: calc(var(--sab) + var(--bottom) + 46px); width: 470px; }
-  body.landscape .toolbar { bottom: calc(var(--sab) + var(--bottom) + 2px); }
-  body.landscape .toolbar .btn { padding: 6px 5px; font-size: 12px; }
-  body.landscape #btn-controls { width: 90px; height: 38px; right: calc(8px + var(--sar)); }
-  body.landscape #btn-rain { width: 120px; height: 38px; right: calc(106px + var(--sar)); }
-  body.landscape .side { right: calc(8px + var(--sar)); }
-}
-@media (orientation: landscape) and (max-height: 480px) {
-  body.landscape .layers { width: 440px; max-width: calc(100% - var(--side) - 40px - var(--sar) - var(--sal)); }
-  body.landscape #weather-panel { top: calc(var(--sat) + var(--top) + 46px); }
-  body.landscape #demo-badge { top: auto; bottom: calc(var(--sab) + var(--bottom) + 4px); right: auto; left: calc(8px + var(--sal)); }
-  body.landscape.controls-open #demo-badge { display: none; }
 }

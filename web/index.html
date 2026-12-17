@@ -39,43 +39,45 @@
   <div id="wx-status" class="status-pill hidden"></div>
   <div id="demo-badge" class="status-pill demo hidden">DEMO SIMULATION</div>
 
-  <aside id="weather-panel" class="chrome panel side hidden">
-    <div class="side-head"><span id="traffic">Traffic unavailable</span><button id="btn-phone" class="btn small">Phone</button></div>
-    <div class="side-head"><span>Airport weather</span><button id="btn-fav" class="btn small">Saved airports</button></div>
-    <div class="row"><input id="station" maxlength="4" placeholder="Airport ICAO" autocapitalize="characters" autocomplete="off" spellcheck="false"><button id="btn-lookup" class="btn">Lookup</button></div>
-    <div id="wx-tabs" class="tabs">
-      <button class="tab on" data-tab="metar">METAR</button><button class="tab" data-tab="taf">TAF</button><button class="tab" data-tab="atis">ATIS</button><button class="tab" data-tab="asos">ASOS</button><button class="tab" data-tab="awos">AWOS</button>
+  <div id="sheet">
+    <div id="sheet-head">
+      <button id="btn-rain" class="btn corner hidden">Weather radar<br>Off</button>
+      <button id="btn-controls" class="btn corner">Controls</button>
     </div>
-    <pre id="weather-report" class="report">Weather unavailable</pre>
-  </aside>
-
-  <aside id="detail-panel" class="chrome panel side detail hidden">
-    <div class="side-head"><span id="detail-title" class="detail-title">AIRCRAFT</span><button id="detail-close" class="btn small">Close</button></div>
-    <pre id="detail-body" class="report detail-body"></pre>
-    <div id="detail-source" class="source"></div>
-  </aside>
-
-  <div id="layers-panel" class="chrome card layers hidden">
-    <span class="layers-title">LAYERS</span>
-    <button class="btn layer" data-layer="0">Wind</button>
-    <button class="btn layer" data-layer="1">Cloud</button>
-    <button class="btn layer" data-layer="2">Precip</button>
-    <button class="btn layer" data-layer="3">Temp</button>
-    <button class="btn layer" data-layer="4">Airports</button>
-    <button class="btn layer" data-layer="5">Sectional</button>
+    <div id="control-stack">
+      <div id="layers-panel" class="chrome card layers hidden">
+        <span class="layers-title">LAYERS</span>
+        <button class="btn layer" data-layer="0">Wind</button>
+        <button class="btn layer" data-layer="1">Cloud</button>
+        <button class="btn layer" data-layer="2">Precip</button>
+        <button class="btn layer" data-layer="3">Temp</button>
+        <button class="btn layer" data-layer="4">Airports</button>
+        <button class="btn layer" data-layer="5">Sectional</button>
+      </div>
+      <div id="toolbar" class="toolbar hidden">
+        <button id="btn-range-cycle" class="btn">25 NM radius</button>
+        <button id="btn-mode" class="btn">Map: Radar</button>
+        <button id="btn-theme" class="btn">Theme</button>
+        <button id="btn-wifi" class="btn">Wi-Fi</button>
+        <button id="btn-home" class="btn">Set home location</button>
+        <button id="btn-settings2" class="btn">Settings</button>
+      </div>
+    </div>
+    <aside id="weather-panel" class="chrome panel side hidden">
+      <div class="side-head"><span id="traffic">Traffic unavailable</span><button id="btn-phone" class="btn small">Phone</button></div>
+      <div class="side-head"><span>Airport weather</span><button id="btn-fav" class="btn small">Saved airports</button></div>
+      <div class="row"><input id="station" maxlength="4" placeholder="Airport ICAO" autocapitalize="characters" autocomplete="off" spellcheck="false"><button id="btn-lookup" class="btn">Lookup</button></div>
+      <div id="wx-tabs" class="tabs">
+        <button class="tab on" data-tab="metar">METAR</button><button class="tab" data-tab="taf">TAF</button><button class="tab" data-tab="atis">ATIS</button><button class="tab" data-tab="asos">ASOS</button><button class="tab" data-tab="awos">AWOS</button>
+      </div>
+      <pre id="weather-report" class="report">Weather unavailable</pre>
+    </aside>
+    <aside id="detail-panel" class="chrome panel side detail hidden">
+      <div class="side-head"><span id="detail-title" class="detail-title">AIRCRAFT</span><button id="detail-close" class="btn small">Close</button></div>
+      <pre id="detail-body" class="report detail-body"></pre>
+      <div id="detail-source" class="source"></div>
+    </aside>
   </div>
-
-  <div id="toolbar" class="toolbar hidden">
-    <button id="btn-range-cycle" class="btn">25 NM radius</button>
-    <button id="btn-mode" class="btn">Map: Radar</button>
-    <button id="btn-theme" class="btn">Theme</button>
-    <button id="btn-wifi" class="btn">Wi-Fi</button>
-    <button id="btn-home" class="btn">Set home location</button>
-    <button id="btn-settings2" class="btn">Settings</button>
-  </div>
-
-  <button id="btn-rain" class="btn corner hidden-ctl">Weather radar<br>Off</button>
-  <button id="btn-controls" class="btn corner">Controls</button>
 
   <footer id="bottom" class="chrome">
     <span id="btm-wifi">Wi-Fi --</span>

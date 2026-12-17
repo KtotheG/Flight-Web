@@ -343,7 +343,7 @@ function ingest(list, prov, now) {
 }
 
 /* Demo simulation: deterministic traffic around home, moving continuously. */
-var demoSeed = null;
+var demoSeed = null, crowdN = 0;
 function demoTraffic(now) {
   if (!demoSeed) {
     demoSeed = [];
@@ -357,6 +357,11 @@ function demoTraffic(now) {
         alt: cs[i][2] === 'C1' ? 'ground' : 1800 + (i * 5300) % 36000, turn: (i % 3 - 1) * 0.25, sq: '1200', r: 'N' + (100 + i) + 'FW' });
     }
     demoSeed[3].sq = '7700';
+    for (var k = 0; k < crowdN; k++) {
+      demoSeed.push({ hex: ('c' + (0xb0000 + k * 97).toString(16)).slice(0, 6), flight: 'N' + (1000 + k), t: 'C172', category: 'A1',
+        brg: (k * 13) % 360, dist: (k % 12) * 0.22, spd: 0, hdg: (k * 29) % 360, gs: 110,
+        alt: 4000 + (k % 18) * 900, turn: 0, sq: '1200', r: 'N' + (1000 + k) });
+    }
     demoSeed.t0 = now;
   }
   var dt = (now - demoSeed.t0) / 1000;
@@ -698,11 +703,29 @@ function roundRect(c, x, y, w, h, r) {
 }
 
 var hitBoxes = [];
+function labelRank(a, x, y) {
+  var rank = 0;
+  if (a.hex === selected) rank += 400000;
+  if (a.hex === followHex) rank += 300000;
+  if (a.emergency) rank += 200000;
+  if (alertState.hex === a.hex && Date.now() / 1000 < alertState.until) rank += 100000;
+  var dx = x - W / 2, dy = y - H / 2;
+  rank += Math.max(0, 8000 - Math.sqrt(dx * dx + dy * dy));
+  return rank;
+}
+function labelsOverlap(box, placed) {
+  for (var i = 0; i < placed.length; i++) {
+    var p = placed[i];
+    if (box.x < p.x + p.w && box.x + box.w > p.x && box.y < p.y + p.h && box.y + box.h > p.y) return true;
+  }
+  return false;
+}
 function drawAircraft() {
   hitBoxes = [];
   var span = clamp(Math.min(W, H) / 26, 20, 30);
   ctx.font = '600 12px -apple-system, Helvetica, Arial, sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  var items = [];
   for (var i = 0; i < order.length; i++) {
     var a = aircraft[order[i]];
     if (!a || !altPasses(a)) continue;
@@ -711,13 +734,21 @@ function drawAircraft() {
     var col = a.emergency ? '#ff3b30' : ringColor();
     drawSymbol(ctx, symbolFor(a.category), p.x, p.y, span, a.track, col, a.hex === selected);
     var cap = (a.callsign || a.hex.toUpperCase()) + (a.track === null ? ' ?' : '');
-    var tw = ctx.measureText(cap).width + 8;
-    var ly = p.y + span / 2 + 11;
-    roundRect(ctx, p.x - tw / 2, ly - 8, tw, 16, 3);
-    ctx.fillStyle = 'rgba(4, 14, 24, 0.78)'; ctx.fill();
-    ctx.fillStyle = a.emergency ? '#ff6b61' : '#e8f7ff';
-    ctx.fillText(cap, p.x, ly);
+    items.push({ a: a, p: p, cap: cap, tw: ctx.measureText(cap).width + 8, ly: p.y + span / 2 + 11, rank: labelRank(a, p.x, p.y) });
     hitBoxes.push({ hex: a.hex, x: p.x, y: p.y, r: Math.max(22, span) });
+  }
+  items.sort(function (u, v) { return v.rank - u.rank; });
+  var placed = [];
+  for (var n = 0; n < items.length; n++) {
+    var it = items[n];
+    var box = { x: it.p.x - it.tw / 2 - 2, y: it.ly - 10, w: it.tw + 4, h: 20 };
+    var must = it.a.hex === selected || it.a.hex === followHex || it.a.emergency;
+    if (!must && labelsOverlap(box, placed)) continue;
+    placed.push(box);
+    roundRect(ctx, it.p.x - it.tw / 2, it.ly - 8, it.tw, 16, 3);
+    ctx.fillStyle = 'rgba(4, 14, 24, 0.78)'; ctx.fill();
+    ctx.fillStyle = it.a.emergency ? '#ff6b61' : '#e8f7ff';
+    ctx.fillText(it.cap, it.p.x, it.ly);
   }
 }
 
@@ -811,6 +842,7 @@ function updateDynamicText() {
   var b = $('banner');
   if (banner) { b.textContent = banner.text; b.classList.toggle('emergency', banner.emergency); show(b, true); }
   else show(b, false);
+  document.body.classList.toggle('has-banner', !!banner);
   if (selected && aircraft[selected]) renderDetail();
   updateStatusPills();
 }
@@ -1157,6 +1189,14 @@ $('setup-gps').addEventListener('click', useGps);
 $('settings-station-form').addEventListener('submit', function (e) { e.preventDefault(); lookupStation($('settings-station').value, true); show($('settings'), false); $('settings-station').blur(); });
 $('btn-demo').addEventListener('click', function () { S.demo = !S.demo; persist(); aircraft = {}; order = []; demoSeed = null; autoDemo = false; feedFails = 0; schedule(50); updateChrome(); });
 
+/* Keep a finger-drag inside a panel on that panel. The map canvas uses touch-action: none. */
+['sheet', 'weather-panel', 'detail-panel', 'control-stack', 'layers-panel', 'toolbar'].forEach(function (id) {
+  var el = $(id);
+  if (!el) return;
+  el.addEventListener('touchstart', function (e) { e.stopPropagation(); }, { passive: true });
+  el.addEventListener('touchmove', function (e) { e.stopPropagation(); }, { passive: true });
+});
+
 /* taps on the canvas */
 var downAt = null;
 canvas.addEventListener('pointerdown', function (e) { downAt = { x: e.clientX, y: e.clientY, t: Date.now() }; });
@@ -1191,6 +1231,7 @@ updatePreview();
 view.lat = home().lat; view.lon = home().lon;
 var params = new URLSearchParams(location.search);
 if (params.get('demo') === '1') S.demo = true;
+if (params.get('crowd') === '1') { S.demo = true; crowdN = 160; S.range = 1000; }
 if (params.get('home') && !S.home) { var ph = parseLatLon(params.get('home')); if (ph) { S.home = ph; S.homeLabel = ph.lat.toFixed(4) + ', ' + ph.lon.toFixed(4); } }
 if (params.get('photo') === '1') S.photo = true;
 updateChrome();
