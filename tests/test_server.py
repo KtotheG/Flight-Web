@@ -102,6 +102,26 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.get("/api/adsb?lat=32.1161&lon=-110.941&dist=40")[0], 200)
         self.assertEqual(self.get("/api/aircraft?lat=32.1161&lon=-110.941&dist=40")[0], 200)
         self.assertIn("https://api.adsb.lol/v2/lat/32.1161/lon/-110.9410/dist/40", self.calls)
+
+    def test_adsb_falls_back_when_primary_fails(self):
+        orig = server.fetch
+        seen = []
+
+        def flaky(url, ttl=0, data=None, headers=None, max_bytes=0):
+            seen.append(url)
+            if "adsb.lol" in url:
+                raise server.Bad("upstream unavailable", 502, "timeout")
+            return 200, "application/json", b'{"ac":[{"hex":"abc123"}]}'
+
+        server.fetch = flaky
+        try:
+            status, _, body = self.get("/api/adsb?lat=32.1161&lon=-110.941&dist=10")
+        finally:
+            server.fetch = orig
+        self.assertEqual(status, 200)
+        self.assertIn(b"abc123", body)
+        self.assertTrue(any("adsb.lol" in u for u in seen))
+        self.assertIn("https://api.airplanes.live/v2/point/32.1161/-110.9410/10", seen)
         self.assertEqual(self.get("/api/metar?bbox=31.6,-111.6,32.7,-110.3")[0], 200)
         self.assertEqual(self.get("/api/weather?latitude=32.1&longitude=-110.9&current=temperature_2m")[0], 200)
         self.assertEqual(self.get("/api/rainviewer")[0], 200)

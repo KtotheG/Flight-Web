@@ -52,7 +52,7 @@ MAX_BYTES = 8 * 1024 * 1024
 API_LIMIT = 90
 TILE_LIMIT = 600
 RATE_WINDOW = 10.0
-MAX_INFLIGHT = 24
+MAX_INFLIGHT = 64
 _NUM = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 
 _cache = {}
@@ -202,7 +202,13 @@ def api_adsb(p):
     dist = int(dist_raw)
     if dist < 1 or dist > 250:
         raise Bad("dist out of range")
-    return fetch("https://api.adsb.lol/v2/lat/%.4f/lon/%.4f/dist/%d" % (lat, lon, dist), ttl=3)
+    primary = "https://api.adsb.lol/v2/lat/%.4f/lon/%.4f/dist/%d" % (lat, lon, dist)
+    try:
+        return fetch(primary, ttl=3)
+    except Bad as e:
+        if e.status != 502:
+            raise
+    return fetch("https://api.airplanes.live/v2/point/%.4f/%.4f/%d" % (lat, lon, dist), ttl=3)
 
 
 def api_metar(p):

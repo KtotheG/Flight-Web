@@ -42,7 +42,7 @@ var selected = '', followHex = '';
 var followTrail = [];
 var view = { lat: 0, lon: 0 };           /* camera centre */
 var followLocked = false, acquireStart = 0, acquireFrom = null;
-var provider = '', lastUpdate = 0, feedOk = false, feedFails = 0, autoDemo = false;
+var provider = '', lastUpdate = 0, feedOk = false, feedFails = 0;
 var demoMode = false;
 var pollTimer = null, lastFrame = 0, sweepPhase = 0;
 var controlsOpen = false, wxTab = 'metar', station = '';
@@ -54,7 +54,7 @@ var wxGrid = null, wxGridKey = '', wxGridAt = 0, wxGridFailed = false;
 var metars = null, metarKey = '', metarAt = 0, metarFailed = false;
 var notice = '';
 
-function demo() { return S.demo || autoDemo; }
+function demo() { return !!S.demo; }
 function home() { return S.home || { lat: 32.1161, lon: -110.9410 }; }
 function ringColor() { return S.ringRgb || RING_COLORS[S.ring].rgb; }
 
@@ -112,23 +112,42 @@ function api(path, opts) {
 function apiJson(path) { return api(path).then(function (r) { return r.status === 204 ? null : r.json(); }); }
 
 function tile(url) {
+  var now = Date.now();
   var t = tiles[url];
-  if (t) return t.ok ? t.img : null;
-  t = tiles[url] = { img: new Image(), ok: false, failed: false };
+  if (t && t.ok) return t.img;
+  if (t && t.loading) return null;
+  if (t && t.failed && (t.tries >= 5 || now < t.retryAt)) return null;
+  t = t || (tiles[url] = { tries: 0 });
+  tiles[url] = t;
+  t.gen = (t.gen || 0) + 1;
+  var gen = t.gen;
+  t.img = new Image();
+  t.ok = false;
+  t.failed = false;
+  t.loading = true;
   t.img.crossOrigin = 'anonymous';
-  t.img.onload = function () { t.ok = true; };
-  t.img.onerror = function () { t.failed = true; t.retry = Date.now() + 30000; };
+  t.img.onload = function () {
+    if (t.gen !== gen) return;
+    t.ok = true; t.loading = false; t.failed = false; t.tries = 0;
+  };
+  t.img.onerror = function () {
+    if (t.gen !== gen) return;
+    t.loading = false; t.ok = false; t.failed = true;
+    t.tries = (t.tries || 0) + 1;
+    var wait = [3000, 6000, 12000, 12000, 12000][t.tries - 1] || 12000;
+    t.retryAt = t.tries >= 5 ? Infinity : Date.now() + wait;
+  };
   t.img.src = url;
   return null;
 }
-setInterval(function () {
-  var now = Date.now(), keys = Object.keys(tiles);
+function resetTileRetries() {
+  var keys = Object.keys(tiles);
   for (var i = 0; i < keys.length; i++) {
     var t = tiles[keys[i]];
-    if (t.failed && now > t.retry) delete tiles[keys[i]];
+    if (t && t.failed) { t.tries = 0; t.retryAt = 0; t.loading = false; }
   }
-  if (keys.length > 900) tiles = {};
-}, 15000);
+}
+setInterval(function () { if (Object.keys(tiles).length > 900) tiles = {}; }, 15000);
 
 /* Draw a slippy tile layer covering the screen. urlFn(z, x, y). */
 function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
@@ -398,8 +417,8 @@ function poll() {
     schedule(POLL_MS);
   }).catch(function () {
     feedOk = false; feedFails++;
-    if (feedFails >= 2) { autoDemo = true; updateChrome(); }
-    schedule(feedFails > 3 ? 15000 : 4000);
+    updateChrome();
+    schedule(feedFails <= 1 ? 4000 : feedFails === 2 ? 8000 : 15000);
   });
 }
 function schedule(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); }
@@ -864,7 +883,7 @@ function updateChrome() {
   $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
   $('btn-demo').textContent = 'Demo simulation: ' + (S.demo ? 'On' : 'Off');
   var online = navigator.onLine !== false;
-  $('btm-wifi').textContent = demo() ? (autoDemo && !S.demo ? 'Live feed unreachable' : 'Demo mode') : online ? (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)') : 'Offline';
+  $('btm-wifi').textContent = demo() ? 'Demo mode' : !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)');
   var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
   $('home-current').textContent = 'Current home: ' + homeLine;
   $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
@@ -1176,7 +1195,15 @@ $('setup-form').addEventListener('submit', function (e) { e.preventDefault(); re
 $('btn-gps').addEventListener('click', useGps);
 $('setup-gps').addEventListener('click', useGps);
 $('settings-station-form').addEventListener('submit', function (e) { e.preventDefault(); lookupStation($('settings-station').value, true); show($('settings'), false); $('settings-station').blur(); });
-$('btn-demo').addEventListener('click', function () { S.demo = !S.demo; persist(); aircraft = {}; order = []; demoSeed = null; autoDemo = false; feedFails = 0; schedule(50); updateChrome(); });
+$('btn-demo').addEventListener('click', function () { S.demo = !S.demo; persist(); aircraft = {}; order = []; demoSeed = null; feedFails = 0; schedule(50); updateChrome(); });
+function wakeLive() {
+  resetTileRetries();
+  if (!demo()) schedule(0);
+}
+window.addEventListener('online', wakeLive);
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'visible') wakeLive();
+});
 
 /* Keep a finger-drag inside a panel on that panel. The map canvas uses touch-action: none. */
 ['sheet', 'weather-panel', 'detail-panel', 'control-stack', 'layers-panel', 'toolbar'].forEach(function (id) {
