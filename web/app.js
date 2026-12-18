@@ -891,7 +891,7 @@ function updateChrome() {
   var lbs = document.querySelectorAll('.layer');
   for (var i = 0; i < lbs.length; i++) lbs[i].classList.toggle('on', !!(S.layers & (1 << i)));
   var chips = $('follow-chip');
-  if (followHex && aircraft[followHex]) { chips.textContent = 'FOLLOWING  ' + (aircraft[followHex].callsign || followHex.toUpperCase()); show(chips, true); }
+  if (followHex && aircraft[followHex]) { chips.textContent = 'FOLLOWING  ' + (aircraft[followHex].callsign || followHex.toUpperCase()) + '  \u00d7'; show(chips, true); }
   else show(chips, false);
   var detOpen = !$('detail-panel').classList.contains('hidden'), wxOpen = !$('weather-panel').classList.contains('hidden');
   document.body.classList.toggle('controls-open', controlsOpen);
@@ -963,8 +963,7 @@ function pad3(n) { return (n < 10 ? '00' : n < 100 ? '0' : '') + n; }
 /* ---------------------------------------------------------------- selection & follow */
 function selectAircraft(hex) {
   selected = hex || '';
-  /* Closing the panel or picking another plane stops following. */
-  if (selected !== followHex) { followHex = ''; followTrail = []; }
+  /* Closing the card or tapping the map leaves follow running. */
   if (selected) renderDetail();
   updateChrome();
 }
@@ -1160,6 +1159,7 @@ $('btn-home').addEventListener('click', function () { show($('confirm'), true); 
 $('confirm-cancel').addEventListener('click', function () { show($('confirm'), false); });
 $('confirm-ok').addEventListener('click', function () { show($('confirm'), false); closeOverlays(); show($('settings'), true); $('home-text').focus(); syncPanels(); });
 $('detail-close').addEventListener('click', function () { selectAircraft(''); });
+$('follow-chip').addEventListener('click', function () { stopFollow(); });
 $('btn-follow').addEventListener('click', function () {
   if (!selected) return;
   if (followHex === selected) stopFollow();

@@ -13,7 +13,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css?v=7">
+<link rel="stylesheet" href="app.css?v=8">
 </head>
 <body>
 <div id="app">
@@ -31,7 +31,7 @@
     </div>
   </header>
 
-  <div id="follow-chip" class="chip hidden"></div>
+  <button id="follow-chip" class="chip hidden" type="button"></button>
   <div id="banner" class="banner hidden"></div>
   <div id="demo-badge" class="status-pill demo hidden">DEMO SIMULATION</div>
 
@@ -99,7 +99,7 @@
     <h2>FIND AND FOLLOW A FLIGHT <small>(callsign, flight number or ICAO hex)</small></h2>
     <form id="find-form" class="row"><input id="find-text" maxlength="8" placeholder="e.g. SWA1423" autocapitalize="characters" autocomplete="off" spellcheck="false"><button class="btn" type="submit">Find</button><button id="find-cancel" class="btn" type="button">Cancel</button></form>
     <p id="find-status" class="source"></p>
-    <p class="source">Following keeps the flight selected and draws the path it has flown (last 128 positions). You can also tap an aircraft and choose Follow. Close its panel or tap the map to stop.</p>
+    <p class="source">Following keeps the flight centered and draws its path. Tap the FOLLOWING badge or Stop following in its details panel to return home.</p>
   </section>
 
   <!-- Settings: ring colors (as on the 7B) plus the paired-phone settings -->
@@ -159,7 +159,7 @@
     </div>
   </section>
 </div>
-<script src="config.js?v=7"></script>
-<script src="app.js?v=7"></script>
+<script src="config.js?v=8"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>
