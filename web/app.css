@@ -52,7 +52,7 @@ button { cursor: pointer; }
 .banner.emergency { background: #991b1b; border-color: #fca5a5; }
 .card { position: absolute; z-index: 12; border-radius: 5px; }
 .follow-btn { display: block; width: 100%; margin: 0 0 8px; padding: 10px 12px; font-weight: 600; touch-action: manipulation; }
-#follow-chip { cursor: pointer; touch-action: manipulation; padding: 6px 10px; z-index: 25; border: 0; }
+#follow-chip { cursor: pointer; touch-action: manipulation; padding: 6px 10px; z-index: 25; border: 1px solid #ff2ed1; color: #ff2ed1; }
 .status-pill { position: absolute; z-index: 12; background: rgba(0,0,0,.8); color: #fff; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
 .demo { color: #ffd166; border: 1px solid #a37b1d; }
 
