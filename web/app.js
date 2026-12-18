@@ -1258,20 +1258,17 @@ poll();
 requestAnimationFrame(frame);
 setInterval(updateChrome, 2000);
 
-if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  var swRefreshing = false;
-  navigator.serviceWorker.addEventListener('controllerchange', function () {
-    if (swRefreshing) return;
-    swRefreshing = true;
-    window.location.reload();
-  });
-  window.addEventListener('load', function () {
-    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(function (reg) {
-      document.addEventListener('visibilitychange', function () {
-        if (document.visibilityState === 'visible') reg.update();
-      });
-    }).catch(function () {});
-  });
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations().then(function (regs) {
+    for (var i = 0; i < regs.length; i++) regs[i].unregister();
+  }).catch(function () {});
+}
+if (window.caches && caches.keys) {
+  caches.keys().then(function (keys) {
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf('flight-web-') === 0) caches.delete(keys[i]);
+    }
+  }).catch(function () {});
 }
 window.FlightWeb = { state: function () { return { S: S, selected: selected, followHex: followHex, view: view, count: order.length, demo: demo() }; } };
 })();
