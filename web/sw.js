@@ -1,7 +1,7 @@
 /* Offline shell cache for the PWA. API and tiles always go to the network.
    Shell fetches skip Safari's HTTP cache so a new deploy is picked up immediately. */
-var CACHE = 'flight-web-v3';
-var SHELL = ['./', './index.html', './app.css', './app.css?v=3', './app.js', './app.js?v=3', './config.js', './config.js?v=3', './manifest.json', './icons/icon.svg', './icons/icon-192.png', './icons/apple-touch-icon.png'];
+var CACHE = 'flight-web-v4';
+var SHELL = ['./', './index.html', './app.css', './app.css?v=4', './app.js', './app.js?v=4', './config.js', './config.js?v=4', './manifest.json', './icons/icon.svg', './icons/icon-192.png', './icons/apple-touch-icon.png'];
 self.addEventListener('install', function (e) { e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(SHELL); })); self.skipWaiting(); });
 self.addEventListener('activate', function (e) {
   e.waitUntil(caches.keys().then(function (ks) {

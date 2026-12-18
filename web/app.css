@@ -107,28 +107,11 @@ input { background: var(--navy2); border: 1px solid var(--cyan); border-radius: 
 .ring-swatch { color: #000 !important; }
 .ring-swatch.on { border: 3px solid #000; }
 
-/* Secondary attribution steps aside while Controls is open so it cannot cover buttons. */
-body.controls-open #map-status,
-body.controls-open #rain-status,
-body.controls-open #wx-status { display: none !important; }
-
 /* ---------- Landscape (iPad 1024x768 and iPhone 844x390) ---------- */
 body.landscape .banner { left: calc(8px + var(--sal)); right: auto; transform: none; top: calc(var(--sat) + var(--top) + 6px);
   width: calc(100% - var(--side) - 36px - var(--sal) - var(--sar)); max-width: 460px; max-height: 44px; overflow: hidden; }
 body.landscape #follow-chip { left: calc(8px + var(--sal)); right: auto; top: calc(var(--sat) + var(--top) + 6px); }
 body.landscape.has-banner #follow-chip { top: calc(var(--sat) + var(--top) + 52px); }
-body.landscape #map-status { left: calc(12px + var(--sal)); top: calc(var(--sat) + var(--top) + 8px); max-width: calc(100% - var(--side) - 48px); }
-body.landscape.following #map-status { top: calc(var(--sat) + var(--top) + 36px); }
-body.landscape #rain-status { left: calc(12px + var(--sal)); top: calc(var(--sat) + var(--top) + 30px); max-width: calc(100% - var(--side) - 48px); }
-body.landscape.following #rain-status { top: calc(var(--sat) + var(--top) + 58px); }
-body.landscape #wx-status { left: calc(12px + var(--sal)); top: calc(var(--sat) + var(--top) + 52px); max-width: calc(100% - var(--side) - 48px); }
-body.landscape.following #wx-status { top: calc(var(--sat) + var(--top) + 80px); }
-body.landscape.has-banner #map-status { top: calc(var(--sat) + var(--top) + 52px); }
-body.landscape.has-banner #rain-status { top: calc(var(--sat) + var(--top) + 74px); }
-body.landscape.has-banner #wx-status { top: calc(var(--sat) + var(--top) + 96px); }
-body.landscape.has-banner.following #map-status { top: calc(var(--sat) + var(--top) + 80px); }
-body.landscape.has-banner.following #rain-status { top: calc(var(--sat) + var(--top) + 102px); }
-body.landscape.has-banner.following #wx-status { top: calc(var(--sat) + var(--top) + 124px); }
 body.landscape #demo-badge { left: calc(12px + var(--sal)); top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); right: auto; }
 body.landscape.controls-open #demo-badge { display: none; }
 body.landscape .side { right: calc(10px + var(--sar)); width: var(--side); display: block;
@@ -161,12 +144,6 @@ body.portrait .tb { flex: 1 1 0; min-width: 0; padding: 0 1px; font-size: 11px; 
 body.portrait #bottom span { padding: 0 6px; font-size: 12px; }
 body.portrait #btm-age { flex: 1.2 1 0; }
 body.portrait .banner { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); transform: none; top: calc(var(--sat) + var(--top) + 6px); max-width: none; width: auto; font-size: 13px; }
-body.portrait #map-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 8px); max-width: calc(100% - 24px); }
-body.portrait #rain-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 30px); max-width: calc(100% - 24px); }
-body.portrait #wx-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 52px); max-width: calc(100% - 24px); }
-body.portrait.has-banner #map-status { top: calc(var(--sat) + var(--top) + 52px); }
-body.portrait.has-banner #rain-status { top: calc(var(--sat) + var(--top) + 74px); }
-body.portrait.has-banner #wx-status { top: calc(var(--sat) + var(--top) + 96px); }
 body.portrait #follow-chip { left: auto; right: calc(6px + var(--sar)); top: calc(var(--sat) + var(--top) + 8px); }
 body.portrait.has-banner #follow-chip { top: calc(var(--sat) + var(--top) + 50px); }
 body.portrait #demo-badge { top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); right: auto; left: calc(8px + var(--sal)); }

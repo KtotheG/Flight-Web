@@ -806,14 +806,13 @@ function drawWx() {
   ctx.restore();
 }
 
-var photoCoverage = 1;
 function frame(now) {
   var dt = Math.min(0.1, (now - lastFrame) / 1000 || 0.016);
   lastFrame = now;
   glide(dt);
   updateCamera(dt, Date.now());
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-  photoCoverage = drawBasemap();
+  drawBasemap();
   drawSectional();
   drawRain();
   drawSweep(Date.now());
@@ -844,33 +843,6 @@ function updateDynamicText() {
   else show(b, false);
   document.body.classList.toggle('has-banner', !!banner);
   if (selected && aircraft[selected]) renderDetail();
-  updateStatusPills();
-}
-function updateStatusPills() {
-  var ms = $('map-status');
-  if (S.photo) { ms.textContent = demo() ? 'Demo basemap' : photoCoverage < 0.5 ? 'Photo loading / unavailable' : 'Recorded imagery (Sentinel-2 / NASA VIIRS)'; show(ms, true); }
-  else show(ms, false);
-  var rs = $('rain-status');
-  if (S.rain) {
-    if (demo()) rs.textContent = 'Demo precipitation';
-    else if (rainInfo && rainInfo.frame) {
-      var t = new Date(rainInfo.frame.time * 1000);
-      var stale = rainInfo.failed || Date.now() / 1000 - rainInfo.frame.time >= 900;
-      rs.textContent = 'RainViewer.com | Radar ' + pad2(t.getUTCHours()) + ':' + pad2(t.getUTCMinutes()) + ' UTC' + (stale ? ' | STALE' : '') + ' | Blank may mean no coverage';
-    } else rs.textContent = rainInfo && rainInfo.failed ? 'RainViewer.com | Precipitation unavailable' : 'RainViewer.com | Loading precipitation';
-    show(rs, true);
-  } else show(rs, false);
-  var ws = $('wx-status');
-  var grid = S.layers & 15, cat = S.layers & 16;
-  if (grid || cat || (S.layers & 32)) {
-    var parts = [];
-    if (grid) parts.push(wxGrid ? 'Open-Meteo.com' : 'Open-Meteo loading/unavailable');
-    if (cat) parts.push(metars ? 'aviationweather.gov METAR' : 'METAR loading/unavailable');
-    if (S.layers & 32) parts.push('FAA VFR Sectional');
-    var stale2 = (grid && wxGridFailed) || (cat && metarFailed);
-    ws.textContent = parts.join(' | ') + (stale2 ? ' | STALE' : '');
-    show(ws, true);
-  } else show(ws, false);
   show($('demo-badge'), demo());
 }
 
