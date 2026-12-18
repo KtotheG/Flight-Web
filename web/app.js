@@ -42,7 +42,7 @@ var selected = '', followHex = '';
 var followTrail = [];
 var view = { lat: 0, lon: 0 };           /* camera centre */
 var followLocked = false, acquireStart = 0, acquireFrom = null;
-var provider = '', lastUpdate = 0, feedOk = false, feedFails = 0, autoDemo = false;
+var provider = '', lastUpdate = 0, feedOk = false, feedFails = 0;
 var demoMode = false;
 var pollTimer = null, lastFrame = 0, sweepPhase = 0;
 var controlsOpen = false, wxTab = 'metar', station = '';
@@ -54,7 +54,7 @@ var wxGrid = null, wxGridKey = '', wxGridAt = 0, wxGridFailed = false;
 var metars = null, metarKey = '', metarAt = 0, metarFailed = false;
 var notice = '';
 
-function demo() { return S.demo || autoDemo; }
+function demo() { return !!S.demo; }
 function home() { return S.home || { lat: 32.1161, lon: -110.9410 }; }
 function ringColor() { return S.ringRgb || RING_COLORS[S.ring].rgb; }
 
@@ -112,23 +112,42 @@ function api(path, opts) {
 function apiJson(path) { return api(path).then(function (r) { return r.status === 204 ? null : r.json(); }); }
 
 function tile(url) {
+  var now = Date.now();
   var t = tiles[url];
-  if (t) return t.ok ? t.img : null;
-  t = tiles[url] = { img: new Image(), ok: false, failed: false };
+  if (t && t.ok) return t.img;
+  if (t && t.loading) return null;
+  if (t && t.failed && (t.tries >= 5 || now < t.retryAt)) return null;
+  t = t || (tiles[url] = { tries: 0 });
+  tiles[url] = t;
+  t.gen = (t.gen || 0) + 1;
+  var gen = t.gen;
+  t.img = new Image();
+  t.ok = false;
+  t.failed = false;
+  t.loading = true;
   t.img.crossOrigin = 'anonymous';
-  t.img.onload = function () { t.ok = true; };
-  t.img.onerror = function () { t.failed = true; t.retry = Date.now() + 30000; };
+  t.img.onload = function () {
+    if (t.gen !== gen) return;
+    t.ok = true; t.loading = false; t.failed = false; t.tries = 0;
+  };
+  t.img.onerror = function () {
+    if (t.gen !== gen) return;
+    t.loading = false; t.ok = false; t.failed = true;
+    t.tries = (t.tries || 0) + 1;
+    var wait = [3000, 6000, 12000, 12000, 12000][t.tries - 1] || 12000;
+    t.retryAt = t.tries >= 5 ? Infinity : Date.now() + wait;
+  };
   t.img.src = url;
   return null;
 }
-setInterval(function () {
-  var now = Date.now(), keys = Object.keys(tiles);
+function resetTileRetries() {
+  var keys = Object.keys(tiles);
   for (var i = 0; i < keys.length; i++) {
     var t = tiles[keys[i]];
-    if (t.failed && now > t.retry) delete tiles[keys[i]];
+    if (t && t.failed) { t.tries = 0; t.retryAt = 0; t.loading = false; }
   }
-  if (keys.length > 900) tiles = {};
-}, 15000);
+}
+setInterval(function () { if (Object.keys(tiles).length > 900) tiles = {}; }, 15000);
 
 /* Draw a slippy tile layer covering the screen. urlFn(z, x, y). */
 function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
@@ -237,7 +256,7 @@ function shapePath(c, sym, s) {
     c.moveTo(0, -0.48 * s); c.lineTo(0.42 * s, 0.36 * s); c.lineTo(-0.42 * s, 0.36 * s); c.closePath();
   }
 }
-function drawSymbol(c, sym, x, y, span, track, color, selectedRing) {
+function drawSymbol(c, sym, x, y, span, track, color, selectedRing, heavy) {
   var unknown = track === null || track === undefined || isNaN(track);
   if (selectedRing) {
     c.beginPath(); c.arc(x, y, span / 2 + 4, 0, 2 * Math.PI);
@@ -248,16 +267,17 @@ function drawSymbol(c, sym, x, y, span, track, color, selectedRing) {
   c.rotate(unknown ? 0 : track * D2R);
   if (sym <= 3) {
     var s = sym === 1 ? Math.max(10, span * 0.7) : sym === 3 ? span * 1.3 : span;
-    planePath(c, s * 1.12); c.fillStyle = '#000'; c.fill();
+    planePath(c, s * (heavy ? 1.28 : 1.12)); c.fillStyle = heavy ? '#1a0018' : '#000'; c.fill();
+    if (heavy) { c.lineWidth = 3; c.strokeStyle = '#0b1020'; c.stroke(); }
     planePath(c, s); c.fillStyle = color; c.fill();
   } else {
     c.lineJoin = 'round'; c.lineCap = 'round';
     if (sym === 5) {
-      shapePath(c, sym, span * 1.18); c.strokeStyle = '#000'; c.lineWidth = 5; c.stroke();
-      shapePath(c, sym, span); c.strokeStyle = color; c.lineWidth = 2.5; c.stroke();
+      shapePath(c, sym, span * (heavy ? 1.32 : 1.18)); c.strokeStyle = heavy ? '#0b1020' : '#000'; c.lineWidth = heavy ? 7 : 5; c.stroke();
+      shapePath(c, sym, span); c.strokeStyle = color; c.lineWidth = heavy ? 3.5 : 2.5; c.stroke();
     } else {
-      shapePath(c, sym, span * 1.18); c.fillStyle = '#000'; c.fill();
-      if (sym === 7) { c.strokeStyle = '#000'; c.lineWidth = 4; c.stroke(); }
+      shapePath(c, sym, span * (heavy ? 1.32 : 1.18)); c.fillStyle = heavy ? '#1a0018' : '#000'; c.fill();
+      if (sym === 7 || heavy) { c.strokeStyle = heavy ? '#0b1020' : '#000'; c.lineWidth = heavy ? 4 : 4; c.stroke(); }
       shapePath(c, sym, span); c.fillStyle = color; c.fill();
       if (sym === 7) { c.strokeStyle = color; c.lineWidth = 2; c.stroke(); }
     }
@@ -343,7 +363,7 @@ function ingest(list, prov, now) {
 }
 
 /* Demo simulation: deterministic traffic around home, moving continuously. */
-var demoSeed = null;
+var demoSeed = null, crowdN = 0;
 function demoTraffic(now) {
   if (!demoSeed) {
     demoSeed = [];
@@ -357,6 +377,11 @@ function demoTraffic(now) {
         alt: cs[i][2] === 'C1' ? 'ground' : 1800 + (i * 5300) % 36000, turn: (i % 3 - 1) * 0.25, sq: '1200', r: 'N' + (100 + i) + 'FW' });
     }
     demoSeed[3].sq = '7700';
+    for (var k = 0; k < crowdN; k++) {
+      demoSeed.push({ hex: ('c' + (0xb0000 + k * 97).toString(16)).slice(0, 6), flight: 'N' + (1000 + k), t: 'C172', category: 'A1',
+        brg: (k * 13) % 360, dist: (k % 12) * 0.22, spd: 0, hdg: (k * 29) % 360, gs: 110,
+        alt: 4000 + (k % 18) * 900, turn: 0, sq: '1200', r: 'N' + (1000 + k) });
+    }
     demoSeed.t0 = now;
   }
   var dt = (now - demoSeed.t0) / 1000;
@@ -393,8 +418,8 @@ function poll() {
     schedule(POLL_MS);
   }).catch(function () {
     feedOk = false; feedFails++;
-    if (feedFails >= 2) { autoDemo = true; updateChrome(); }
-    schedule(feedFails > 3 ? 15000 : 4000);
+    updateChrome();
+    schedule(feedFails <= 1 ? 4000 : feedFails === 2 ? 8000 : 15000);
   });
 }
 function schedule(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); }
@@ -698,26 +723,72 @@ function roundRect(c, x, y, w, h, r) {
 }
 
 var hitBoxes = [];
+function labelRank(a, x, y) {
+  var rank = 0;
+  if (a.hex === selected) rank += 400000;
+  if (a.hex === followHex) rank += 300000;
+  if (a.emergency) rank += 200000;
+  if (alertState.hex === a.hex && Date.now() / 1000 < alertState.until) rank += 100000;
+  var dx = x - W / 2, dy = y - H / 2;
+  rank += Math.max(0, 8000 - Math.sqrt(dx * dx + dy * dy));
+  return rank;
+}
+function labelsOverlap(box, placed) {
+  for (var i = 0; i < placed.length; i++) {
+    var p = placed[i];
+    if (box.x < p.x + p.w && box.x + box.w > p.x && box.y < p.y + p.h && box.y + box.h > p.y) return true;
+  }
+  return false;
+}
 function drawAircraft() {
   hitBoxes = [];
   var span = clamp(Math.min(W, H) / 26, 20, 30);
   ctx.font = '600 12px -apple-system, Helvetica, Arial, sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  var items = [];
   for (var i = 0; i < order.length; i++) {
     var a = aircraft[order[i]];
     if (!a || !altPasses(a)) continue;
     var p = project(a.dLat, a.dLon);
     if (p.x < -40 || p.y < -40 || p.x > W + 40 || p.y > H + 40) continue;
-    var col = a.emergency ? '#ff3b30' : ringColor();
-    drawSymbol(ctx, symbolFor(a.category), p.x, p.y, span, a.track, col, a.hex === selected);
+    var followed = a.hex === followHex;
+    var drawSpan = followed ? span * 1.15 : span;
+    var col = followed ? '#ff2ed1' : (a.emergency ? '#ff3b30' : ringColor());
+    if (!followed) drawSymbol(ctx, symbolFor(a.category), p.x, p.y, drawSpan, a.track, col, a.hex === selected);
     var cap = (a.callsign || a.hex.toUpperCase()) + (a.track === null ? ' ?' : '');
-    var tw = ctx.measureText(cap).width + 8;
-    var ly = p.y + span / 2 + 11;
-    roundRect(ctx, p.x - tw / 2, ly - 8, tw, 16, 3);
+    items.push({ a: a, p: p, cap: cap, tw: ctx.measureText(cap).width + 8, ly: p.y + drawSpan / 2 + 11, rank: labelRank(a, p.x, p.y), span: drawSpan, followed: followed });
+    hitBoxes.push({ hex: a.hex, x: p.x, y: p.y, r: Math.max(22, drawSpan) });
+  }
+  for (var f = 0; f < items.length; f++) {
+    if (!items[f].followed) continue;
+    var fp = items[f];
+    var pulse = 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(Date.now() / 260));
+    ctx.beginPath(); ctx.arc(fp.p.x, fp.p.y, fp.span * 0.95, 0, 2 * Math.PI);
+    ctx.strokeStyle = 'rgba(255,46,209,' + pulse.toFixed(3) + ')'; ctx.lineWidth = 3; ctx.stroke();
+    drawSymbol(ctx, symbolFor(fp.a.category), fp.p.x, fp.p.y, fp.span, fp.a.track, '#ff2ed1', true, true);
+  }
+  items.sort(function (u, v) { return v.rank - u.rank; });
+  var placed = [];
+  for (var n = 0; n < items.length; n++) {
+    var it = items[n];
+    var box = { x: it.p.x - it.tw / 2 - 2, y: it.ly - 10, w: it.tw + 4, h: 20 };
+    var must = it.a.hex === selected || it.a.hex === followHex || it.a.emergency;
+    if (!must && labelsOverlap(box, placed)) continue;
+    if (it.followed) continue;
+    placed.push(box);
+    roundRect(ctx, it.p.x - it.tw / 2, it.ly - 8, it.tw, 16, 3);
     ctx.fillStyle = 'rgba(4, 14, 24, 0.78)'; ctx.fill();
-    ctx.fillStyle = a.emergency ? '#ff6b61' : '#e8f7ff';
-    ctx.fillText(cap, p.x, ly);
-    hitBoxes.push({ hex: a.hex, x: p.x, y: p.y, r: Math.max(22, span) });
+    ctx.fillStyle = it.a.emergency ? '#ff6b61' : '#e8f7ff';
+    ctx.fillText(it.cap, it.p.x, it.ly);
+  }
+  for (var m = 0; m < items.length; m++) {
+    if (!items[m].followed) continue;
+    var fl = items[m];
+    roundRect(ctx, fl.p.x - fl.tw / 2, fl.ly - 8, fl.tw, 16, 3);
+    ctx.fillStyle = 'rgba(26, 0, 24, 0.92)'; ctx.fill();
+    ctx.strokeStyle = '#ff2ed1'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = '#ff2ed1';
+    ctx.fillText(fl.cap, fl.p.x, fl.ly);
   }
 }
 
@@ -775,14 +846,13 @@ function drawWx() {
   ctx.restore();
 }
 
-var photoCoverage = 1;
 function frame(now) {
   var dt = Math.min(0.1, (now - lastFrame) / 1000 || 0.016);
   lastFrame = now;
   glide(dt);
   updateCamera(dt, Date.now());
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-  photoCoverage = drawBasemap();
+  drawBasemap();
   drawSectional();
   drawRain();
   drawSweep(Date.now());
@@ -811,34 +881,8 @@ function updateDynamicText() {
   var b = $('banner');
   if (banner) { b.textContent = banner.text; b.classList.toggle('emergency', banner.emergency); show(b, true); }
   else show(b, false);
+  document.body.classList.toggle('has-banner', !!banner);
   if (selected && aircraft[selected]) renderDetail();
-  updateStatusPills();
-}
-function updateStatusPills() {
-  var ms = $('map-status');
-  if (S.photo) { ms.textContent = demo() ? 'Demo basemap' : photoCoverage < 0.5 ? 'Photo loading / unavailable' : 'Recorded imagery (Sentinel-2 / NASA VIIRS)'; show(ms, true); }
-  else show(ms, false);
-  var rs = $('rain-status');
-  if (S.rain) {
-    if (demo()) rs.textContent = 'Demo precipitation';
-    else if (rainInfo && rainInfo.frame) {
-      var t = new Date(rainInfo.frame.time * 1000);
-      var stale = rainInfo.failed || Date.now() / 1000 - rainInfo.frame.time >= 900;
-      rs.textContent = 'RainViewer.com | Radar ' + pad2(t.getUTCHours()) + ':' + pad2(t.getUTCMinutes()) + ' UTC' + (stale ? ' | STALE' : '') + ' | Blank may mean no coverage';
-    } else rs.textContent = rainInfo && rainInfo.failed ? 'RainViewer.com | Precipitation unavailable' : 'RainViewer.com | Loading precipitation';
-    show(rs, true);
-  } else show(rs, false);
-  var ws = $('wx-status');
-  var grid = S.layers & 15, cat = S.layers & 16;
-  if (grid || cat || (S.layers & 32)) {
-    var parts = [];
-    if (grid) parts.push(wxGrid ? 'Open-Meteo.com' : 'Open-Meteo loading/unavailable');
-    if (cat) parts.push(metars ? 'aviationweather.gov METAR' : 'METAR loading/unavailable');
-    if (S.layers & 32) parts.push('FAA VFR Sectional');
-    var stale2 = (grid && wxGridFailed) || (cat && metarFailed);
-    ws.textContent = parts.join(' | ') + (stale2 ? ' | STALE' : '');
-    show(ws, true);
-  } else show(ws, false);
   show($('demo-badge'), demo());
 }
 
@@ -860,14 +904,15 @@ function updateChrome() {
   $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
   $('btn-demo').textContent = 'Demo simulation: ' + (S.demo ? 'On' : 'Off');
   var online = navigator.onLine !== false;
-  $('btm-wifi').textContent = demo() ? (autoDemo && !S.demo ? 'Live feed unreachable' : 'Demo mode') : online ? (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)') : 'Offline';
-  $('hdr-location').textContent = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'Home location required';
-  $('hdr-status').textContent = notice || (demo() ? 'Simulated traffic' : feedOk ? (provider || 'Live') : 'Connecting');
+  $('btm-wifi').textContent = demo() ? 'Demo mode' : !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)');
+  var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
+  $('home-current').textContent = 'Current home: ' + homeLine;
+  $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
   $('traffic').textContent = order.length ? visibleCount() + ' aircraft shown' : 'Traffic unavailable';
   var lbs = document.querySelectorAll('.layer');
   for (var i = 0; i < lbs.length; i++) lbs[i].classList.toggle('on', !!(S.layers & (1 << i)));
   var chips = $('follow-chip');
-  if (followHex && aircraft[followHex]) { chips.textContent = 'FOLLOWING  ' + (aircraft[followHex].callsign || followHex.toUpperCase()); show(chips, true); }
+  if (followHex && aircraft[followHex]) { chips.textContent = 'FOLLOWING  ' + (aircraft[followHex].callsign || followHex.toUpperCase()) + '  \u00d7'; show(chips, true); }
   else show(chips, false);
   var detOpen = !$('detail-panel').classList.contains('hidden'), wxOpen = !$('weather-panel').classList.contains('hidden');
   document.body.classList.toggle('controls-open', controlsOpen);
@@ -930,14 +975,16 @@ function renderDetail() {
   if ($('detail-body').textContent !== txt) $('detail-body').textContent = txt;
   $('detail-source').textContent = (a.type ? a.type + '  ' : '') + (a.reg ? a.reg + '  ' : '') + SYMBOL_NAMES[symbolFor(a.category)] +
     (followHex === a.hex ? '\nFollowing: path shows last ' + followTrail.length + ' positions' : '');
+  var following = followHex === a.hex;
+  $('btn-follow').textContent = following ? 'Stop following' : 'Follow';
+  $('btn-follow').classList.toggle('on', following);
 }
 function pad3(n) { return (n < 10 ? '00' : n < 100 ? '0' : '') + n; }
 
 /* ---------------------------------------------------------------- selection & follow */
 function selectAircraft(hex) {
   selected = hex || '';
-  /* Closing the panel or picking another plane stops following. */
-  if (selected !== followHex) { followHex = ''; followTrail = []; }
+  /* Closing the card or tapping the map leaves follow running. */
   if (selected) renderDetail();
   updateChrome();
 }
@@ -949,6 +996,14 @@ function startFollow(hex) {
   followHex = hex;
   followLocked = false; acquireStart = Date.now(); acquireFrom = { lat: view.lat, lon: view.lon };
   schedule(200);
+  renderDetail();
+  updateChrome();
+}
+function stopFollow() {
+  followHex = '';
+  followTrail = [];
+  followLocked = false;
+  if (selected && aircraft[selected]) renderDetail();
   updateChrome();
 }
 function doFind(q) {
@@ -996,7 +1051,7 @@ function showReport() {
 }
 function cycleFavorite() {
   var fav = S.favorites;
-  if (!fav.length) { notice = 'No saved airports yet'; updateChrome(); return; }
+  if (!fav.length) { $('weather-report').textContent = 'No saved airports yet'; return; }
   var idx = fav.indexOf(station);
   var next = idx < 0 ? fav[0] : fav[idx + 1];
   if (!next) { station = ''; $('station').value = ''; $('weather-report').textContent = 'Weather unavailable'; return; }
@@ -1125,6 +1180,12 @@ $('btn-home').addEventListener('click', function () { show($('confirm'), true); 
 $('confirm-cancel').addEventListener('click', function () { show($('confirm'), false); });
 $('confirm-ok').addEventListener('click', function () { show($('confirm'), false); closeOverlays(); show($('settings'), true); $('home-text').focus(); syncPanels(); });
 $('detail-close').addEventListener('click', function () { selectAircraft(''); });
+$('follow-chip').addEventListener('click', function () { stopFollow(); });
+$('btn-follow').addEventListener('click', function () {
+  if (!selected) return;
+  if (followHex === selected) stopFollow();
+  else startFollow(selected);
+});
 document.querySelectorAll('.layer').forEach(function (b) {
   b.addEventListener('click', function () {
     S.layers ^= 1 << (+b.getAttribute('data-layer')); persist();
@@ -1155,7 +1216,23 @@ $('setup-form').addEventListener('submit', function (e) { e.preventDefault(); re
 $('btn-gps').addEventListener('click', useGps);
 $('setup-gps').addEventListener('click', useGps);
 $('settings-station-form').addEventListener('submit', function (e) { e.preventDefault(); lookupStation($('settings-station').value, true); show($('settings'), false); $('settings-station').blur(); });
-$('btn-demo').addEventListener('click', function () { S.demo = !S.demo; persist(); aircraft = {}; order = []; demoSeed = null; autoDemo = false; feedFails = 0; schedule(50); updateChrome(); });
+$('btn-demo').addEventListener('click', function () { S.demo = !S.demo; persist(); aircraft = {}; order = []; demoSeed = null; feedFails = 0; schedule(50); updateChrome(); });
+function wakeLive() {
+  resetTileRetries();
+  if (!demo()) schedule(0);
+}
+window.addEventListener('online', wakeLive);
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'visible') wakeLive();
+});
+
+/* Keep a finger-drag inside a panel on that panel. The map canvas uses touch-action: none. */
+['sheet', 'weather-panel', 'detail-panel', 'control-stack', 'layers-panel', 'toolbar'].forEach(function (id) {
+  var el = $(id);
+  if (!el) return;
+  el.addEventListener('touchstart', function (e) { e.stopPropagation(); }, { passive: true });
+  el.addEventListener('touchmove', function (e) { e.stopPropagation(); }, { passive: true });
+});
 
 /* taps on the canvas */
 var downAt = null;
@@ -1191,6 +1268,7 @@ updatePreview();
 view.lat = home().lat; view.lon = home().lon;
 var params = new URLSearchParams(location.search);
 if (params.get('demo') === '1') S.demo = true;
+if (params.get('crowd') === '1') { S.demo = true; crowdN = 160; S.range = 1000; }
 if (params.get('home') && !S.home) { var ph = parseLatLon(params.get('home')); if (ph) { S.home = ph; S.homeLabel = ph.lat.toFixed(4) + ', ' + ph.lon.toFixed(4); } }
 if (params.get('photo') === '1') S.photo = true;
 updateChrome();
@@ -1201,8 +1279,17 @@ poll();
 requestAnimationFrame(frame);
 setInterval(updateChrome, 2000);
 
-if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); });
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations().then(function (regs) {
+    for (var i = 0; i < regs.length; i++) regs[i].unregister();
+  }).catch(function () {});
+}
+if (window.caches && caches.keys) {
+  caches.keys().then(function (keys) {
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf('flight-web-') === 0) caches.delete(keys[i]);
+    }
+  }).catch(function () {});
 }
 window.FlightWeb = { state: function () { return { S: S, selected: selected, followHex: followHex, view: view, count: order.length, demo: demo() }; } };
 })();

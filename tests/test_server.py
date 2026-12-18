@@ -64,6 +64,29 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.get("/icons/apple-touch-icon.png")[0], 200)
         self.assertEqual(self.get("/healthz")[0], 200)
 
+    def test_shell_ignores_fixed_mtime(self):
+        """Container builds stamp files with 20 Oct 2018. That date must not 304 the app shell."""
+        ims = "Sat, 20 Oct 2018 01:46:40 GMT"
+        for path in ("/", "/app.js", "/sw.js", "/app.css", "/index.html"):
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path),
+                                         headers={"If-Modified-Since": ims})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200, path)
+                cc = r.headers.get("Cache-Control") or ""
+                self.assertIn("no-store", cc, path)
+                self.assertIn("must-revalidate", cc, path)
+                self.assertIsNone(r.headers.get("Last-Modified"), path)
+                etag = r.headers.get("ETag")
+                self.assertTrue(etag and etag.startswith('"') and etag.endswith('"'), path)
+            req304 = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path),
+                                             headers={"If-None-Match": etag, "If-Modified-Since": ims})
+            try:
+                urllib.request.urlopen(req304, timeout=10)
+                self.fail("expected 304 for %s" % path)
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 304, path)
+                self.assertIsNone(e.headers.get("Last-Modified"), path)
+
     def test_pwa_meta(self):
         _, _, html = self.get("/")
         for needle in (b"viewport-fit=cover", b"black-translucent", b"apple-touch-icon", b"manifest.json"):
@@ -77,7 +100,28 @@ class ServerTests(unittest.TestCase):
     def test_api_routes(self):
         self.calls.clear()
         self.assertEqual(self.get("/api/adsb?lat=32.1161&lon=-110.941&dist=40")[0], 200)
+        self.assertEqual(self.get("/api/aircraft?lat=32.1161&lon=-110.941&dist=40")[0], 200)
         self.assertIn("https://api.adsb.lol/v2/lat/32.1161/lon/-110.9410/dist/40", self.calls)
+
+    def test_adsb_falls_back_when_primary_fails(self):
+        orig = server.fetch
+        seen = []
+
+        def flaky(url, ttl=0, data=None, headers=None, max_bytes=0):
+            seen.append(url)
+            if "adsb.lol" in url:
+                raise server.Bad("upstream unavailable", 502, "timeout")
+            return 200, "application/json", b'{"ac":[{"hex":"abc123"}]}'
+
+        server.fetch = flaky
+        try:
+            status, _, body = self.get("/api/adsb?lat=32.1161&lon=-110.941&dist=10")
+        finally:
+            server.fetch = orig
+        self.assertEqual(status, 200)
+        self.assertIn(b"abc123", body)
+        self.assertTrue(any("adsb.lol" in u for u in seen))
+        self.assertIn("https://api.airplanes.live/v2/point/32.1161/-110.9410/10", seen)
         self.assertEqual(self.get("/api/metar?bbox=31.6,-111.6,32.7,-110.3")[0], 200)
         self.assertEqual(self.get("/api/weather?latitude=32.1&longitude=-110.9&current=temperature_2m")[0], 200)
         self.assertEqual(self.get("/api/rainviewer")[0], 200)
@@ -108,6 +152,93 @@ class ServerTests(unittest.TestCase):
     def test_path_traversal_blocked(self):
         status, _, body = self.get("/../server.py")
         self.assertNotIn(b"def make_server", body)
+
+    def test_errors_are_sanitized(self):
+        orig = server.fetch
+
+        def explode(url, ttl=0, data=None, headers=None, max_bytes=0):
+            raise RuntimeError("SECRET_TOKEN traceback /opt/server.py line 12")
+
+        server.fetch = explode
+        try:
+            status, _, body = self.get("/api/rainviewer")
+        finally:
+            server.fetch = orig
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body), {"error": "internal error"})
+        self.assertNotIn(b"SECRET_TOKEN", body)
+        self.assertNotIn(b"Traceback", body)
+        self.assertNotIn(b"server.py", body)
+
+        def upstream(url, ttl=0, data=None, headers=None, max_bytes=0):
+            raise server.Bad("upstream unavailable", 502, "upstream HTTP 503 from https://internal.example/secret")
+
+        server.fetch = upstream
+        try:
+            status, _, body = self.get("/api/rainviewer")
+        finally:
+            server.fetch = orig
+        self.assertEqual(status, 502)
+        self.assertEqual(json.loads(body), {"error": "upstream unavailable"})
+        self.assertNotIn(b"internal.example", body)
+        self.assertNotIn(b"503", body)
+        self.assertNotIn(b"secret", body)
+
+    def test_strict_query_validation(self):
+        app_wx = ("/api/weather?latitude=32.100,32.200&longitude=-110.900,-110.800"
+                  "&current=temperature_2m,wind_speed_10m,wind_direction_10m,cloud_cover,precipitation"
+                  "&temperature_unit=fahrenheit&wind_speed_unit=kn")
+        self.calls.clear()
+        self.assertEqual(self.get(app_wx)[0], 200)
+        self.assertTrue(any("temperature_unit=fahrenheit" in u and "wind_speed_unit=kn" in u for u in self.calls))
+        for path in ("/api/adsb?lat=0&lon=0&dist=10&extra=1",
+                     "/api/aircraft?lat=0&lon=0&dist=10&x=1",
+                     "/api/adsb?lat=0&lon=0&dist=10.5",
+                     "/api/weather?latitude=32&longitude=-110&bogus=1",
+                     "/api/weather?latitude=91&longitude=0",
+                     "/api/weather?latitude=1,2&longitude=1",
+                     "/api/weather?latitude=1&longitude=1&temperature_unit=kelvin",
+                     "/api/weather?latitude=1&longitude=1&current=../etc",
+                     "/api/metar?bbox=1,2,3,4&x=1",
+                     "/api/metar?bbox=0,-181,1,0",
+                     "/api/metar?bbox=1e2,0,2,1",
+                     "/api/geocode?q=tucson&x=1",
+                     "/api/weather-report?type=metar&ids=KTUS&x=1",
+                     "/api/weather-report?type=metar&ids=KTU",
+                     "/api/rainviewer?x=1",
+                     "/tiles/eox/2/1/1.jpg?x=1"):
+            status, _, body = self.get(path)
+            self.assertEqual(status, 400, path)
+            err = json.loads(body)["error"]
+            self.assertNotIn("\n", err)
+            self.assertNotIn("Traceback", err)
+            self.assertNotIn("Exception", err)
+
+    def test_rate_limit(self):
+        server._buckets.clear()
+        old = server.API_LIMIT
+        server.API_LIMIT = 3
+        try:
+            for _ in range(3):
+                self.assertEqual(self.get("/api/rainviewer")[0], 200)
+            status, _, body = self.get("/api/rainviewer")
+            self.assertEqual(status, 429)
+            self.assertEqual(json.loads(body), {"error": "too many requests"})
+            self.assertNotIn(b"Traceback", body)
+            self.assertEqual(self.get("/")[0], 200)
+            self.assertEqual(self.get("/healthz")[0], 200)
+        finally:
+            server.API_LIMIT = old
+            server._buckets.clear()
+        old_cap = server.MAX_INFLIGHT
+        server.MAX_INFLIGHT = 0
+        try:
+            with self.assertRaises(server.Bad) as caught:
+                self.orig_fetch("https://example.invalid/nope")
+            self.assertEqual(caught.exception.status, 429)
+            self.assertNotIn("example.invalid", str(caught.exception))
+        finally:
+            server.MAX_INFLIGHT = old_cap
 
     def test_js_syntax(self):
         node = shutil.which("node")

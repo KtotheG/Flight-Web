@@ -13,7 +13,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css?v=9">
 </head>
 <body>
 <div id="app">
@@ -31,51 +31,50 @@
     </div>
   </header>
 
-  <div id="follow-chip" class="chip hidden"></div>
+  <button id="follow-chip" class="chip hidden" type="button"></button>
   <div id="banner" class="banner hidden"></div>
-  <div id="header-card" class="chrome card"><span id="hdr-location">Home location required</span><span id="hdr-status">Starting</span></div>
-  <div id="map-status" class="status-pill hidden"></div>
-  <div id="rain-status" class="status-pill hidden"></div>
-  <div id="wx-status" class="status-pill hidden"></div>
   <div id="demo-badge" class="status-pill demo hidden">DEMO SIMULATION</div>
 
-  <aside id="weather-panel" class="chrome panel side hidden">
-    <div class="side-head"><span id="traffic">Traffic unavailable</span><button id="btn-phone" class="btn small">Phone</button></div>
-    <div class="side-head"><span>Airport weather</span><button id="btn-fav" class="btn small">Saved airports</button></div>
-    <div class="row"><input id="station" maxlength="4" placeholder="Airport ICAO" autocapitalize="characters" autocomplete="off" spellcheck="false"><button id="btn-lookup" class="btn">Lookup</button></div>
-    <div id="wx-tabs" class="tabs">
-      <button class="tab on" data-tab="metar">METAR</button><button class="tab" data-tab="taf">TAF</button><button class="tab" data-tab="atis">ATIS</button><button class="tab" data-tab="asos">ASOS</button><button class="tab" data-tab="awos">AWOS</button>
+  <div id="sheet">
+    <div id="sheet-head">
+      <button id="btn-rain" class="btn corner hidden">Weather radar<br>Off</button>
+      <button id="btn-controls" class="btn corner">Controls</button>
     </div>
-    <pre id="weather-report" class="report">Weather unavailable</pre>
-  </aside>
-
-  <aside id="detail-panel" class="chrome panel side detail hidden">
-    <div class="side-head"><span id="detail-title" class="detail-title">AIRCRAFT</span><button id="detail-close" class="btn small">Close</button></div>
-    <pre id="detail-body" class="report detail-body"></pre>
-    <div id="detail-source" class="source"></div>
-  </aside>
-
-  <div id="layers-panel" class="chrome card layers hidden">
-    <span class="layers-title">LAYERS</span>
-    <button class="btn layer" data-layer="0">Wind</button>
-    <button class="btn layer" data-layer="1">Cloud</button>
-    <button class="btn layer" data-layer="2">Precip</button>
-    <button class="btn layer" data-layer="3">Temp</button>
-    <button class="btn layer" data-layer="4">Airports</button>
-    <button class="btn layer" data-layer="5">Sectional</button>
+    <div id="control-stack">
+      <div id="layers-panel" class="chrome card layers hidden">
+        <span class="layers-title">LAYERS</span>
+        <button class="btn layer" data-layer="0">Wind</button>
+        <button class="btn layer" data-layer="1">Cloud</button>
+        <button class="btn layer" data-layer="2">Precip</button>
+        <button class="btn layer" data-layer="3">Temp</button>
+        <button class="btn layer" data-layer="4">Airports</button>
+        <button class="btn layer" data-layer="5">Sectional</button>
+      </div>
+      <div id="toolbar" class="toolbar hidden">
+        <button id="btn-range-cycle" class="btn">25 NM radius</button>
+        <button id="btn-mode" class="btn">Map: Radar</button>
+        <button id="btn-theme" class="btn">Theme</button>
+        <button id="btn-wifi" class="btn">Wi-Fi</button>
+        <button id="btn-home" class="btn">Set home location</button>
+        <button id="btn-settings2" class="btn">Settings</button>
+      </div>
+    </div>
+    <aside id="weather-panel" class="chrome panel side hidden">
+      <div class="side-head"><span id="traffic">Traffic unavailable</span><button id="btn-phone" class="btn small">Phone</button></div>
+      <div class="side-head"><span>Airport weather</span><button id="btn-fav" class="btn small">Saved airports</button></div>
+      <div class="row"><input id="station" maxlength="4" placeholder="Airport ICAO" autocapitalize="characters" autocomplete="off" spellcheck="false"><button id="btn-lookup" class="btn">Lookup</button></div>
+      <div id="wx-tabs" class="tabs">
+        <button class="tab on" data-tab="metar">METAR</button><button class="tab" data-tab="taf">TAF</button><button class="tab" data-tab="atis">ATIS</button><button class="tab" data-tab="asos">ASOS</button><button class="tab" data-tab="awos">AWOS</button>
+      </div>
+      <pre id="weather-report" class="report">Weather unavailable</pre>
+    </aside>
+    <aside id="detail-panel" class="chrome panel side detail hidden">
+      <div class="side-head"><span id="detail-title" class="detail-title">AIRCRAFT</span><button id="detail-close" class="btn small">Close</button></div>
+      <button id="btn-follow" class="btn follow-btn" type="button">Follow</button>
+      <pre id="detail-body" class="report detail-body"></pre>
+      <div id="detail-source" class="source"></div>
+    </aside>
   </div>
-
-  <div id="toolbar" class="toolbar hidden">
-    <button id="btn-range-cycle" class="btn">25 NM radius</button>
-    <button id="btn-mode" class="btn">Map: Radar</button>
-    <button id="btn-theme" class="btn">Theme</button>
-    <button id="btn-wifi" class="btn">Wi-Fi</button>
-    <button id="btn-home" class="btn">Set home location</button>
-    <button id="btn-settings2" class="btn">Settings</button>
-  </div>
-
-  <button id="btn-rain" class="btn corner hidden-ctl">Weather radar<br>Off</button>
-  <button id="btn-controls" class="btn corner">Controls</button>
 
   <footer id="bottom" class="chrome">
     <span id="btm-wifi">Wi-Fi --</span>
@@ -100,7 +99,7 @@
     <h2>FIND AND FOLLOW A FLIGHT <small>(callsign, flight number or ICAO hex)</small></h2>
     <form id="find-form" class="row"><input id="find-text" maxlength="8" placeholder="e.g. SWA1423" autocapitalize="characters" autocomplete="off" spellcheck="false"><button class="btn" type="submit">Find</button><button id="find-cancel" class="btn" type="button">Cancel</button></form>
     <p id="find-status" class="source"></p>
-    <p class="source">Following keeps the flight selected and draws the path it has flown (last 128 positions). Close its panel or tap the map to stop.</p>
+    <p class="source">Following keeps the flight centered and draws its path. Tap the FOLLOWING badge or Stop following in its details panel to return home.</p>
   </section>
 
   <!-- Settings: ring colors (as on the 7B) plus the paired-phone settings -->
@@ -126,6 +125,7 @@
         <h3>RADAR BACKGROUND</h3>
         <div class="btnrow"><button class="btn" data-theme="0">Cool</button><button class="btn" data-theme="1">Warm</button></div>
         <h3>HOME LOCATION</h3>
+        <p id="home-current" class="source">No home location set</p>
         <form id="home-form" class="row"><input id="home-text" maxlength="95" placeholder="123 Main St, Tucson, AZ" autocomplete="street-address"><button class="btn" type="submit">Set home</button></form>
         <div class="row"><button id="btn-gps" class="btn" type="button">Use current GPS</button><span id="home-status" class="source"></span></div>
         <p class="source">Street address, city/state, ZIP code, or lat, lon.</p>
@@ -141,6 +141,7 @@
   <section id="confirm" class="modal-back hidden">
     <div class="chrome modal small-modal">
       <p>Open home location setup? Your current home stays active until you confirm new coordinates.</p>
+      <p id="home-confirm" class="source"></p>
       <div class="row spread"><button id="confirm-cancel" class="btn">Cancel</button><button id="confirm-ok" class="btn">Continue</button></div>
     </div>
   </section>
@@ -158,7 +159,7 @@
     </div>
   </section>
 </div>
-<script src="config.js"></script>
-<script src="app.js"></script>
+<script src="config.js?v=9"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>
