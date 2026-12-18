@@ -33,10 +33,10 @@ button { cursor: pointer; }
 
 /* Top bar */
 #topbar { position: absolute; top: 0; left: 0; right: 0; padding: var(--sat) var(--sar) 0 var(--sal); height: calc(var(--top) + var(--sat));
-  display: flex; align-items: center; justify-content: space-between; border-width: 0 0 1px 0; z-index: 20; }
+  display: flex; align-items: center; justify-content: space-between; border-width: 0 0 1px 0; z-index: 35; touch-action: manipulation; }
 .brand { padding-left: 12px; color: var(--cyan); letter-spacing: 2px; font-size: 14px; white-space: nowrap; }
 .topbtns { display: flex; gap: 6px; padding-right: 8px; }
-.tb { height: 26px; padding: 0 10px; font-size: 13px; }
+.tb { height: 26px; padding: 0 10px; font-size: 13px; touch-action: manipulation; }
 .tb.toggle { color: #5f7787; }
 .tb.toggle.on { color: #fff; }
 
@@ -128,8 +128,9 @@ body.landscape #btn-controls { right: calc(10px + var(--sar)); bottom: calc(var(
 body.landscape #btn-rain { right: calc(118px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 132px; height: 42px; line-height: 1.15; padding: 2px; }
 body.landscape .overlay { top: calc(var(--sat) + var(--top)); bottom: calc(var(--sab) + var(--bottom)); }
 @media (orientation: landscape) and (max-height: 520px) {
-  body.landscape { --side: 300px; --top: 32px; }
-  body.landscape .tb { height: 24px; padding: 0 6px; font-size: 12px; }
+  body.landscape { --side: 300px; --top: 48px; }
+  body.landscape #topbar { align-items: flex-end; padding-top: max(var(--sat), 6px); padding-bottom: 4px; }
+  body.landscape .tb { height: 36px; padding: 0 10px; font-size: 13px; }
   body.landscape .side { top: calc(var(--sat) + var(--top) + 4px); bottom: calc(var(--sab) + var(--bottom) + 52px); right: calc(6px + var(--sar)); }
   body.landscape #btn-controls { width: 72px; height: 36px; }
   body.landscape #btn-rain { width: 108px; height: 36px; right: calc(84px + var(--sar)); }
