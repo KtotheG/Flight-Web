@@ -1,2 +1,0 @@
-# Flight-Web uses the Python 3 standard library only.
-# This manifest selects the Python web runtime so server.py is the app entrypoint.
