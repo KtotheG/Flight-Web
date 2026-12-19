@@ -26,7 +26,7 @@
       <button id="btn-alert" class="tb toggle">ALERT</button>
       <button id="btn-emrg" class="tb toggle">EMRG</button>
       <button id="btn-wx" class="tb toggle">WX</button>
-      <button id="btn-range" class="tb">25 NM &#9776;</button>
+      <button id="btn-range" class="tb" aria-controls="legend" aria-expanded="false">25 NM &#9776;</button>
       <button id="btn-settings" class="tb">SETTINGS</button>
     </div>
   </header>
@@ -84,14 +84,18 @@
   </footer>
 
   <!-- Symbol legend, opened from the range control -->
-  <section id="legend" class="overlay hidden">
-    <h2>SYMBOL LEGEND <small>(ADS-B emitter category)</small></h2>
-    <div id="legend-symbols" class="legend-grid"></div>
-    <h3>RANGE</h3>
-    <div id="legend-ranges" class="btnrow"></div>
-    <h3>ALTITUDE FILTER</h3>
-    <div id="legend-alts" class="btnrow"></div>
-    <button id="legend-close" class="btn legend-close">Close</button>
+  <section id="legend" class="overlay hidden" aria-labelledby="legend-title">
+    <div class="legend-header">
+      <h2 id="legend-title">SYMBOL LEGEND <small>(ADS-B emitter category)</small></h2>
+      <button id="legend-close" class="btn legend-close" type="button">Close</button>
+    </div>
+    <div class="legend-content" tabindex="0">
+      <div id="legend-symbols" class="legend-grid"></div>
+      <h3>RANGE</h3>
+      <div id="legend-ranges" class="btnrow"></div>
+      <h3>ALTITUDE FILTER</h3>
+      <div id="legend-alts" class="btnrow"></div>
+    </div>
   </section>
 
   <!-- Find and follow -->
@@ -99,7 +103,7 @@
     <h2>FIND AND FOLLOW A FLIGHT <small>(callsign, flight number or ICAO hex)</small></h2>
     <form id="find-form" class="row"><input id="find-text" maxlength="8" placeholder="e.g. SWA1423" autocapitalize="characters" autocomplete="off" spellcheck="false"><button class="btn" type="submit">Find</button><button id="find-cancel" class="btn" type="button">Cancel</button></form>
     <p id="find-status" class="source"></p>
-    <p class="source">Following keeps the flight centered and draws its path. Tap the FOLLOWING badge or Stop following in its details panel to return home.</p>
+    <p class="source">Following keeps the flight centered and draws its path. Tap the FOLLOWING badge or Stop following in the aircraft details to hold the current map view. Tap Home or the FREE MAP badge to return home.</p>
   </section>
 
   <!-- Settings: ring colors (as on the 7B) plus the paired-phone settings -->
