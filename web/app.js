@@ -1214,7 +1214,16 @@ function setRange(r) {
 }
 
 /* ---------------------------------------------------------------- events */
-function closeOverlays() { show($('legend'), false); show($('find'), false); show($('settings'), false); }
+function showLegend(open) {
+  show($('legend'), open);
+  $('btn-range').setAttribute('aria-expanded', String(open));
+}
+function closeLegend() {
+  showLegend(false);
+  $('btn-range').focus();
+  syncPanels();
+}
+function closeOverlays() { showLegend(false); show($('find'), false); show($('settings'), false); }
 $('btn-find').addEventListener('click', function () { var o = $('find').classList.contains('hidden'); closeOverlays(); show($('find'), o); $('find-status').textContent = ''; if (o) $('find-text').focus(); syncPanels(); });
 $('find-cancel').addEventListener('click', function () { show($('find'), false); syncPanels(); });
 $('find-form').addEventListener('submit', function (e) { e.preventDefault(); doFind($('find-text').value); $('find-text').blur(); });
@@ -1222,8 +1231,17 @@ $('btn-alert').addEventListener('click', function () { S.alerts ^= 1; persist();
 $('btn-emrg').addEventListener('click', function () { S.alerts ^= 2; persist(); updateChrome(); });
 $('btn-wx').addEventListener('click', function () { S.rain = S.rain ? 0 : 1; if (S.rain) fetchRain(); updateChrome(); });
 $('btn-rain').addEventListener('click', function () { S.rain = (S.rain + 1) % 3; if (S.rain) fetchRain(); updateChrome(); });
-$('btn-range').addEventListener('click', function () { var o = $('legend').classList.contains('hidden'); closeOverlays(); show($('legend'), o); syncPanels(); });
-$('legend-close').addEventListener('click', function () { show($('legend'), false); syncPanels(); });
+$('btn-range').addEventListener('click', function () {
+  var open = $('legend').classList.contains('hidden');
+  closeOverlays();
+  showLegend(open);
+  if (open) $('legend-close').focus();
+  syncPanels();
+});
+$('legend-close').addEventListener('click', closeLegend);
+$('legend').addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') { e.preventDefault(); closeLegend(); }
+});
 function toggleSettings() { var o = $('settings').classList.contains('hidden'); closeOverlays(); show($('settings'), o); syncPanels(); }
 $('btn-settings').addEventListener('click', toggleSettings);
 $('btn-settings2').addEventListener('click', toggleSettings);
