@@ -19,6 +19,8 @@ const WX_ENUM = {
 const API_LIMIT = 90;
 const TILE_LIMIT = 600;
 const RATE_WINDOW = 10000;
+const UPSTREAM_TIMEOUT_MS = 5000;
+const MAX_UPSTREAM_BYTES = 4 * 1024 * 1024;
 const buckets = new Map();
 
 class ClientError extends Error {
@@ -89,18 +91,81 @@ function upstreamFail(detail) {
   throw err;
 }
 
-async function upstream(url, ttl, init = {}) {
-  const req = new Request(url, { ...init, headers: { "User-Agent": UA, ...(init.headers || {}) } });
-  const cache = caches.default;
-  if (ttl) {
-    const hit = await cache.match(req);
-    if (hit) return hit;
+async function limitedUpstream(req) {
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      const error = new Error("upstream timeout");
+      error.upstream = true;
+      reject(error);
+    }, UPSTREAM_TIMEOUT_MS);
+  });
+  let reading;
+  const task = async () => {
+    let resp;
+    try { resp = await fetch(new Request(req, { signal: controller.signal })); }
+    catch (e) { upstreamFail("upstream transport unavailable"); }
+    if (!resp.ok && resp.status !== 204) upstreamFail("upstream HTTP " + resp.status);
+    const length = resp.headers.get("Content-Length");
+    if (length && Number(length) > MAX_UPSTREAM_BYTES) {
+      controller.abort();
+      upstreamFail("upstream response too large");
+    }
+    const headers = new Headers(resp.headers);
+    // Fetch gives decoded bytes; let the serving edge handle transfer encoding.
+    for (const name of ["Content-Length", "Content-Encoding", "Transfer-Encoding"]) headers.delete(name);
+    if (!resp.body || resp.status === 204) return new Response(null, { status: resp.status, headers });
+    reading = resp.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { value, done } = await reading.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_UPSTREAM_BYTES) {
+          controller.abort();
+          void reading.cancel().catch(() => {});
+          upstreamFail("upstream response too large");
+        }
+        chunks.push(value);
+      }
+    } catch (e) {
+      if (e && e.upstream) throw e;
+      upstreamFail("upstream body unavailable");
+    }
+    const body = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+    return new Response(body, { status: resp.status, headers });
+  };
+  try { return await Promise.race([task(), timeout]); }
+  finally {
+    clearTimeout(timer);
+    if (controller.signal.aborted && reading) void reading.cancel().catch(() => {});
   }
-  const resp = await fetch(req);
-  if (!resp.ok && resp.status !== 204) upstreamFail("upstream HTTP " + resp.status);
-  const out = new Response(resp.body, resp);
-  out.headers.set("Cache-Control", ttl ? "public, max-age=" + ttl : "no-store");
-  if (ttl && resp.status === 200) await cache.put(req, out.clone());
+}
+
+async function upstream(url, ttl, init = {}, cacheKey = null) {
+  const req = new Request(url, { ...init, headers: { "User-Agent": UA, ...(init.headers || {}) } });
+  // Only put GET keys. A caller can provide a namespaced GET key for a known
+  // semantic response, such as the fixed, public ATIS station POST.
+  const key = cacheKey || (req.method === "GET" ? req : null);
+  const cache = ttl && key && typeof caches !== "undefined" ? caches.default : null;
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* caching must not prevent a provider request */ }
+  }
+  const out = await limitedUpstream(req);
+  out.headers.set("Cache-Control", cache ? "public, max-age=" + ttl : "no-store");
+  if (cache && out.status === 200) {
+    try { await cache.put(key, out.clone()); }
+    catch (e) { /* caching must not prevent valid provider data from reaching the app */ }
+  }
   return out;
 }
 
@@ -111,14 +176,22 @@ function withCors(resp, type) {
   return new Response(resp.body, { status: resp.status, headers: h });
 }
 
-async function geocode(q) {
+async function geocode(q, cityPostalOnly) {
   if (!q || q.length > 120 || /[\u0000-\u001f<>{}\\|`^]/.test(q)) throw new ClientError("q required (max 120 chars)");
-  try {
-    const r = await upstream("https://nominatim.openstreetmap.org/search?" + new URLSearchParams({ q, format: "json", limit: "1" }), 86400);
-    const hits = await r.json();
-    if (hits.length) return { lat: +hits[0].lat, lon: +hits[0].lon, label: hits[0].display_name || q, source: "nominatim" };
-  } catch (e) {
-    if (e && e.client) throw e;
+  if (cityPostalOnly) {
+    // Public Cloudflare host has no application-wide Nominatim usage gate.
+    // Open-Meteo accepts city names and postal codes, not street addresses.
+    if (!/^\d{5}(?:-\d{4})?$/.test(q) && /\d/.test(q)) {
+      throw new ClientError("street address unavailable; use city, ZIP, GPS or coordinates", 422);
+    }
+  } else {
+    try {
+      const r = await upstream("https://nominatim.openstreetmap.org/search?" + new URLSearchParams({ q, format: "json", limit: "1" }), 86400);
+      const hits = await r.json();
+      if (hits.length) return { lat: +hits[0].lat, lon: +hits[0].lon, label: hits[0].display_name || q, source: "nominatim" };
+    } catch (e) {
+      if (e && e.client) throw e;
+    }
   }
   const r2 = await upstream("https://geocoding-api.open-meteo.com/v1/search?" + new URLSearchParams({ name: q, count: "1", language: "en", format: "json" }), 86400);
   const res = (await r2.json()).results || [];
@@ -129,7 +202,7 @@ async function geocode(q) {
   return null;
 }
 
-async function report(kind, ids) {
+async function report(kind, ids, origin) {
   if (!/^[A-Z0-9]{4}$/.test(ids)) throw new ClientError("ids must be a 4-character station code");
   if (kind === "metar" || kind === "taf") return upstream("https://aviationweather.gov/api/data/" + kind + "?ids=" + ids + "&format=json", 120);
   if (kind === "asos" || kind === "awos") {
@@ -141,8 +214,9 @@ async function report(kind, ids) {
   }
   if (kind === "atis") {
     const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_datis", arguments: { icao: ids } } });
+    const atisKey = new Request(new URL("/__flight_private_cache/atis/v1/" + ids, origin));
     const txt = await (await upstream("https://atisrelay.com/mcp", 120, { method: "POST", body,
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" } })).text();
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" } }, atisKey)).text();
     let doc = txt;
     for (const line of txt.split("\n")) if (line.startsWith("data:")) doc = line.slice(5).trim();
     try {
@@ -192,7 +266,13 @@ async function aircraft(p) {
   if (!/^\d{1,3}$/.test(p.get("dist") || "")) throw new ClientError("missing or invalid dist");
   const dist = Number(p.get("dist"));
   if (dist < 1 || dist > 250) throw new ClientError("dist out of range");
-  return withCors(await upstream("https://api.adsb.lol/v2/lat/" + lat.toFixed(4) + "/lon/" + lon.toFixed(4) + "/dist/" + dist, 3), "application/json");
+  try {
+    return withCors(await upstream("https://api.adsb.lol/v2/lat/" + lat.toFixed(4) + "/lon/" + lon.toFixed(4) + "/dist/" + dist, 3), "application/json");
+  } catch (e) {
+    if (!e || !e.upstream) throw e;
+  }
+  // Match server.py: retry the same bounded request through the existing alternate provider.
+  return withCors(await upstream("https://api.airplanes.live/v2/point/" + lat.toFixed(4) + "/" + lon.toFixed(4) + "/" + dist, 3), "application/json");
 }
 
 async function weather(p) {
@@ -226,7 +306,7 @@ async function weather(p) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, options = {}) {
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
     if (request.method !== "GET" && request.method !== "HEAD") return bad("method not allowed", 405);
     const url = new URL(request.url);
@@ -251,7 +331,7 @@ export default {
       if (path === "/api/weather") return await weather(p);
       if (path === "/api/weather-report") {
         only(p, ["type", "ids"]);
-        return withCors(await report((p.get("type") || "metar").toLowerCase(), (p.get("ids") || "").toUpperCase()));
+        return withCors(await report((p.get("type") || "metar").toLowerCase(), (p.get("ids") || "").toUpperCase(), url.origin));
       }
       if (path === "/api/rainviewer") {
         only(p, []);
@@ -259,7 +339,7 @@ export default {
       }
       if (path === "/api/geocode") {
         only(p, ["q"]);
-        const g = await geocode((p.get("q") || "").trim());
+        const g = await geocode((p.get("q") || "").trim(), options.cityPostalOnly === true);
         return g ? withCors(new Response(JSON.stringify(g)), "application/json") : bad("not found", 404);
       }
       if (path.startsWith("/tiles/")) {

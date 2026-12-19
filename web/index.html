@@ -130,9 +130,9 @@
         <div class="btnrow"><button class="btn" data-theme="0">Cool</button><button class="btn" data-theme="1">Warm</button></div>
         <h3>HOME LOCATION</h3>
         <p id="home-current" class="source">No home location set</p>
-        <form id="home-form" class="row"><input id="home-text" maxlength="95" placeholder="123 Main St, Tucson, AZ" autocomplete="street-address"><button class="btn" type="submit">Set home</button></form>
+        <form id="home-form" class="row"><input id="home-text" maxlength="95" placeholder="Tucson, 85701, or lat, lon" autocomplete="off"><button class="btn" type="submit">Set home</button></form>
         <div class="row"><button id="btn-gps" class="btn" type="button">Use current GPS</button><span id="home-status" class="source"></span></div>
-        <p class="source">Street address, city/state, ZIP code, or lat, lon.</p>
+        <p class="source">City name, ZIP code, GPS, or latitude and longitude. Street lookup is unavailable on this host.</p>
         <h3>AIRPORT WEATHER</h3>
         <form id="settings-station-form" class="row"><input id="settings-station" maxlength="4" placeholder="Airport ICAO" autocapitalize="characters" autocomplete="off"><button class="btn" type="submit">Lookup</button></form>
         <h3>PREVIEW</h3>
@@ -157,8 +157,8 @@
   <section id="setup" class="modal-back hidden">
     <div class="chrome modal small-modal">
       <div class="detail-title">AIRSPACE PERSONAL &middot; SETUP</div>
-      <p>Home location (address, ZIP, or lat, lon)</p>
-      <form id="setup-form"><input id="setup-text" maxlength="95" placeholder="123 Main St, Tucson, AZ" autocomplete="street-address"><div class="row"><button id="setup-gps" class="btn" type="button">Use current GPS</button><button class="btn" type="submit">Save</button></div></form>
+      <p>Home location (city, ZIP, GPS, or lat, lon)</p>
+      <form id="setup-form"><input id="setup-text" maxlength="95" placeholder="Tucson, 85701, or lat, lon" autocomplete="off"><div class="row"><button id="setup-gps" class="btn" type="button">Use current GPS</button><button class="btn" type="submit">Save</button></div></form>
       <p id="setup-status" class="source"></p>
     </div>
   </section>

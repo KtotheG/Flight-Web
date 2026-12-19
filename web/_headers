@@ -1,0 +1,12 @@
+/index.html
+  Cache-Control: no-store, must-revalidate
+/app.js
+  Cache-Control: no-store, must-revalidate
+/app.css
+  Cache-Control: no-store, must-revalidate
+/config.js
+  Cache-Control: no-store, must-revalidate
+/sw.js
+  Cache-Control: no-store, must-revalidate
+/manifest.json
+  Cache-Control: no-store, must-revalidate

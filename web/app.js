@@ -1166,14 +1166,14 @@ function applyHome(lat, lon, label) {
 }
 function resolveHome(text) {
   text = String(text || '').trim();
-  if (!text) { setHomeStatus('Enter an address, ZIP, or lat, lon.'); return; }
+  if (!text) { setHomeStatus(CFG.cityPostalOnly ? 'Enter a city, ZIP, or lat, lon.' : 'Enter an address, ZIP, or lat, lon.'); return; }
   var ll = parseLatLon(text);
   if (ll) { applyHome(ll.lat, ll.lon, ll.lat.toFixed(4) + ', ' + ll.lon.toFixed(4)); return; }
   setHomeStatus('Looking up "' + text + '"...');
   apiJson('/api/geocode?q=' + encodeURIComponent(text)).then(function (d) {
     if (!d || typeof d.lat !== 'number') throw new Error('not found');
     applyHome(d.lat, d.lon, d.label || text);
-  }).catch(function () { setHomeStatus('Address not found. Try a street address, city/state, ZIP, or lat, lon.'); });
+  }).catch(function () { setHomeStatus(CFG.cityPostalOnly ? 'Location not found. Use city, ZIP, GPS, or lat, lon; street lookup is unavailable.' : 'Address not found. Try a street address, city/state, ZIP, or lat, lon.'); });
 }
 function useGps() {
   if (!navigator.geolocation) { setHomeStatus('GPS is not available in this browser.'); return; }
