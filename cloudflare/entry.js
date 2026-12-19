@@ -50,6 +50,6 @@ export default {
     if (request.method !== "GET" && !head) {
       return sameOriginResponse(Response.json({ error: "method not allowed" }, { status: 405, headers: { Allow: "GET, HEAD" } }), path, head);
     }
-    return sameOriginResponse(await proxy.fetch(edgeRequest(request), { cityPostalOnly: true }), path, head);
+    return sameOriginResponse(await proxy.fetch(edgeRequest(request), { cityPostalOnly: true, adsbCanonicalOnly: true }), path, head);
   },
 };

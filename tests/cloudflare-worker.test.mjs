@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker from "../cloudflare/entry.js";
+import legacyWorker from "../worker.js";
 
 const origin = "https://airspace.workers.dev";
 const assets=[];
@@ -42,6 +43,14 @@ function setup(app){
 }
 const adsb="/api/adsb?lat=0&lon=-30&dist=25";
 
+test("Cloudflare canonical ADS-B preserves quota and never calls unauthenticated fallback",async()=>{
+  const m=setup(()=>new Response('',{status:429,headers:{'Retry-After':'120'}}));
+  const r=await worker.fetch(request(adsb,{},'192.0.2.82'),env);
+  assert.equal(r.status,429);
+  assert.equal(r.headers.get('Retry-After'),'120');
+  assert.deepEqual(await r.json(),{error:'too many requests'});
+  assert.deepEqual(m.network.map(x=>x.url),['https://api.adsb.lol/v2/point/0.0000/-30.0000/25']);
+});
 test("root alias and exact static/PWA assets use bound assets", async()=>{
   assert.equal(await (await worker.fetch(request("/?a=1"),env)).text(),"static");
   assert.deepEqual(assets.at(-1),["/index.html","?a=1","GET"]);
@@ -65,23 +74,48 @@ test("health, cross-origin, preflight and method gate do not call providers", as
   assert.equal((await worker.fetch(request(adsb,{method:"POST",headers:{Origin:origin}}),env)).status,405);
   assert.equal(m.network.length,0);
 });
-test("bounded same-origin ADS-B, established fallback on HTTP/transport, cache and stripped headers",async()=>{
+test("bounded canonical ADS-B returns aircraft and removes upstream cookies/CORS",async()=>{
+  const m=setup(()=>Response.json({ac:[{hex:"abc123"}]},{headers:{"Set-Cookie":"not-forwarded=1","Access-Control-Allow-Origin":"*"}}));
+  const r=await worker.fetch(request(adsb,{headers:{Origin:origin,"Sec-Fetch-Site":"same-origin"}},"2001:db8::1"),env);
+  assert.equal(r.status,200);assert.equal((await r.json()).ac[0].hex,"abc123");
+  assert.equal(r.headers.get("set-cookie"),null);
+  assert.equal(r.headers.get("access-control-allow-origin"),null);
+  assert.equal(r.headers.get("cache-control"),"no-store");
+  assert.deepEqual(m.network.map(r=>r.url),["https://api.adsb.lol/v2/point/0.0000/-30.0000/25"]);
+  assert.deepEqual(m.record.puts,[m.network[0].url]);
+});
+test("Cloudflare logs only primary category/status and never retries another provider",async()=>{
   for(const kind of ["status","transport"]){
-    const m=setup(r=>{
-      if(new URL(r.url).hostname==="api.adsb.lol"){
-        if(kind==="transport")throw new TypeError("mock transport failed");
-        return new Response("",{status:503});
-      }
-      return Response.json({ac:[{hex:"abc123"}]},{headers:{"Set-Cookie":"not-forwarded=1","Access-Control-Allow-Origin":"*"}});
+    const m=setup(()=>{
+      if(kind==="transport")throw new TypeError("mock exception with https://untrusted.invalid/secret");
+      return new Response("not authorized",{status:403});
     });
-    const r=await worker.fetch(request(adsb,{headers:{Origin:origin,"Sec-Fetch-Site":"same-origin"}},"2001:db8::1"),env);
-    assert.equal(r.status,200);assert.equal((await r.json()).ac[0].hex,"abc123");
-    assert.equal(r.headers.get("set-cookie"),null);
-    assert.equal(r.headers.get("access-control-allow-origin"),null);
-    assert.equal(r.headers.get("cache-control"),"no-store");
-    assert.deepEqual(m.network.map(r=>r.url),["https://api.adsb.lol/v2/lat/0.0000/lon/-30.0000/dist/25","https://api.airplanes.live/v2/point/0.0000/-30.0000/25"]);
-    assert.deepEqual(m.record.puts,[m.network[1].url]);
+    const logged=[], warn=console.warn;
+    console.warn=(...parts)=>logged.push(parts);
+    try {
+      const r=await worker.fetch(request(adsb,{},"198.51.100.42"),env);
+      assert.equal(r.status,502);assert.deepEqual(await r.json(),{error:"upstream unavailable"});
+      assert.deepEqual(m.network.map(r=>r.url),["https://api.adsb.lol/v2/point/0.0000/-30.0000/25"]);
+      assert.deepEqual(logged,[["flight-web adsb.lol",kind==="status"?"http":"transport",kind==="status"?403:0]]);
+    }finally{console.warn=warn;}
   }
+});
+test("upstream Retry-After HTTP-date, missing header, and outliers are safe and bounded",async()=>{
+  const date=new Date(Date.now()+120000).toUTCString();
+  for(const [supplied,expected] of [[date,date],[null,"60"],["invalid","60"],["999999999","86400"]]){
+    const m=setup(()=>new Response('',{status:429,headers:supplied?{"Retry-After":supplied}:{}}));
+    const r=await worker.fetch(request(adsb,{},"198.51.100.43"),env);
+    assert.equal(r.status,429);assert.equal(r.headers.get("Retry-After"),expected);
+    assert.equal(m.network.length,1);assert.equal(m.record.puts.length,0);
+  }
+});
+test("legacy Worker still retries the established Python-compatible alternate route",async()=>{
+  const m=setup(r=>new URL(r.url).hostname==="api.adsb.lol" ?
+    new Response('',{status:503}) : Response.json({ac:[{hex:"abc123"}]}));
+  const r=await legacyWorker.fetch(request(adsb,{},"198.51.100.44"));
+  assert.equal(r.status,200);
+  assert.deepEqual(await r.json(),{ac:[{hex:"abc123"}]});
+  assert.deepEqual(m.network.map(x=>x.url),["https://api.adsb.lol/v2/lat/0.0000/lon/-30.0000/dist/25","https://api.airplanes.live/v2/point/0.0000/-30.0000/25"]);
 });
 test("invalid radius, query and tile do not call upstream",async()=>{
   const m=setup(()=>{throw Error("unexpected network");});

@@ -13,7 +13,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css?v=10">
+<link rel="stylesheet" href="app.css?v=11">
 </head>
 <body>
 <div id="app">
@@ -80,6 +80,7 @@
     <span id="btm-wifi">Wi-Fi --</span>
     <span id="btm-age">Updated --</span>
     <span id="btm-clock">--:--</span>
+    <a id="adsb-attribution" href="https://www.adsb.lol/" target="_blank" rel="noopener noreferrer" aria-label="Live aircraft data from adsb.lol (ODbL 1.0)">adsb.lol</a>
     <span id="btm-range">RANGE 25 NM</span>
   </footer>
 
@@ -135,6 +136,7 @@
         <p class="source">City name, ZIP code, GPS, or latitude and longitude. Street lookup is unavailable on this host.</p>
         <h3>AIRPORT WEATHER</h3>
         <form id="settings-station-form" class="row"><input id="settings-station" maxlength="4" placeholder="Airport ICAO" autocapitalize="characters" autocomplete="off"><button class="btn" type="submit">Lookup</button></form>
+        <p class="source">Aircraft data: <a class="data-source-link" href="https://www.adsb.lol/" target="_blank" rel="noopener noreferrer">adsb.lol</a>, licensed under <a class="data-source-link" href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noopener noreferrer">ODbL 1.0</a>.</p>
         <h3>PREVIEW</h3>
         <div class="btnrow"><button id="btn-demo" class="btn">Demo simulation: Off</button></div>
         <p class="source">Demo mode shows simulated traffic around home so the display can be previewed without live feeds. It turns on automatically if the aircraft feed cannot be reached.</p>
@@ -164,6 +166,6 @@
   </section>
 </div>
 <script src="config.js?v=9"></script>
-<script src="app.js?v=10"></script>
+<script src="app.js?v=11"></script>
 </body>
 </html>

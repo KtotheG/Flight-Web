@@ -377,6 +377,46 @@ async function exerciseFollowDuringPan() {
   home('btn-home');
 }
 
+function quotaReply(req, after) {
+  req.resolve({ok:false,status:429,headers:{get:n=>n.toLowerCase()==='retry-after'?after:null}});
+}
+async function exerciseQuotaHold() {
+  const count=()=>requests.filter(r=>kind(r)==='/api/adsb').length;
+  const latest=()=>requests.filter(r=>kind(r)==='/api/adsb').at(-1);
+  const writes=settingsWrites.length;
+  // The pan invalidates the in-flight request before its provider quota reply.
+  api.poll();
+  const stale=latest(), start=count(), limitedAt=now;
+  panBurst(160);
+  const weatherAt=requests.length;
+  quotaReply(stale,'30');await flush();
+  runDue(200);
+  assert.equal(count(),start,'late 429 from an invalidated view must still gate future ADS-B');
+  const weather=routesSince(weatherAt);
+  assert.deepEqual(Object.keys(weather).sort(),['/api/metar','/api/weather'],'weather remains active during ADS-B hold');
+  weatherReply(weather,72,'KNEW');await flush();
+  // Repeated gestures, range, explicit Home and visibility cannot force an early provider query.
+  panBurst(100);runDue(200);api.setRange(state().range);runDue(200);
+  home('btn-home');runDue(200);docEvents.get('visibilitychange')();runDue(1);
+  assert.equal(count(),start,'pan/range/Home/visibility must not bypass quota hold');
+  runDue(limitedAt+29999-now);
+  assert.equal(count(),start,'no provider call before Retry-After expires');
+  runDue(1);
+  assert.equal(count(),start+1,'one provider call on expiry');
+  assertCenter(trafficQuery(latest()),state().home,'resumed ADS-B uses the latest Home selection');
+  const second=now;
+  quotaReply(latest(),new Date(now+20000).toUTCString());await flush();
+  assert.match(elem('btm-wifi').textContent,/rate limit/i);
+  runDue(second+19000-now);assert.equal(count(),start+1,'HTTP-date delay is honored');
+  runDue(1000);
+  assert.equal(count(),start+2);
+  reply(latest(),[ac(32.01)]);await flush();
+  assert.equal(settingsWrites.length,writes+1,'range persists once; quota does not change saved settings');
+  assert.equal(state().home.lat,32);
+  assert.equal(state().feedOk,true,'normal provider success still clears stale status');
+  runDue(4999);assert.equal(count(),start+2);runDue(1);assert.equal(count(),start+3,'regular cadence resumes');
+  reply(latest(),[]);await flush();
+}
 (async ()=>{
   api.ingest([ac(32.1),ac(32.2,'def456')],'mock',now);
   find(); tick(2000);
@@ -452,6 +492,7 @@ async function exerciseFollowDuringPan() {
   await exerciseHomeWeather();
   await exerciseFollowDuringPan();
   await exerciseTouchGestures();
+  await exerciseQuotaHold();
   // Prune old tiles, retain recently used tile without creating another Image.
   for(let i=0;i<901;i++){now++;api.tile('old'+i);}
   now++;api.tile('newest');
@@ -459,5 +500,5 @@ async function exerciseFollowDuringPan() {
   api.tile('newest');assert.equal(state().tileCount,750,'visible recent tile must not be evicted');
   // Resume schedules one feed request without changing saved Home.
   docEvents.get('visibilitychange')();assert.equal(state().home.lat,32);
-  console.log('PASS actual app.js: card close, locked drag, immediate/long gap, stale position rejection, failed fetch, same-ID reacquire, both live/stale Stop controls, obsolete reply, Free Map and explicit Home without writes, bounded radius-aware 4 NM reacquisition, free-map repeated settled pans/traffic/weather/debounce, repeated touch drags and two-finger pinch, Home weather handoff, overlapping Follow and pan poll, recent tile retention, resume');
+  console.log('PASS actual app.js: card close, locked drag, immediate/long gap, stale position rejection, failed fetch, same-ID reacquire, both live/stale Stop controls, obsolete reply, Free Map and explicit Home without writes, bounded radius-aware 4 NM reacquisition, free-map repeated settled pans/traffic/weather/debounce, repeated touch drags and two-finger pinch, Home weather handoff, overlapping Follow and pan poll, viewport-independent ADS-B quota hold with weather refresh, recent tile retention, resume');
 })().catch(e=>{console.error(e);process.exitCode=1;});

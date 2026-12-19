@@ -45,6 +45,11 @@ var followLocked = false, acquireStart = 0, acquireFrom = null, freeMap = false;
 var provider = '', lastUpdate = 0, feedOk = false, feedFails = 0;
 var demoMode = false;
 var pollTimer = null, pollGeneration = 0, lastFrame = 0, sweepPhase = 0;
+var adsbRetryUntil = 0, ADSB_RETRY_KEY = 'flight-web-adsb-retry-until-v1', ADSB_RETRY_MAX_MS = 86400000;
+try {
+  var persistedAdsbRetry = Number(sessionStorage.getItem(ADSB_RETRY_KEY));
+  if (persistedAdsbRetry > Date.now() && persistedAdsbRetry <= Date.now() + ADSB_RETRY_MAX_MS) adsbRetryUntil = persistedAdsbRetry;
+} catch (e) { /* in-memory quota backoff remains available */ }
 var controlsOpen = false, wxTab = 'metar', station = '';
 var banner = null;
 var alertState = { seen: {}, primed: false, text: '', until: 0, hex: '' };
@@ -106,7 +111,12 @@ function api(path, opts) {
   var o = opts || {};
   o.cache = 'no-store';
   return fetch(API + path, o).then(function (r) {
-    if (!r.ok && r.status !== 204) throw new Error('HTTP ' + r.status);
+    if (!r.ok && r.status !== 204) {
+      var err = new Error('HTTP ' + r.status);
+      err.status = r.status;
+      err.retryAfter = r.headers && r.headers.get('Retry-After');
+      throw err;
+    }
     return r;
   });
 }
@@ -427,6 +437,16 @@ function demoTraffic(now) {
   return out;
 }
 
+function noteAdsbQuota(raw, now) {
+  var value = String(raw || '').trim(), wait = 60000;
+  if (/^\d{1,9}$/.test(value)) wait = Number(value) * 1000;
+  else if (/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+    var date = Date.parse(value);
+    if (Number.isFinite(date)) wait = date - now;
+  }
+  adsbRetryUntil = Math.max(adsbRetryUntil, now + clamp(wait, POLL_MS, ADSB_RETRY_MAX_MS));
+  try { sessionStorage.setItem(ADSB_RETRY_KEY, String(adsbRetryUntil)); } catch (e) { /* memory only */ }
+}
 function poll(ticket) {
   if (ticket === undefined) ticket = ++pollGeneration;
   if (ticket !== pollGeneration || mapGestureInProgress()) return;
@@ -442,6 +462,8 @@ function poll(ticket) {
     schedule(1000);
     return;
   }
+  // Local/gesture weather may refresh during an ADS-B quota delay.
+  if (now < adsbRetryUntil) { schedule(adsbRetryUntil - now); return; }
   var c = followHex ? (aircraft[followHex] || view) : (freeMap ? view : home());
   var dist = clamp(Math.ceil(S.range / 10 * 1.6), 1, 250);
   /* Broaden the next stale-target query, not the display zoom or request rate. */
@@ -452,7 +474,12 @@ function poll(ticket) {
     feedOk = true; feedFails = 0;
     ingest(d.ac, 'adsb.lol', Date.now());
     schedule(POLL_MS);
-  }).catch(function () {
+  }).catch(function (error) {
+    // A provider quota is about the feed, not the obsolete viewport that requested it.
+    if (error && error.status === 429) {
+      noteAdsbQuota(error.retryAfter, Date.now());
+      if (ticket !== pollGeneration && !demo()) updateChrome();
+    }
     if (ticket !== pollGeneration) return;
     feedOk = false; feedFails++;
     if (followHex && aircraft[followHex]) aircraft[followHex].missing = true;
@@ -463,6 +490,7 @@ function poll(ticket) {
 function schedule(ms) {
   var ticket = ++pollGeneration;
   clearTimeout(pollTimer);
+  if (!demo() && !panWeatherPending) ms = Math.max(ms, adsbRetryUntil - Date.now());
   pollTimer = setTimeout(function () { poll(ticket); }, ms);
 }
 
@@ -971,7 +999,7 @@ function updateChrome() {
   $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
   $('btn-demo').textContent = 'Demo simulation: ' + (S.demo ? 'On' : 'Off');
   var online = navigator.onLine !== false;
-  $('btm-wifi').textContent = demo() ? 'Demo mode' : !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)');
+  $('btm-wifi').textContent = demo() ? 'Demo mode' : !online ? 'Offline' : Date.now() < adsbRetryUntil ? 'ADS-B rate limit' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)');
   var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
   $('home-current').textContent = 'Current home: ' + homeLine;
   $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';

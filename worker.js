@@ -85,10 +85,22 @@ function allow(ip, kind) {
   return bucket.n <= (kind === "tile" ? TILE_LIMIT : API_LIMIT);
 }
 
-function upstreamFail(detail) {
+function upstreamFail(detail, providerStatus, retryAfter) {
   const err = new Error(detail);
   err.upstream = true;
+  err.providerStatus = providerStatus;
+  err.retryAfter = retryAfter;
   throw err;
+}
+
+function quotaRetryAfter(raw) {
+  const value = (raw || "").trim();
+  if (/^\d{1,9}$/.test(value)) return String(Math.max(1, Math.min(86400, Number(value))));
+  if (/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+    const seconds = Math.ceil((Date.parse(value) - Date.now()) / 1000);
+    if (Number.isFinite(seconds)) return seconds > 0 && seconds <= 86400 ? value : String(Math.max(1, Math.min(86400, seconds)));
+  }
+  return "60";
 }
 
 async function limitedUpstream(req) {
@@ -107,7 +119,10 @@ async function limitedUpstream(req) {
     let resp;
     try { resp = await fetch(new Request(req, { signal: controller.signal })); }
     catch (e) { upstreamFail("upstream transport unavailable"); }
-    if (!resp.ok && resp.status !== 204) upstreamFail("upstream HTTP " + resp.status);
+    if (!resp.ok && resp.status !== 204) {
+      if (resp.body) void resp.body.cancel().catch(() => {});
+      upstreamFail("upstream HTTP " + resp.status, resp.status, resp.headers.get("Retry-After"));
+    }
     const length = resp.headers.get("Content-Length");
     if (length && Number(length) > MAX_UPSTREAM_BYTES) {
       controller.abort();
@@ -259,13 +274,33 @@ async function tile(path) {
   return bad("unknown tile", 404);
 }
 
-async function aircraft(p) {
+async function aircraft(p, canonicalOnly) {
   only(p, ["lat", "lon", "dist"]);
   const lat = strictNum(p.get("lat"), -90, 90, "lat");
   const lon = strictNum(p.get("lon"), -180, 180, "lon");
   if (!/^\d{1,3}$/.test(p.get("dist") || "")) throw new ClientError("missing or invalid dist");
   const dist = Number(p.get("dist"));
   if (dist < 1 || dist > 250) throw new ClientError("dist out of range");
+  if (canonicalOnly) {
+    const endpoint = "https://api.adsb.lol/v2/point/" + lat.toFixed(4) + "/" + lon.toFixed(4) + "/" + dist;
+    try {
+      return withCors(await upstream(endpoint, 3), "application/json");
+    } catch (e) {
+      if (!e || !e.upstream) throw e;
+      const category = e.providerStatus ? (e.providerStatus === 429 ? "quota" : "http") :
+        e.message === "upstream timeout" ? "timeout" :
+        e.message === "upstream transport unavailable" ? "transport" : "response";
+      // Health diagnostics are intentionally limited to provider, category and status.
+      console.warn("flight-web adsb.lol", category, e.providerStatus || 0);
+      if (e.providerStatus === 429) {
+        return Response.json({ error: "too many requests" }, {
+          status: 429,
+          headers: { "Cache-Control": "no-store", "Retry-After": quotaRetryAfter(e.retryAfter) }
+        });
+      }
+      return publicError(502);
+    }
+  }
   try {
     return withCors(await upstream("https://api.adsb.lol/v2/lat/" + lat.toFixed(4) + "/lon/" + lon.toFixed(4) + "/dist/" + dist, 3), "application/json");
   } catch (e) {
@@ -319,7 +354,7 @@ export default {
         if (path.length > 512 || url.search.length > 4097) return bad("bad request", 400);
         if (!allow(clientIp(request), path.startsWith("/tiles/") ? "tile" : "api")) return publicError(429);
       }
-      if (path === "/api/adsb" || path === "/api/aircraft") return await aircraft(p);
+      if (path === "/api/adsb" || path === "/api/aircraft") return await aircraft(p, options.adsbCanonicalOnly === true);
       if (path === "/api/metar") {
         only(p, ["bbox"]);
         const raw = (p.get("bbox") || "").split(",");
