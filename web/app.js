@@ -438,6 +438,8 @@ function poll(ticket) {
   }
   var c = followHex ? (aircraft[followHex] || view) : (freeMap ? view : home());
   var dist = clamp(Math.ceil(S.range / 10 * 1.6), 1, 250);
+  /* Broaden the next stale-target query, not the display zoom or request rate. */
+  if (followHex && positionStale(aircraft[followHex], now)) dist = Math.max(dist, 10);
   apiJson('/api/adsb?lat=' + c.lat.toFixed(4) + '&lon=' + c.lon.toFixed(4) + '&dist=' + dist).then(function (d) {
     if (ticket !== pollGeneration) return;
     if (!d || !Array.isArray(d.ac)) throw new Error('bad feed');
@@ -951,6 +953,7 @@ function updateChrome() {
   var r = fmtRange(S.range);
   $('btn-range').innerHTML = r + ' NM &#9776;';
   $('btn-range-cycle').textContent = r + ' NM radius';
+  $('btn-home').textContent = S.home ? 'Home' : 'Set home location';
   $('btm-range').textContent = 'RANGE ' + r + ' NM' + (S.alt ? '  |  ALT ' + ALT_LABELS[S.alt] : '');
   $('btn-mode').textContent = S.photo ? 'Map: Photo' : 'Map: Radar';
   $('btn-alert').classList.toggle('on', !!(S.alerts & 1));
@@ -1057,7 +1060,7 @@ function startFollow(hex) {
 function stopFollow() {
   var oldHex = followHex;
   followHex = '';
-  freeMap = false;
+  if (oldHex) freeMap = true;
   followTrail = [];
   followLocked = false;
   if (oldHex && positionStale(aircraft[oldHex], Date.now())) {
@@ -1065,6 +1068,13 @@ function stopFollow() {
   }
   schedule(200);
   if (selected && aircraft[selected]) renderDetail();
+  updateChrome();
+}
+function returnHome() {
+  stopFollow();
+  freeMap = false;
+  view.lat = home().lat; view.lon = home().lon;
+  schedule(200);
   updateChrome();
 }
 function doFind(q) {
@@ -1132,6 +1142,7 @@ function applyHome(lat, lon, label) {
   S.home = { lat: lat, lon: lon }; S.homeLabel = label || (lat.toFixed(4) + ', ' + lon.toFixed(4));
   persist();
   stopFollow();
+  freeMap = false;
   view.lat = lat; view.lon = lon;
   aircraft = {}; order = []; demoSeed = null; alertState.primed = false;
   wxGridKey = ''; metarKey = '';
@@ -1238,11 +1249,11 @@ $('btn-wifi').addEventListener('click', function () {
   show($('notice'), true);
 });
 $('notice-close').addEventListener('click', function () { show($('notice'), false); });
-$('btn-home').addEventListener('click', function () { show($('confirm'), true); });
+$('btn-home').addEventListener('click', function () { if (S.home) returnHome(); else show($('confirm'), true); });
 $('confirm-cancel').addEventListener('click', function () { show($('confirm'), false); });
 $('confirm-ok').addEventListener('click', function () { show($('confirm'), false); closeOverlays(); show($('settings'), true); $('home-text').focus(); syncPanels(); });
 $('detail-close').addEventListener('click', function () { selectAircraft(''); });
-$('follow-chip').addEventListener('click', function () { stopFollow(); });
+$('follow-chip').addEventListener('click', function () { if (followHex) stopFollow(); else if (freeMap) returnHome(); });
 $('btn-follow').addEventListener('click', function () {
   if (!selected) return;
   if (followHex === selected) stopFollow();
@@ -1278,7 +1289,7 @@ $('setup-form').addEventListener('submit', function (e) { e.preventDefault(); re
 $('btn-gps').addEventListener('click', useGps);
 $('setup-gps').addEventListener('click', useGps);
 $('settings-station-form').addEventListener('submit', function (e) { e.preventDefault(); lookupStation($('settings-station').value, true); show($('settings'), false); $('settings-station').blur(); });
-$('btn-demo').addEventListener('click', function () { S.demo = !S.demo; persist(); stopFollow(); aircraft = {}; order = []; demoSeed = null; feedFails = 0; schedule(50); updateChrome(); });
+$('btn-demo').addEventListener('click', function () { S.demo = !S.demo; persist(); returnHome(); aircraft = {}; order = []; demoSeed = null; feedFails = 0; schedule(50); updateChrome(); });
 function wakeLive() {
   resetTileRetries();
   if (!demo()) schedule(0);
