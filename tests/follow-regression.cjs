@@ -54,7 +54,7 @@ assert.ok(split >= 0, 'expected script structure');
  * expose internal state to assertions without adding a production test API. */
 vm.runInNewContext(source.slice(0,split) + `
   window.oracle = {
-    ingest, glide, updateCamera, updateChrome, poll, schedule, applyHome, tile,
+    ingest, glide, updateCamera, updateChrome, poll, schedule, applyHome, tile, selectAircraft,
     viewKey, fetchWxGrid, fetchMetars, setRange, enableMapWeather:()=>{S.layers=31;},
     state:()=>({view:{...view}, followHex, freeMap, range:S.range, pollTimer, selected, track:aircraft[followHex], count:order.length,
       home:{...home()}, chip: $('follow-chip').classList.contains('hidden') ? null : $('follow-chip').textContent,
@@ -153,6 +153,7 @@ async function exerciseSecondPan() {
   api.enableMapWeather();
   const writes=settingsWrites.length, saved=state().home;
   const ready=requests.length;
+  runDue(200); // a Home transition may have a queued area refresh
   intervals.get(60000)(); // prime the real interval-driven caches at Home
   const initialized=routesSince(ready);
   weatherReply(initialized,70,'KOLD');await flush();
@@ -202,6 +203,180 @@ async function exerciseSecondPan() {
   home('btn-home');tick(1000);assertCenter(state().view,saved,'Home still restores the saved center');
   assert.equal(settingsWrites.length,writes,'Home action does not write settings');
 }
+function touch(k,id,x,y) {event('radar',k,{pointerType:'touch',pointerId:id,clientX:x,clientY:y});}
+function lostCapture(id) { elem('radar').events.get('lostpointercapture')?.({pointerId:id,pointerType:'touch'}); }
+function pinchPair(from,to,first=10,second=11) {
+  touch('pointerdown',first,200-from/2,160);touch('pointerdown',second,200+from/2,160);
+  touch('pointermove',first,200-to/2,160);touch('pointermove',second,200+to/2,160);
+}
+async function exerciseTouchGestures() {
+  api.setRange(250);
+  const saved=state().home, writes=settingsWrites.length, before=state().view, n=requests.length;
+  pinchPair(90,225);
+  assert.equal(state().range,100,'two touches spreading must zoom the map from 25 NM to 10 NM');
+  assertCenter(state().view,before,'center-based pinch must not pan with the first finger');
+  runDue(800);assert.equal(requests.length,n,'pinch must not request during movement');
+  assert.equal(settingsWrites.length,writes,'pinch must not persist intermediate zooms');
+  touch('pointerup',10,87.5,160);lostCapture(10);runDue(400);
+  assert.equal(requests.length,n,'lifting only one finger must not settle early');
+  touch('pointerup',11,312.5,160);
+  runDue(199);assert.equal(requests.length,n,'pinch request is debounced');
+  runDue(1);
+  const zoom=routesSince(n);
+  assert.equal(requests.length-n,3,'Home pinch settles exactly one request per enabled route');
+  assert.deepEqual(Object.keys(zoom).sort(),['/api/adsb','/api/metar','/api/weather']);
+  for(const route of Object.keys(zoom)) assert.ok(distanceNm(routeCenter(zoom[route]),before)<.06,'Home pinch refreshes current center: '+route);
+  weatherReply(zoom,72,'KNEW');
+  assert.equal(trafficQuery(zoom['/api/adsb']).radius,16);
+  assert.equal(settingsWrites.length,writes+1,'settled zoom persists once');
+  reply(zoom['/api/adsb'],[ac(32.01)]);await flush();
+  // Reverse direction; cancel settles once without waiting forever for the other finger.
+  pinchPair(225,90,12,13);
+  assert.equal(state().range,250);
+  touch('pointercancel',13,245,160);touch('pointerup',12,155,160);
+  const q=await pollReply([ac(32.01)]);
+  assert.equal(trafficQuery(q.req).radius,40);
+  assert.equal(settingsWrites.length,writes+2);
+  // Real touch pointer types and distinct IDs on two successive settled drags.
+  const dragWrites=settingsWrites.length;
+  for(const id of [20,21]){
+    const prior=state().view;
+    touch('pointerdown',id,280,160);touch('pointermove',id,360,170);touch('pointerup',id,360,170);
+    const pos=state().view;assert.ok(distanceNm(pos,prior)>.1,'repeated touch drag must move Free Map');
+    const step=await pollReply([ac(32.01)]);
+    assertCenter(trafficQuery(step.req),pos,'touch drag settles at map center');
+  }
+  assert.equal(settingsWrites.length,dragWrites,'touch drags do not persist settings');
+  // A mode switch discards active pointer sequences and their late moves/up.
+  home('btn-home');await pollReply([ac(32.01)]);find();tick(2000);
+  assert.equal(state().followHex,'abc123');
+  const active=state().view;
+  pinchPair(90,225,30,31);
+  assert.equal(state().range,100,'pinch changes range while Follow remains locked');
+  assertCenter(state().view,active,'pinch does not pan away from Follow');
+  assert.equal(state().followHex,'abc123');
+  home('btn-home');
+  touch('pointermove',30,30,30);touch('pointerup',30,30,30);touch('pointerup',31,250,160);
+  const next=await pollReply([]);
+  assertCenter(trafficQuery(next.req),saved,'mode change clears active pinch and polls saved Home');
+  assert.equal(state().followHex,'');assert.equal(state().freeMap,false);
+  assertCenter(state().home,saved,'saved Home coordinates unchanged');
+  const after=state().view;
+  touch('pointerdown',40,280,160);touch('pointermove',40,360,170);touch('pointerup',40,360,170);
+  assert.ok(distanceNm(after,state().view)>.1,'new touch drag works after cancellation');
+  home('btn-home');await pollReply([]);
+  // The OS may take capture away without delivering pointerup or pointercancel.
+  const loss=state().view;
+  let begin=requests.length;
+  touch('pointerdown',41,240,175);touch('pointermove',41,320,175);
+  lostCapture(41);
+  const held=state().view;
+  assert.ok(distanceNm(held,loss)>.1,'drag moved before lost capture');
+  runDue(199);assert.equal(requests.length,begin);
+  runDue(1);const lossRoutes=routesSince(begin);
+  assert.ok(lossRoutes['/api/adsb'],'unexpected loss of capture must settle and resume the pan poll');
+  assertCenter(trafficQuery(lossRoutes['/api/adsb']),held,'lost-capture refresh uses the final map center');
+  reply(lossRoutes['/api/adsb'],[]);weatherReply(lossRoutes,72,'KNEW');await flush();
+  // Losing a still-active pinch pointer settles once; late events cannot become taps.
+  api.setRange(250);begin=requests.length;
+  pinchPair(90,225,42,43);lostCapture(43);
+  touch('pointerup',42,87.5,160);
+  runDue(200);const lostPinch=routesSince(begin);
+  assert.equal(requests.length-begin,3,'unexpected loss of pinch capture cannot wedge requests');
+  assert.equal(trafficQuery(lostPinch['/api/adsb']).radius,16);
+  reply(lostPinch['/api/adsb'],[]);weatherReply(lostPinch,72,'KNEW');await flush();
+  // iOS may background here without terminal contacts. No new query until visible.
+  home('btn-home');await pollReply([]);
+  api.setRange(250);begin=requests.length;
+  const beforeHide=settingsWrites.length;
+  pinchPair(90,225,44,45);
+  doc.visibilityState='hidden';docEvents.get('visibilitychange')();
+  runDue(500);assert.equal(requests.length,begin,'hidden interruption must not start a gesture query');
+  assert.equal(settingsWrites.length,beforeHide+1,'interrupted pinch persists settled range once');
+  touch('pointerup',44,87.5,160);lostCapture(45);
+  doc.visibilityState='visible';docEvents.get('visibilitychange')();
+  runDue(0);const resumed=routesSince(begin);
+  assert.deepEqual(Object.keys(resumed).sort(),['/api/adsb','/api/metar','/api/weather']);
+  assert.equal(requests.length-begin,3,'visible wake refreshes each route once after interruption');
+  assertCenter(trafficQuery(resumed['/api/adsb']),saved,'resumed Home center');
+  assertCenter(state().home,saved,'visibility interruption cannot alter saved Home');
+  reply(resumed['/api/adsb'],[]);weatherReply(resumed,72,'KNEW');await flush();
+  // Demo's interrupted local animation poll wakes at its usual cadence, not over the network.
+  event('btn-demo','click');scheduledPoll();
+  begin=requests.length;
+  pinchPair(90,225,46,47);
+  doc.visibilityState='hidden';docEvents.get('visibilitychange')();runDue(2000);
+  assert.equal(requests.length,begin);
+  doc.visibilityState='visible';docEvents.get('visibilitychange')();
+  assert.equal(timeouts.get(state().pollTimer)?.ms,1000,'resume restores Demo poll at its normal cadence');
+  runDue(1000);assert.equal(requests.length,begin,'Demo interruption never sends a live request');
+  event('btn-demo','click');await pollReply([]);
+}
+async function exerciseHomeWeather() {
+  const saved=state().home, writes=settingsWrites.length, key=api.viewKey();
+  const beforePan=requests.length;
+  panBurst(360);
+  const abandoned=state().view;
+  assert.equal(api.viewKey(),key,'abandoned and saved areas share the coarse key');
+  assert.ok(distanceNm(abandoned,saved)>1.8,'Home outside abandoned METAR footprint');
+  runDue(200);
+  const pending=routesSince(beforePan);
+  const expected=['/api/adsb','/api/metar','/api/weather'];
+  assert.deepEqual(Object.keys(pending).sort(),expected);
+  for(const r of expected)
+    assert.ok(distanceNm(routeCenter(pending[r]),abandoned)<0.06,'abandoned request '+r);
+  const beforeHome=requests.length;
+  home('btn-home');
+  assertCenter(state().view,saved,'Home eye goes to stored coordinates');
+  weatherReply(pending,99,'KBAD');
+  reply(pending['/api/adsb'],[ac(abandoned.lat,'f00bad')]);
+  await flush();
+  assert.deepEqual([state().wxTemp===99,state().metarIds==='KBAD'],[false,false],
+    'late grid and METAR from abandoned area must not appear at Home');
+  assert.ok(!state().trafficIds.includes('f00bad'));
+  runDue(199);assert.equal(requests.length,beforeHome,'Home refresh should debounce');
+  runDue(1);
+  const replacement=routesSince(beforeHome);
+  assert.equal(requests.length-beforeHome,3);
+  assert.deepEqual(Object.keys(replacement).sort(),expected);
+  for(const r of expected)
+    assert.ok(distanceNm(routeCenter(replacement[r]),saved)<0.06,'Home request '+r);
+  weatherReply(replacement,70,'KNEW');
+  reply(replacement['/api/adsb'],[]);
+  await flush();
+  assert.equal(state().wxTemp,70);
+  assert.equal(state().metarIds,'KNEW');
+  assertCenter(state().home,saved,'Home settings unchanged');
+  assert.equal(settingsWrites.length,writes,'Home transition must not write settings');
+}
+
+async function exerciseFollowDuringPan() {
+  const countAds=()=>requests.filter(r=>kind(r)==='/api/adsb').length;
+  const latestAds=()=>requests.filter(r=>kind(r)==='/api/adsb').at(-1);
+  const target=ac(32.01);
+  api.ingest([target],'mock',now);
+  api.selectAircraft('abc123');
+  event('radar','pointerdown',{pointerId:5,clientX:100,clientY:100});
+  event('radar','pointermove',{pointerId:5,clientX:100,clientY:140});
+  assert.ok(state().freeMap,'first pointer is actively panning');
+  const before=countAds(), writes=settingsWrites.length;
+  event('btn-follow','click');
+  assert.equal(state().followHex,'abc123','another input started Follow before release');
+  runDue(250); // old implementation consumes the new tick under the drag guard
+  event('radar','pointerup',{pointerId:5,clientX:100,clientY:140});
+  runDue(200);
+  assert.equal(countAds(),before+1,'overlapping pan+Follow must arm one automatic poll');
+  assertCenter(trafficQuery(latestAds()),target,'first Follow query uses the target center');
+  assert.equal(reply(latestAds(),[target]),1);
+  await flush();
+  runDue(4999);assert.equal(countAds(),before+1);
+  runDue(1);assert.equal(countAds(),before+2,'the next automatic normal-cadence poll still runs');
+  assert.equal(reply(latestAds(),[target]),1);await flush();
+  assert.equal(state().followHex,'abc123');
+  assert.equal(settingsWrites.length,writes,'overlapping input does not write settings');
+  home('btn-home');
+}
+
 (async ()=>{
   api.ingest([ac(32.1),ac(32.2,'def456')],'mock',now);
   find(); tick(2000);
@@ -274,6 +449,9 @@ async function exerciseSecondPan() {
   lastRequest().resolve({ok:true,status:200,json:()=>Promise.resolve([])}); await flush();
   home();tick(1000);assert.ok(close(state().view.lat,32));assert.equal(state().home.lat,32);
   await exerciseSecondPan();
+  await exerciseHomeWeather();
+  await exerciseFollowDuringPan();
+  await exerciseTouchGestures();
   // Prune old tiles, retain recently used tile without creating another Image.
   for(let i=0;i<901;i++){now++;api.tile('old'+i);}
   now++;api.tile('newest');
@@ -281,5 +459,5 @@ async function exerciseSecondPan() {
   api.tile('newest');assert.equal(state().tileCount,750,'visible recent tile must not be evicted');
   // Resume schedules one feed request without changing saved Home.
   docEvents.get('visibilitychange')();assert.equal(state().home.lat,32);
-  console.log('PASS actual app.js: card close, locked drag, immediate/long gap, stale position rejection, failed fetch, same-ID reacquire, both live/stale Stop controls, obsolete reply, Free Map and explicit Home without writes, bounded radius-aware 4 NM reacquisition, free-map repeated settled pans/traffic/weather/debounce, recent tile retention, resume');
+  console.log('PASS actual app.js: card close, locked drag, immediate/long gap, stale position rejection, failed fetch, same-ID reacquire, both live/stale Stop controls, obsolete reply, Free Map and explicit Home without writes, bounded radius-aware 4 NM reacquisition, free-map repeated settled pans/traffic/weather/debounce, repeated touch drags and two-finger pinch, Home weather handoff, overlapping Follow and pan poll, recent tile retention, resume');
 })().catch(e=>{console.error(e);process.exitCode=1;});

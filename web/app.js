@@ -429,13 +429,11 @@ function demoTraffic(now) {
 
 function poll(ticket) {
   if (ticket === undefined) ticket = ++pollGeneration;
-  if (ticket !== pollGeneration || (downAt && downAt.panning)) return;
+  if (ticket !== pollGeneration || mapGestureInProgress()) return;
   if (panWeatherPending) {
     panWeatherPending = false;
-    if (freeMap && !followHex) {
-      if (S.layers & 15) fetchWxGrid();
-      if (S.layers & 16) fetchMetars();
-    }
+    if (S.layers & 15) fetchWxGrid();
+    if (S.layers & 16) fetchMetars();
   }
   var now = Date.now();
   if (demo()) {
@@ -540,7 +538,7 @@ function updateCamera(dt, now) {
 /* ---------------------------------------------------------------- weather layers data */
 function viewKey() { return view.lat.toFixed(1) + ',' + view.lon.toFixed(1) + ',' + S.range; }
 function fetchWxGrid() {
-  if (panWeatherPending || (downAt && downAt.panning)) return;
+  if (panWeatherPending || mapGestureInProgress()) return;
   var key = viewKey(), generation = panWeatherGeneration;
   if (key === wxGridKey && Date.now() - wxGridAt < 600000) return;
   wxGridKey = key; wxGridAt = Date.now();
@@ -571,7 +569,7 @@ function fetchWxGrid() {
   apiJson(q).then(function (d) { done(Array.isArray(d) ? d : [d]); }).catch(function () { if (generation === panWeatherGeneration && key === wxGridKey) wxGridFailed = true; });
 }
 function fetchMetars() {
-  if (panWeatherPending || (downAt && downAt.panning)) return;
+  if (panWeatherPending || mapGestureInProgress()) return;
   var key = viewKey(), generation = panWeatherGeneration;
   if (key === metarKey && Date.now() - metarAt < 300000) return;
   metarKey = key; metarAt = Date.now();
@@ -1058,8 +1056,10 @@ function selectAircraft(hex) {
 function startFollow(hex) {
   var a = aircraft[hex];
   if (!a) return;
+  endMapGestureForModeChange();
   selected = hex;
   if (followHex !== hex) { followTrail = a.trail.slice(-TRAIL_POINTS); }
+  panWeatherPending = false;
   followHex = hex;
   freeMap = false;
   followLocked = false; acquireStart = Date.now(); acquireFrom = { lat: view.lat, lon: view.lon };
@@ -1081,9 +1081,12 @@ function stopFollow() {
   updateChrome();
 }
 function returnHome() {
+  endMapGestureForModeChange();
   stopFollow();
   freeMap = false;
   view.lat = home().lat; view.lon = home().lon;
+  invalidateGestureRequests();
+  panWeatherPending = true;
   schedule(200);
   updateChrome();
 }
@@ -1226,11 +1229,11 @@ function buildLegend() {
     $('ring-options').appendChild(b);
   });
 }
-function setRange(r) {
-  S.range = r; persist();
+function setRange(r, previewOnly) {
+  S.range = r;
   demoSeed = null;
   rainFetched = 0; wxGridKey = ''; metarKey = '';
-  schedule(100);
+  if (!previewOnly) { persist(); schedule(100); }
   updateChrome();
 }
 
@@ -1324,7 +1327,12 @@ function wakeLive() {
 }
 window.addEventListener('online', wakeLive);
 document.addEventListener('visibilitychange', function () {
-  if (document.visibilityState === 'visible') wakeLive();
+  if (document.visibilityState === 'visible') {
+    wakeLive();
+    // Demo has no live wake request; rearm only a poll interrupted by a gesture.
+    if (gestureRefreshOnResume && demo()) schedule(1000);
+    gestureRefreshOnResume = false;
+  } else if (document.visibilityState === 'hidden' && downAt) finishMapGesture();
 });
 
 /* Keep a finger-drag inside a panel on that panel. The map canvas uses touch-action: none. */
@@ -1335,26 +1343,76 @@ document.addEventListener('visibilitychange', function () {
   el.addEventListener('touchmove', function (e) { e.stopPropagation(); }, { passive: true });
 });
 
-/* Taps select; a deliberate drag pans only when Follow is not active. */
-var downAt = null;
+/* Taps select; a one-finger drag pans only outside Follow. Two touch
+ * pointers change the map range, not Safari's page magnification. */
+var downAt = null, pinch = null, gestureRefreshOnResume = false;
+function mapGestureInProgress() {
+  return !!((downAt && downAt.panning) || (pinch && pinch.changed));
+}
+function invalidateGestureRequests() {
+  // Old traffic/weather responses must not repopulate the moved or resized viewport.
+  ++pollGeneration;
+  clearTimeout(pollTimer);
+  ++panWeatherGeneration;
+  wxGridKey = ''; metarKey = '';
+  wxGrid = null; metars = null;
+  wxGridFailed = false; metarFailed = false;
+}
+function clearMapContacts() {
+  var first = downAt && downAt.id, second = pinch && pinch.id;
+  downAt = null; pinch = null;
+  if (canvas.hasPointerCapture && canvas.releasePointerCapture) {
+    [first, second].forEach(function (id) {
+      if (id !== null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    });
+  }
+}
+function endMapGestureForModeChange() {
+  var changed = pinch && S.range !== pinch.initialRange;
+  clearMapContacts();
+  if (changed) persist();
+}
 canvas.addEventListener('pointerdown', function (e) {
-  if (downAt) return;
-  downAt = { id: e.pointerId, x: e.clientX, y: e.clientY, cx: e.clientX, cy: e.clientY, moved: false, panning: false };
+  if (downAt) {
+    if (pinch || downAt.type !== 'touch' || e.pointerType !== 'touch' || e.pointerId === downAt.id) return;
+    pinch = {
+      id: e.pointerId, x: e.clientX, y: e.clientY,
+      span: Math.max(1, Math.hypot(e.clientX - downAt.px, e.clientY - downAt.py)),
+      initialRange: S.range, firstUp: false, secondUp: false, changed: false
+    };
+    downAt.moved = true; // Two fingers must never select or dismiss an aircraft.
+  } else {
+    downAt = { id: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY,
+               cx: e.clientX, cy: e.clientY, px: e.clientX, py: e.clientY, moved: false, panning: false };
+  }
   if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
 });
+function movePinch(e) {
+  if (pinch.firstUp || pinch.secondUp) return;
+  if (e.pointerId === downAt.id) { downAt.px = e.clientX; downAt.py = e.clientY; }
+  else if (e.pointerId === pinch.id) { pinch.x = e.clientX; pinch.y = e.clientY; }
+  else return;
+  var span = Math.max(1, Math.hypot(pinch.x - downAt.px, pinch.y - downAt.py));
+  if (!pinch.changed && Math.abs(span - pinch.span) < 12) return;
+  var desired = pinch.initialRange * pinch.span / span;
+  var range = RANGES[0], best = Infinity;
+  for (var i = 0; i < RANGES.length; i++) {
+    var score = Math.abs(Math.log(RANGES[i] / desired));
+    if (score < best) { range = RANGES[i]; best = score; }
+  }
+  if (range === S.range) return;
+  if (!pinch.changed && !downAt.panning) invalidateGestureRequests();
+  pinch.changed = true;
+  setRange(range, true);
+}
 function dragMap(e) {
   if (!downAt || e.pointerId !== downAt.id) return;
+  downAt.px = e.clientX; downAt.py = e.clientY;
   if (Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y) > 12) downAt.moved = true;
   if (!downAt.moved || followHex) return;
   if (!downAt.panning) {
     downAt.panning = true;
-    // While dragging, old-center replies must not repopulate the moved map.
-    ++pollGeneration;
-    clearTimeout(pollTimer);
-    ++panWeatherGeneration;
-    wxGridKey = ''; metarKey = '';
-    wxGrid = null; metars = null;
-    wxGridFailed = false; metarFailed = false;
+    invalidateGestureRequests();
   }
   var sc = scale();
   var x = mercX(view.lon) - (e.clientX - downAt.cx) / sc;
@@ -1366,20 +1424,38 @@ function dragMap(e) {
 }
 function finishMapGesture() {
   var gesture = downAt;
-  downAt = null;
-  if (gesture.panning && freeMap && !followHex) {
+  var resized = pinch && pinch.changed;
+  var rangeChanged = pinch && S.range !== pinch.initialRange;
+  clearMapContacts();
+  if (rangeChanged) persist(); // One write on release, none for intermediate scale previews.
+  if (resized || (gesture.panning && freeMap && !followHex)) {
     panWeatherPending = true;
-    // Debounce releases and refresh only once for the settled map center.
-    schedule(200);
+    if (document.visibilityState === 'hidden') gestureRefreshOnResume = true;
+    else schedule(200);
   }
   return gesture.moved;
 }
-canvas.addEventListener('pointermove', dragMap);
+canvas.addEventListener('pointermove', function (e) {
+  if (pinch) movePinch(e); else dragMap(e);
+});
 canvas.addEventListener('pointercancel', function (e) {
-  if (downAt && e.pointerId === downAt.id) finishMapGesture();
+  if (downAt && (e.pointerId === downAt.id || (pinch && e.pointerId === pinch.id))) finishMapGesture();
+});
+canvas.addEventListener('lostpointercapture', function (e) {
+  if (!downAt) return;
+  // The implicit release after the first normal pinch pointerup is not a cancel.
+  if ((e.pointerId === downAt.id && (!pinch || !pinch.firstUp)) ||
+      (pinch && e.pointerId === pinch.id && !pinch.secondUp)) finishMapGesture();
 });
 canvas.addEventListener('pointerup', function (e) {
-  if (!downAt || e.pointerId !== downAt.id) return;
+  if (!downAt) return;
+  if (pinch) {
+    if (e.pointerId === downAt.id) pinch.firstUp = true;
+    else if (e.pointerId === pinch.id) pinch.secondUp = true;
+    if (pinch.firstUp && pinch.secondUp) finishMapGesture();
+    return;
+  }
+  if (e.pointerId !== downAt.id) return;
   dragMap(e);
   if (finishMapGesture()) return;
   var best = null, bd = 1e9;
