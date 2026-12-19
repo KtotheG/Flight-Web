@@ -92,7 +92,12 @@ input { background: var(--navy2); border: 1px solid var(--cyan); border-radius: 
 .legend-item canvas { width: 44px; height: 44px; }
 .btnrow { display: flex; flex-wrap: wrap; gap: 8px; }
 .btnrow .btn { min-width: 84px; }
-.legend-close { position: absolute; right: calc(24px + var(--sar)); bottom: 16px; min-width: 110px; }
+/* Keep dismissal outside the scrollport so legend rows cannot move under it. */
+#legend { display: flex; flex-direction: column; overflow: hidden; }
+.legend-header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.legend-header h2 { min-width: 0; margin: 0; }
+.legend-close { flex: 0 0 auto; min-width: 84px; min-height: 44px; }
+.legend-content { flex: 1 1 auto; min-height: 0; padding: 2px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 
 .modal-back { position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 40; background: rgba(0, 0, 0, 0.35); display: flex; align-items: center; justify-content: center;
   padding: calc(var(--sat) + 8px) calc(var(--sar) + 8px) calc(var(--sab) + 8px) calc(var(--sal) + 8px); }
@@ -158,7 +163,6 @@ body.portrait .detail-body { min-height: 120px; }
 body.portrait .overlay { top: calc(var(--sat) + var(--top)); bottom: calc(var(--sab) + var(--bottom)); padding-left: calc(14px + var(--sal)); padding-right: calc(14px + var(--sar)); }
 body.portrait .legend-grid { grid-template-columns: 1fr; }
 body.portrait .legend-item canvas { width: 36px; height: 36px; }
-body.portrait .legend-close { position: static; float: none; display: block; margin: 14px 0 20px auto; }
 body.portrait .btnrow .btn { min-width: 70px; flex: 1 1 28%; }
 
 /* One scrollable drawer: toolbar, layers, weather radar, and the report cannot overlap. */
