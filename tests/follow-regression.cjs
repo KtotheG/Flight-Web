@@ -42,7 +42,7 @@ const win = { document:doc, addEventListener(k,f){winEvents.set(k,f);}, FLIGHT_W
 const sandbox = {
   window:win, document:doc, navigator:{onLine:true}, Date:Clock, console, Math, URLSearchParams, Image: class {},
   localStorage:{getItem:()=>JSON.stringify({home:{lat:32,lon:-111},range:250}), setItem(key,value){settingsWrites.push({key,value});}},
-  setTimeout(fn,ms){const id=++sequence; timeouts.set(id,{fn,ms});return id;},
+  setTimeout(fn,ms){const id=++sequence; timeouts.set(id,{fn,ms,due:now+ms});return id;},
   clearTimeout(id){timeouts.delete(id);}, setInterval(fn,ms){const id=++sequence;intervals.set(ms,fn);return id;},
   fetch(url){return new Promise((resolve,reject)=>requests.push({url,resolve,reject}));},
 };
@@ -55,10 +55,10 @@ assert.ok(split >= 0, 'expected script structure');
 vm.runInNewContext(source.slice(0,split) + `
   window.oracle = {
     ingest, glide, updateCamera, updateChrome, poll, schedule, applyHome, tile,
-    viewKey, fetchWxGrid, fetchMetars, setRange,
+    viewKey, fetchWxGrid, fetchMetars, setRange, enableMapWeather:()=>{S.layers=31;},
     state:()=>({view:{...view}, followHex, freeMap, range:S.range, pollTimer, selected, track:aircraft[followHex], count:order.length,
       home:{...home()}, chip: $('follow-chip').classList.contains('hidden') ? null : $('follow-chip').textContent,
-      tileCount:Object.keys(tiles).length, feedOk, banner, wxCount:wxGrid ? wxGrid.length : 0})
+      tileCount:Object.keys(tiles).length, feedOk, banner, wxCount:wxGrid ? wxGrid.length : 0, wxTemp:wxGrid?.[0]?.temp, metarIds:(metars||[]).map(m=>m.icaoId).join(','), trafficIds:order.join(',')})
   };
   view.lat=32; view.lon=-111; layout();
 })();`,sandbox);
@@ -125,6 +125,83 @@ async function exerciseStop(control, stale, homeControl) {
   function replyAfterStop(){stop(control);return reply(pending,[ac(before.lat+0.01)]);}
 }
 function drag(x,y,dx,dy){event('radar','pointerdown',{pointerId:1,clientX:x,clientY:y});event('radar','pointermove',{pointerId:1,clientX:x+dx,clientY:y+dy});event('radar','pointerup',{pointerId:1,clientX:x+dx,clientY:y+dy});}
+function runDue(ms) {
+  now+=ms;
+  for (const [id,task] of [...timeouts].sort((a,b)=>a[1].due-b[1].due)) {
+    if(task.due<=now && timeouts.delete(id)) task.fn();
+  }
+}
+function panBurst(dy) {
+  event('radar','pointerdown',{pointerId:2,clientX:100,clientY:100});
+  for(let i=1;i<=4;i++) event('radar','pointermove',{pointerId:2,clientX:100,clientY:100+dy*i/4});
+  event('radar','pointerup',{pointerId:2,clientX:100,clientY:100+dy});
+}
+function kind(req){return new URL(req.url,'http://example.test').pathname;}
+function routesSince(n){return Object.fromEntries(requests.slice(n).map(req=>[kind(req),req]));}
+function routeCenter(req) {
+  const q=new URL(req.url,'http://example.test').searchParams;
+  if (kind(req)==='/api/adsb') return trafficQuery(req);
+  if (kind(req)==='/api/weather') return {lat:+q.get('latitude').split(',')[17],lon:+q.get('longitude').split(',')[17]};
+  const [s,w,n,e]=q.get('bbox').split(',').map(Number);return {lat:(s+n)/2,lon:(w+e)/2};
+}
+function weatherReply(r,temp,id) {
+  r['/api/weather']?.resolve({ok:true,status:200,json:async()=>[{current:{temperature_2m:temp}}]});
+  r['/api/metar']?.resolve({ok:true,status:200,json:async()=>[{icaoId:id}]});
+}
+async function exerciseSecondPan() {
+  api.setRange(10);
+  api.enableMapWeather();
+  const writes=settingsWrites.length, saved=state().home;
+  const ready=requests.length;
+  intervals.get(60000)(); // prime the real interval-driven caches at Home
+  const initialized=routesSince(ready);
+  weatherReply(initialized,70,'KOLD');await flush();
+  assert.equal(state().wxTemp,70);
+  assert.equal(state().metarIds,'KOLD');
+  const baseKey=api.viewKey();
+  let n=requests.length;
+  panBurst(40);
+  const a=state().view;
+  runDue(199);const earlyFirst=requests.length-n;
+  runDue(1);const first=routesSince(n), firstCount=requests.length-n;
+  // Hold the first settled center's requests open while moving to the second.
+  n=requests.length;
+  panBurst(360);
+  const b=state().view;
+  assert.equal(api.viewKey(),baseKey,'both pans stay within one old coarse weather cache key');
+  assert.ok(distanceNm(a,b)>1.8,'second settled center leaves the first METAR coverage');
+  if(first['/api/adsb']) assert.equal(reply(first['/api/adsb'],[ac(a.lat,'f00bad')]),1);
+  weatherReply(first,99,'KBAD');
+  await flush();
+  const ignoredOldTraffic=!state().trafficIds.includes('f00bad');
+  const ignoredOldWeather=state().wxTemp!==99&&state().metarIds!=='KBAD';
+  runDue(199);const earlySecond=requests.length-n;
+  runDue(1);const second=routesSince(n),secondCount=requests.length-n;
+  const expected=['/api/adsb','/api/metar','/api/weather'];
+  assert.deepEqual({first:Object.keys(first).sort(),second:Object.keys(second).sort(),ignoredOldTraffic,ignoredOldWeather},
+    {first:expected,second:expected,ignoredOldTraffic:true,ignoredOldWeather:true},
+    'each settled pan must request all enabled feeds and reject the previous center');
+  assert.deepEqual([earlyFirst,earlySecond,firstCount,secondCount],[0,0,3,3],'one request per route only after settle debounce');
+  for(const r of expected) {
+    assert.ok(distanceNm(routeCenter(first[r]),a)<0.06,'first settled center: '+r);
+    assert.ok(distanceNm(routeCenter(second[r]),b)<0.06,'second settled center: '+r);
+  }
+  assert.equal(trafficQuery(second['/api/adsb']).radius,2);
+  weatherReply(second,72,'KNEW');assert.equal(reply(second['/api/adsb'],[ac(b.lat,'1eaf00')]),1);
+  await flush();
+  assert.equal(state().wxTemp,72);assert.equal(state().metarIds,'KNEW');assert.ok(state().trafficIds.split(',').includes('1eaf00'));
+  // Two releases inside the debounce window coalesce to the final center.
+  n=requests.length;
+  panBurst(-40);runDue(100);panBurst(-40);const final=state().view;
+  runDue(199);assert.equal(requests.length,n);
+  runDue(1);const merged=routesSince(n);
+  assert.equal(requests.length-n,3);assert.deepEqual(Object.keys(merged).sort(),expected);
+  for(const r of expected) assert.ok(distanceNm(routeCenter(merged[r]),final)<0.06,'coalesced settled center: '+r);
+  assert.equal(settingsWrites.length,writes,'pan and refresh do not write Home/settings');
+  assertCenter(state().home,saved,'saved Home remains immutable during all pans');
+  home('btn-home');tick(1000);assertCenter(state().view,saved,'Home still restores the saved center');
+  assert.equal(settingsWrites.length,writes,'Home action does not write settings');
+}
 (async ()=>{
   api.ingest([ac(32.1),ac(32.2,'def456')],'mock',now);
   find(); tick(2000);
@@ -196,6 +273,7 @@ function drag(x,y,dx,dy){event('radar','pointerdown',{pointerId:1,clientX:x,clie
   assert.ok(close((bbox[0]+bbox[2])/2,center.lat));
   lastRequest().resolve({ok:true,status:200,json:()=>Promise.resolve([])}); await flush();
   home();tick(1000);assert.ok(close(state().view.lat,32));assert.equal(state().home.lat,32);
+  await exerciseSecondPan();
   // Prune old tiles, retain recently used tile without creating another Image.
   for(let i=0;i<901;i++){now++;api.tile('old'+i);}
   now++;api.tile('newest');
@@ -203,5 +281,5 @@ function drag(x,y,dx,dy){event('radar','pointerdown',{pointerId:1,clientX:x,clie
   api.tile('newest');assert.equal(state().tileCount,750,'visible recent tile must not be evicted');
   // Resume schedules one feed request without changing saved Home.
   docEvents.get('visibilitychange')();assert.equal(state().home.lat,32);
-  console.log('PASS actual app.js: card close, locked drag, immediate/long gap, stale position rejection, failed fetch, same-ID reacquire, both live/stale Stop controls, obsolete reply, Free Map and explicit Home without writes, bounded radius-aware 4 NM reacquisition, free-map drag/current traffic+weather query, recent tile retention, resume');
+  console.log('PASS actual app.js: card close, locked drag, immediate/long gap, stale position rejection, failed fetch, same-ID reacquire, both live/stale Stop controls, obsolete reply, Free Map and explicit Home without writes, bounded radius-aware 4 NM reacquisition, free-map repeated settled pans/traffic/weather/debounce, recent tile retention, resume');
 })().catch(e=>{console.error(e);process.exitCode=1;});
