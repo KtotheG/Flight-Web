@@ -203,9 +203,16 @@ class UpstreamTruth(unittest.TestCase):
             with patch.object(server, "fetch", side_effect=upstream):
                 status, _, body = self.get("/api/weather-report?type=metar&ids=KTU%d" % case)
             if failing == 1:
-                self.assertEqual((status, body), (200, b"KTUS 202000Z 14003KT 10SM CLR 22/M06 A3003"), seen)
+                # Fallback audit: tgftp/IEM reports keep their real observation time and name their source.
+                self.assertEqual(status, 200, seen)
+                row = json.loads(body)[0]
+                self.assertEqual((row["rawOb"], row["obsTime"], row["source"]),
+                                 ("KTUS 202000Z 14003KT 10SM CLR 22/M06 A3003", 1797796800, "NOAA tgftp.nws.noaa.gov"), seen)
             elif failing == 2:
-                self.assertEqual((status, body), (200, b"KTUS 202000Z IEM"), seen)
+                self.assertEqual(status, 200, seen)
+                row = json.loads(body)[0]
+                self.assertEqual((row["rawOb"], row["obsTime"], row["source"]),
+                                 ("KTUS 202000Z IEM", 1797796800, "Iowa Environmental Mesonet ASOS"), seen)
             else:
                 self.assertNotEqual(status, 200, seen)
 

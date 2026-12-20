@@ -296,6 +296,7 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
       var wx = ((tx % n) + n) % n;
       total++;
       var img = tile(urlFn(z, wx, ty));
+      if (img && kind === 'rain' && radarTileIsFallback(urlFn(z, wx, ty), img)) radarFallback = true;
       var sx0 = W / 2 + (tx - cx) * size, sy0 = H / 2 + (ty - cy) * size;
       var sx = snap(sx0), sy = snap(sy0), sw = snap(sx0 + size) - sx, sh = snap(sy0 + size) - sy;
       if (img) ctx.drawImage(img, sx, sy, sw, sh);
@@ -306,6 +307,7 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
           var pn = Math.pow(2, z - up); if (z - up < 1) break;
           var pimg = tile(urlFn(z - up, Math.floor(wx / Math.pow(2, up)), Math.floor(ty / Math.pow(2, up))));
           if (pimg) {
+            if (kind === 'rain' && radarTileIsFallback(urlFn(z - up, Math.floor(wx / Math.pow(2, up)), Math.floor(ty / Math.pow(2, up))), pimg)) radarFallback = true;
             var f = Math.pow(2, up), ox = (wx % f) / f * 256, oy = (ty % f) / f * 256;
             ctx.drawImage(pimg, ox, oy, 256 / f, 256 / f, sx, sy, sw, sh);
             break;
@@ -1351,7 +1353,34 @@ function drawSectional() {
   ctx.restore();
 }
 
+var radarFallbackSeen = typeof WeakSet === 'function' ? new WeakSet() : null;
+function radarTileIsFallback(url, img) {
+  // Radar tiles served by the IEM/NOAA fallback carry Server-Timing: radar-fallback
+  // (and X-Radar-Fallback: 1); their observation time is not the RainViewer frame time.
+  if (radarFallbackSeen && radarFallbackSeen.has(img)) return true;
+  try {
+    var perf = typeof performance !== 'undefined' ? performance : null;
+    if (!perf || typeof perf.getEntriesByName !== 'function') return false;
+    var absolute = typeof location !== 'undefined' && location.href ? new URL(url, location.href).href : url;
+    var entries = perf.getEntriesByName(absolute);
+    if (!entries.length && absolute !== url) entries = perf.getEntriesByName(url);
+    for (var i = entries.length - 1; i >= 0; i--) {
+      var timing = entries[i].serverTiming;
+      if (!timing) continue;
+      for (var j = 0; j < timing.length; j++) {
+        if (timing[j] && timing[j].name === 'radar-fallback') {
+          if (radarFallbackSeen) radarFallbackSeen.add(img);
+          return true;
+        }
+      }
+      return false; // newest entry for this URL came from RainViewer
+    }
+  } catch (e) { /* timing unavailable: keep the frame label */ }
+  return false;
+}
+var radarFallback = false;
 function drawRain() {
+  radarFallback = false;
   if (!S.rain) return;
   if (!rainInfo || !rainInfo.frame || !weatherFresh(weatherSourceMs(rainInfo.frame.time), 1200000)) { radarCoverage = 0; return; }
   var path = rainInfo.frame.path;
@@ -1944,11 +1973,12 @@ var reportRecords = new Map(), shownReport = null, reportInvalid = false;
 function updateReportAge() {
   if (!shownReport) return;
   var entry = shownReport, freshness = 'Source time unverified';
+  var reportSource = entry.source || REPORT_SOURCE[entry.tab];
   if (entry.stamp) freshness = (entry.tab === 'metar' ? 'Observation ' : 'Issue ') + weatherUTC(entry.stamp) +
     (entry.tab === 'metar' && !weatherFresh(entry.stamp, 5400000) ? ' · stale' : '');
   if (entry.retained) freshness += ' · older response ignored';
   var out = $('weather-report');
-  var label = entry.station + '  ' + entry.tab.toUpperCase() + '\n' + REPORT_SOURCE[entry.tab] + '\n' + freshness +
+  var label = entry.station + '  ' + entry.tab.toUpperCase() + '\n' + reportSource + '\n' + freshness +
     (entry.tab === 'atis' ? '\nNOT FOR OPERATIONAL USE' : '') + '\n\n' + entry.text;
   if (out.textContent !== label) out.textContent = label;
 }
@@ -1965,7 +1995,7 @@ function showReport() {
   };
   apiOperation('/api/weather-report?type=' + tab + '&ids=' + want, function (r) { return r.text(); }).then(function (body) {
     if (!current()) return;
-    var text = body, stamp = 0;
+    var text = body, stamp = 0, reportFrom = '';
     if (tab === 'metar' || tab === 'taf') {
       try {
         var arr = JSON.parse(body);
@@ -1974,6 +2004,9 @@ function showReport() {
             return { text: x.rawOb || x.rawTAF, stamp: weatherSourceMs(tab === 'metar' ? x.obsTime : x.issueTime) };
           }).sort(function (a, b) { return b.stamp - a.stamp; });
           stamp = rows[0] ? rows[0].stamp : 0;
+          // Fallback reports (NOAA tgftp / IEM) name their real source.
+          var named = arr.find(function (x) { return x && typeof x.source === 'string' && /^[A-Za-z0-9 .\/-]{1,48}$/.test(x.source); });
+          reportFrom = named ? named.source : '';
           // Show only the timestamped newest reports together; never attach
           // the newest observation clock to older or unknown reports.
           text = rows.filter(function (r) { return r.stamp === stamp; }).map(function (r) { return r.text; }).join('\n\n');
@@ -1985,7 +2018,7 @@ function showReport() {
     if (previous && stamp && stamp < previous.stamp) {
       shownReport = Object.assign({}, previous, { retained: true });
     } else {
-      shownReport = { station: want, tab: tab, stamp: stamp, text: text.trim() };
+      shownReport = { station: want, tab: tab, stamp: stamp, text: text.trim(), source: reportFrom };
       if (stamp) {
         reportRecords.delete(key); reportRecords.set(key, shownReport);
         if (reportRecords.size > 12) reportRecords.delete(reportRecords.keys().next().value);
@@ -2514,6 +2547,7 @@ function updateWeatherDataStatus() {
       else if (state === 'empty') msg.push('Radar: no frames');
       else if (state === 'stale' || radarTime && !weatherFresh(radarTime, 1200000)) msg.push('Radar stale' + (radarTime ? ' · ' + weatherUTC(radarTime) : ''));
       else if (!radarTime) msg.push('Radar unavailable');
+      else if (radarFallback) msg.push('Radar fallback (IEM/NOAA) · observation time unverified' + (radarCoverage < 1 ? ' · partial tiles' : ''));
       else msg.push('Radar ' + weatherUTC(radarTime) + (radarCoverage === 0 ? ' · coverage unconfirmed' : radarCoverage < 1 ? ' · partial tiles' : ''));
     }
     if (showCloudCredit) msg.push(observedCloud.status());

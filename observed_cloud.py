@@ -529,8 +529,8 @@ def _decode_cod(blob, frame):
         return replace(frame, depth=depth)
 
 
-def _goes18_latest(read, now):
-    """Secondary cloud-mask source: GOES-18 (West) CONUS cloud mask."""
+def _goes18_newest(read, now):
+    """Newest GOES-18 CONUS cloud-mask listing (end, key) without downloading it."""
     hour = datetime.fromtimestamp(now, timezone.utc)
     for date in (hour, hour - timedelta(hours=1)):
         prefix = _hour_prefix(date)
@@ -539,12 +539,24 @@ def _goes18_latest(read, now):
         matches = _goes18_objects(listing, prefix, now)
         if matches:
             end, key = max(matches)
-            blob = read('g18:/' + quote(key, safe='/'), MAX_OBJECT)
-            frame = replace(_decode(blob, end), source='GOES-18')
-            return frame, key, end
+            return end, key
         if hour.minute >= 15:
             break
     return None
+
+
+def _goes18_fetch(read, key, end, decode=None):
+    blob = read('g18:/' + quote(key, safe='/'), MAX_OBJECT)
+    frame = replace((decode or _decode)(blob, end), source='GOES-18')
+    return frame, key, end
+
+
+def _goes18_latest(read, now):
+    """Secondary cloud-mask source: GOES-18 (West) CONUS cloud mask."""
+    newest = _goes18_newest(read, now)
+    if newest is None:
+        return None
+    return _goes18_fetch(read, newest[1], newest[0])
 
 
 def load_latest(fetch, now, after=None, decode=_decode):
@@ -574,6 +586,9 @@ class CloudService:
         self.retry = 0
         self.frames = OrderedDict()
         self.tiles = OrderedDict()
+        # Satellite ("19"/"18") that produced each cached frame stamp.
+        self.sources = {}
+        self.source = None
 
     def frame(self):
         """Return the latest still-current observed end timestamp; None if unavailable."""
@@ -604,10 +619,16 @@ class CloudService:
         if not matches and decoded is None:
             # v31: secondary free cloud-mask source, GOES-18 (West) CONUS ACMC.
             try:
-                alt = _goes18_latest(self.read, now)
-                if alt is not None:
-                    frame18, key18, end18 = alt
-                    if existing is None or int(end18) > existing or getattr(self, "source", "19") == "19":
+                newest18 = _goes18_newest(self.read, now)
+                if newest18 is not None:
+                    end18, key18 = newest18
+                    with self.lock:
+                        current = self._latest(self.clock())
+                    # Only download GOES-18 when it is strictly newer than the cached
+                    # frame. The same or an older GOES-18 scan is never re-downloaded,
+                    # and GOES-18 never replaces a GOES-19 frame with the same time.
+                    if current is None or int(end18) > current:
+                        frame18, key18, end18 = _goes18_fetch(self.read, key18, end18, self.decode)
                         decoded, key, end, satellite = frame18, "g18:/" + key18, end18, "18"
                         matches = [(end18, key18)]
             except Exception:
@@ -636,13 +657,25 @@ class CloudService:
             with self.lock:
                 self.refreshing = False
                 if decoded is not None:
+                    previous = self.frames.get(decoded.stamp)
+                    if previous is not None and self.sources.get(decoded.stamp, "19") != satellite:
+                        # Never mix tiles rendered from two satellites under one stamp.
+                        for tile_key in tuple(self.tiles):
+                            if tile_key[0] == decoded.stamp:
+                                self.tiles.pop(tile_key, None)
                     self.frames[decoded.stamp] = decoded
+                    self.sources[decoded.stamp] = satellite
                 now = self.clock()
                 for stamp in tuple(self.frames):
                     if not 0 <= now-stamp <= MAX_AGE:
                         self.frames.pop(stamp,None)
                 while len(self.frames)>2:
                     self.frames.popitem(last=False)
+                for stamp in tuple(self.sources):
+                    if stamp not in self.frames:
+                        self.sources.pop(stamp, None)
+                latest = self._latest(now)
+                self.source = self.sources.get(latest) if latest is not None else None
                 for key in tuple(self.tiles):
                     if key[0] not in self.frames:
                         self.tiles.pop(key,None)

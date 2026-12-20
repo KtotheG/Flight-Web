@@ -62,6 +62,16 @@ ADSB_SECONDARY_TIMEOUT = 4
 # v31: per-leg caps so a hanging source fails over quickly to the next free source.
 LEG_TIMEOUT = 4
 BULK_LEG_TIMEOUT = 5
+# Fallback audit: the whole photo/lights/radar tile cascade must finish inside the
+# browser's 8 s TILE_TIMEOUT_MS, so each tile leg gets ~2.3 s and the cascade has a
+# strict 7 s total deadline (worst case 3 x 2.3 s = 6.9 s plus local work).
+TILE_LEG_TIMEOUT = 2.3
+TILE_CASCADE_BUDGET = 7.0
+# Radar tiles served by the IEM/NOAA fallback carry no RainViewer frame time: cache
+# them briefly and mark them so the browser never labels them with a frame time.
+RADAR_FALLBACK_TTL = 90
+# MRMS precipitation fallbacks (listing + download) stay inside the browser's 15 s API deadline.
+PRECIP_CASCADE_BUDGET = 13.0
 MAX_BYTES = 4 * 1024 * 1024
 KiB = 1024
 BODY_CAP = {"aircraft": 4 * 1024 * KiB, "metar": 2 * 1024 * KiB,
@@ -935,7 +945,11 @@ def _metar_from_csv(s, w, n, e):
             continue
         if (lat, lon) == (-99.99, -99.99) or not _in_bbox(lat, lon, s, w, n, e):
             continue
-        rows.append(_metar_row(icao, rec[col["raw_text"]], _iso_epoch(rec[col["observation_time"]]), lat, lon))
+        try:
+            # A short/malformed row is skipped; it never aborts the whole CSV source.
+            rows.append(_metar_row(icao, rec[col["raw_text"]], _iso_epoch(rec[col["observation_time"]]), lat, lon))
+        except (IndexError, KeyError, TypeError):
+            continue
     return rows
 
 
@@ -985,6 +999,25 @@ def _metar_from_iem(s, w, n, e):
             newest[row["icaoId"]] = row
     return list(newest.values())
 
+def _utc_epoch(text, fmt):
+    from datetime import datetime, timezone
+    try:
+        return datetime.strptime(text.strip(), fmt).replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def _report_fallback(kind, station, text, stamp, source):
+    """Fallback METAR/TAF as an aviationweather-shaped JSON row so the browser keeps
+    the real observation/issue time, plus the actual source for attribution."""
+    row = {"icaoId": station, "source": source}
+    if kind == "metar":
+        row.update(rawOb=text, obsTime=int(stamp) if stamp else None)
+    else:
+        row.update(rawTAF=text, issueTime=int(stamp) if stamp else None)
+    return 200, "application/json", json.dumps([row]).encode()
+
+
 def api_report(p):
     _only(p, {"type", "ids"})
     kind = (p.get("type") or ["metar"])[0].lower()
@@ -992,14 +1025,20 @@ def api_report(p):
     if kind in ("metar", "taf"):
         # v31: primary aviationweather.gov -> secondary NOAA tgftp raw text ->
         # tertiary Iowa Environmental Mesonet (METAR only) before "unavailable".
+        primary_empty = False
         try:
             with _leg_deadline(LEG_TIMEOUT):
                 primary = fetch("https://aviationweather.gov/api/data/%s?ids=%s&format=json" % (kind, ids), ttl=120)
             if primary[0] == 200 and primary[2].strip() not in (b"", b"[]"):
                 return primary
+            # A successful empty answer means the station has no current report.
+            primary_empty = primary[0] in (200, 204)
         except Bad as exc:
             if exc.status == 429:
                 pass
+        if kind == "taf" and primary_empty:
+            # Keep the clean "no report returned" answer instead of extra fallback calls.
+            return 200, "application/json", b"[]"
         station = ids.split(",")[0].strip().upper()
         folder = "metar" if kind == "metar" else "taf"
         try:
@@ -1010,7 +1049,9 @@ def api_report(p):
             lines = body.decode("utf-8", "replace").strip().splitlines()
             text = "\n".join(lines[1:]).strip() if len(lines) > 1 else ""
             if status == 200 and text:
-                return (200, "text/plain; charset=utf-8", text.encode("utf-8"))
+                # tgftp's first line is the report date/time (YYYY/MM/DD HH:MM UTC).
+                stamp = _utc_epoch(lines[0], "%Y/%m/%d %H:%M")
+                return _report_fallback(kind, station, text, stamp, "NOAA tgftp.nws.noaa.gov")
         except Bad:
             pass
         if kind == "metar":
@@ -1021,7 +1062,13 @@ def api_report(p):
                 status, _, body = fetch("https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?" + q, ttl=300)
             rows = [ln for ln in body.decode("utf-8", "replace").splitlines()[1:] if ln.strip()]
             if rows:
-                return (200, "text/plain; charset=utf-8", rows[-1].split(",", 2)[-1].strip().encode("utf-8"))
+                fields = rows[-1].split(",", 2)
+                text = fields[-1].strip()
+                if text:
+                    stamp = _utc_epoch(fields[1], "%Y-%m-%d %H:%M") if len(fields) == 3 else 0
+                    return _report_fallback(kind, station, text, stamp, "Iowa Environmental Mesonet ASOS")
+        if kind == "metar" and primary_empty:
+            return 200, "application/json", b"[]"
         raise Bad("report unavailable", 502, "all report sources unavailable")
     if kind in ("asos", "awos"):
         q = urllib.parse.urlencode({"station": ids[1:] if ids.startswith("K") else ids, "data": "metar",
@@ -1160,18 +1207,9 @@ def api_observed_cloud(p):
         return 503, "application/json", b'{"error":"cloud data unavailable"}'
     return 200, "application/json", json.dumps({"frame": stamp}).encode()
 
-def _lazy_mrms_sources(errors):
-    yield precip.SOURCE
-    try:
-        yield from _mrms_sources()[1:]
-    except Exception as exc:  # listing failures never mask the primary result
-        errors.append(repr(exc))
-
-
-def _mrms_sources(now=None):
-    """Ordered free MRMS PrecipRate URLs: NCEP latest, AWS open data, IEM archive."""
+def _mrms_aws_source(now=None):
+    """Newest NOAA MRMS PrecipRate object on AWS Open Data, or None."""
     now = time.time() if now is None else now
-    urls = [precip.SOURCE]
     for day_offset in (0, -86400):
         day = time.strftime("%Y%m%d", time.gmtime(now + day_offset))
         try:
@@ -1183,8 +1221,13 @@ def _mrms_sources(now=None):
         keys = sorted(re.findall(r"<Key>(CONUS/PrecipRate_00\.00/\d{8}/MRMS_PrecipRate_00\.00_\d{8}-\d{6}\.grib2\.gz)</Key>",
                                  body.decode("utf-8", "replace"))) if status == 200 else []
         if keys:
-            urls.append("https://noaa-mrms-pds.s3.amazonaws.com/" + keys[-1])
-            break
+            return "https://noaa-mrms-pds.s3.amazonaws.com/" + keys[-1]
+    return None
+
+
+def _mrms_iem_source(now=None):
+    """Newest Iowa Environmental Mesonet MRMS PrecipRate archive object, or None."""
+    now = time.time() if now is None else now
     for day_offset in (0, -86400):
         day = time.strftime("%Y/%m/%d", time.gmtime(now + day_offset))
         base = "https://mtarchive.geol.iastate.edu/%s/mrms/ncep/PrecipRate/" % day
@@ -1196,9 +1239,37 @@ def _mrms_sources(now=None):
         names = sorted(set(re.findall(r'href="(PrecipRate_00\.00_\d{8}-\d{6}\.grib2\.gz)"',
                                       body.decode("utf-8", "replace")))) if status == 200 else []
         if names:
-            urls.append(base + names[-1])
-            break
+            return base + names[-1]
+    return None
+
+
+def _mrms_sources(now=None):
+    """Ordered free MRMS PrecipRate URLs: NCEP latest, AWS open data, IEM archive."""
+    urls = [precip.SOURCE]
+    for discover in (_mrms_aws_source, _mrms_iem_source):
+        found = discover(now)
+        if found:
+            urls.append(found)
     return urls
+
+
+def _lazy_mrms_sources(errors):
+    """Yield the primary, then discover AWS; list IEM only after AWS fails to serve."""
+    yield precip.SOURCE
+    try:
+        aws = _mrms_aws_source()
+    except Exception as exc:  # listing failures never mask the primary result
+        errors.append(repr(exc))
+        aws = None
+    if aws:
+        yield aws
+    try:
+        iem = _mrms_iem_source()
+    except Exception as exc:
+        errors.append(repr(exc))
+        iem = None
+    if iem:
+        yield iem
 
 
 def api_observed_precip(p):
@@ -1219,7 +1290,13 @@ def api_observed_precip(p):
             except Bad as exc:
                 errors.append(exc.status)
         raise OSError("NOAA precipitation unavailable: %r" % (errors,))
-    frame = PRECIP.latest(read_mrms)
+    now = time.monotonic()
+    prior = _request_deadline.get()
+    token = _request_deadline.set(min(now + PRECIP_CASCADE_BUDGET, prior) if prior is not None else now + PRECIP_CASCADE_BUDGET)
+    try:
+        frame = PRECIP.latest(read_mrms)
+    finally:
+        _request_deadline.reset(token)
     if frame is None:
         return 503, "application/json", b'{"error":"precipitation unavailable"}'
     return 200, "application/json", json.dumps({"frame": frame.stamp}).encode()
@@ -1354,13 +1431,32 @@ def _tile_payload(status, _ctype, body):
     raise Bad("upstream unavailable", 502, "invalid tile image")
 
 
+def _tile_budget():
+    """Cap this tile request's whole fallback cascade at TILE_CASCADE_BUDGET."""
+    now = time.monotonic()
+    prior = _request_deadline.get()
+    deadline = now + TILE_CASCADE_BUDGET
+    return _request_deadline.set(min(deadline, prior) if prior is not None else deadline)
+
+
+def _tile_cascade_tiered(chain, ttl, fallback_ttl=None):
+    """v31: primary -> secondary -> tertiary free tile sources before reporting a tile unavailable.
+    Returns (result, tier_index). Fallback tiers may use a shorter cache TTL."""
+    token = _tile_budget()
+    try:
+        def fetch_one(url):
+            index = next(i for i, (_, candidate) in enumerate(chain) if candidate == url)
+            leg_ttl = ttl if index == 0 or fallback_ttl is None else fallback_ttl
+            with _leg_deadline(TILE_LEG_TIMEOUT):
+                return _fetch_validated(url, _tile_payload, ttl=leg_ttl)
+        result, name, tier = tile_sources.cascade(chain, fetch_one)
+        return result, tier
+    finally:
+        _request_deadline.reset(token)
+
+
 def _tile_cascade(chain, ttl):
-    """v31: primary -> secondary -> tertiary free tile sources before reporting a tile unavailable."""
-    def fetch_one(url):
-        with _leg_deadline(LEG_TIMEOUT):
-            return _fetch_validated(url, _tile_payload, ttl=ttl)
-    result, name, tier = tile_sources.cascade(chain, fetch_one)
-    return result
+    return _tile_cascade_tiered(chain, ttl)[0]
 
 
 BLUE_MARBLE_MAX_ZOOM = 8
@@ -1398,8 +1494,16 @@ def _photo_tile_cascade(z, y, x):
     if z > BLUE_MARBLE_CROP_MAX_ZOOM:
         chain = [item for item in chain if item[0] != "gibs-blue-marble"]
 
+    token = _tile_budget()
+    try:
+        return _photo_tile_cascade_legs(z, y, x, chain)
+    finally:
+        _request_deadline.reset(token)
+
+
+def _photo_tile_cascade_legs(z, y, x, chain):
     def fetch_one(url):
-        with _leg_deadline(LEG_TIMEOUT):
+        with _leg_deadline(TILE_LEG_TIMEOUT):
             return _fetch_validated(url, _tile_payload, ttl=86400)
 
     def fetch_blue(url):
@@ -1426,7 +1530,10 @@ def tile_route(path):
         z, x, y = (int(v) for v in m.groups())
         if z > 7 or x >= 2 ** z or y >= 2 ** z:
             raise Bad("tile out of range")
-        return _tile_cascade(tile_sources.rain_chain(z, x, y, path), 600)
+        result, tier = _tile_cascade_tiered(tile_sources.rain_chain(z, x, y, path), 600, RADAR_FALLBACK_TTL)
+        if tier > 1 and result[0] == 200:
+            return tuple(result) + ({"radar_fallback": tier},)
+        return result
     for rx, tmpl, maxz in TILE_PATTERNS:
         m = rx.match(path)
         if not m:
@@ -1475,7 +1582,7 @@ class Handler(SimpleHTTPRequestHandler):
         status = int(code) if isinstance(code, int) else 0
         _log(f"route={route} status={status}")
 
-    def _send(self, status, ctype, body, cache="no-store", retry_after=None, source=None, precip_tile=None, cloud_tile=None):
+    def _send(self, status, ctype, body, cache="no-store", retry_after=None, source=None, precip_tile=None, cloud_tile=None, radar_fallback=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -1488,6 +1595,11 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("X-Precip-Coverage", precip_tile.coverage)
             self.send_header("X-Precip-Wet", "1" if precip_tile.wet else "0")
             self.send_header("Access-Control-Expose-Headers", "X-Precip-Coverage, X-Precip-Wet")
+        if radar_fallback is not None:
+            self.send_header("X-Radar-Fallback", "1")
+            self.send_header("X-Radar-Source", "iem-nexrad-n0q" if radar_fallback == 2 else "noaa-mrms-bref")
+            self.send_header("X-Radar-Time", "unverified")
+            self.send_header("Server-Timing", "radar-fallback")
         if cloud_tile is not None:
             _, coverage, present = cloud_tile
             self.send_header("X-Cloud-Coverage", coverage)
@@ -1615,7 +1727,13 @@ class Handler(SimpleHTTPRequestHandler):
                     if raster is None:
                         raise Bad("cloud frame unavailable", 404)
                     return self._send(200, "image/png", raster[0], cloud_tile=raster)
-                status, ctype, body = tile_route(path)
+                routed = tile_route(path)
+                status, ctype, body = routed[:3]
+                extra = routed[3] if len(routed) > 3 else {}
+                if extra.get("radar_fallback"):
+                    # Fallback radar is not the requested RainViewer frame: short browser cache.
+                    return self._send(status, ctype, body, cache="public, max-age=%d" % RADAR_FALLBACK_TTL,
+                                      radar_fallback=extra["radar_fallback"])
                 return self._send(status, ctype, body, cache="public, max-age=3600" if status == 200 else "no-store")
         except Bad as e:
             return self._fail(e)
