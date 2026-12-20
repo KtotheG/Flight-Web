@@ -11,10 +11,10 @@
 <meta name="theme-color" content="#04101a">
 <meta name="format-detection" content="telephone=no">
 <meta name="flight-web-release" content="12">
-<link rel="manifest" href="manifest.json?v=12">
+<link rel="manifest" href="manifest.json?v=13">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css?v=12">
+<link rel="stylesheet" href="app.css?v=13">
 </head>
 <body>
 <div id="app">
@@ -24,6 +24,7 @@
     <div class="brand">AIRSPACE PERSONAL</div>
     <div class="topbtns">
       <button id="btn-find" class="tb">FIND</button>
+      <button id="btn-replay" class="tb" type="button" aria-controls="replay-panel" aria-expanded="false">Replay</button>
       <button id="btn-alert" class="tb toggle">ALERT</button>
       <button id="btn-emrg" class="tb toggle">EMRG</button>
       <button id="btn-wx" class="tb toggle">WX</button>
@@ -36,6 +37,14 @@
   <div id="banner" class="banner hidden"></div>
   <div id="map-coverage" class="status-pill hidden"></div>
   <div id="demo-badge" class="status-pill demo hidden">DEMO SIMULATION</div>
+
+  <section id="replay-panel" class="chrome hidden" aria-labelledby="replay-heading">
+    <div class="replay-head"><h2 id="replay-heading" aria-live="polite">REPLAY</h2>
+      <button id="replay-live" type="button" class="btn">Back to Live</button></div>
+    <label for="replay-time">Recent observed positions · up to 15 minutes</label>
+    <input id="replay-time" type="range" step="1" disabled>
+    <p id="replay-note" role="status"></p>
+  </section>
 
   <div id="sheet">
     <div id="sheet-head">
@@ -105,7 +114,7 @@
     <h2>FIND AND FOLLOW A FLIGHT <small>(callsign, flight number or ICAO hex)</small></h2>
     <form id="find-form" class="row"><input id="find-text" maxlength="8" placeholder="e.g. SWA1423" autocapitalize="characters" autocomplete="off" spellcheck="false"><button class="btn" type="submit">Find</button><button id="find-cancel" class="btn" type="button">Cancel</button></form>
     <p id="find-status" class="source"></p>
-    <p class="source">Following keeps the flight centered and draws its path. Tap the FOLLOWING badge or Stop following in the aircraft details to hold the current map view. Tap Home or the FREE MAP badge to return home.</p>
+    <p class="source">Following keeps the flight centered and draws its path. Tap the FOLLOWING badge or Stop following in the aircraft details to hold the current map view. Touch and hold the map to center the radar there. Tap Home in the FREE MAP badge to return to your saved location.</p>
   </section>
 
   <!-- Settings: ring colors (as on the 7B) plus the paired-phone settings -->
@@ -165,7 +174,7 @@
     </div>
   </section>
 </div>
-<script src="config.js?v=12"></script>
-<script src="app.js?v=12"></script>
+<script src="config.js?v=13"></script>
+<script src="app.js?v=13"></script>
 </body>
 </html>

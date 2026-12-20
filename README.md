@@ -52,3 +52,11 @@ Iowa Environmental Mesonet (ASOS/AWOS) · ATIS Relay · Nominatim + Open-Meteo g
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+### Aircraft details
+
+The live aircraft inspector shows the readsb long type name when supplied. A deliberately small fallback maps only unambiguous active exact type identifiers from the [Virtual Radar Server model/type table](https://github.com/vradarserver/standing-data/tree/main/model-type/schema-01). Airline names use a small exact ICAO-code subset of its [airline table](https://github.com/vradarserver/standing-data/tree/main/airlines/schema-01). Both tables use [CC0](https://github.com/vradarserver/standing-data/blob/main/LICENSE) and retain [upstream credits](https://www.virtualradarserver.co.uk/Credits.aspx). The aircraft type code remains visible when the make/model is unavailable. The code does not use registered-owner data.
+
+Tapping an eligible fresh live commercial aircraft can fetch one [VRS standing-data entry](https://github.com/adsblol/vrs-standing-data) by broadcast callsign. Only that callsign is sent to the public standing-data host; the request omits cookies, referrer, account information, registration, aircraft ICAO hex, and coordinates. The browser still connects to that host in the ordinary way. The two distinct endpoints must match both airport rows and the callsign must match exactly. A match is a **likely route, not confirmation of the current leg**. Ambiguous, old, missing, unavailable, non-ICAO, private, military, redacted, PIA and LADD entries are not inferred. A missing unambiguous reference leaves the row unavailable. No metadata lookup is attached to traffic polling or replay.
+
+Run the offline regression with `node tests/aircraft-details-regression.cjs` (v12 baseline fails the new tap behavior).
