@@ -37,6 +37,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import observed_cloud as cloud
 import observed_precip as precip
+import tile_sources
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(HERE, "web")
@@ -311,6 +312,8 @@ def _aircraft_time_current(timestamp):
 
 def _adsb_schema(body):
     doc = json.loads(body.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+    if isinstance(doc, dict) and not isinstance(doc.get("ac"), list) and isinstance(doc.get("aircraft"), list):
+        doc["ac"] = doc["aircraft"]  # adsb.fi names the list "aircraft"
     if not isinstance(doc, dict) or not isinstance(doc.get("ac"), list) or any(
             not isinstance(row, dict) for row in doc["ac"]):
         raise ValueError("invalid aircraft schema")
@@ -533,6 +536,19 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
 
 
 # ---------------------------------------------------------------- API routes
+def _adsbfi_as_ac(result):
+    """Rewrite an adsb.fi payload ({aircraft:[...]}) to the {ac:[...]} shape the browser reads."""
+    status, ctype, body = result[0], result[1], result[2]
+    try:
+        doc = json.loads(body.decode("utf-8-sig"))
+    except ValueError:
+        return result
+    if isinstance(doc, dict) and "ac" not in doc and isinstance(doc.get("aircraft"), list):
+        doc["ac"] = doc.pop("aircraft")
+        body = json.dumps(doc, separators=(",", ":")).encode()
+    return (status, ctype, body)
+
+
 def api_adsb(p):
     _only(p, {"lat", "lon", "dist"})
     lat, lon = _num(p, "lat", -90, 90), _num(p, "lon", -180, 180)
@@ -572,11 +588,25 @@ def api_adsb(p):
                            ttl=3, honor_quota=True)
             if backup[0] == 204:
                 raise Bad("upstream unavailable", 502, "bodyless aircraft response")
-        except Bad as e:
+        except Bad as backup_error:
+            # v31: tertiary free ADS-B source (adsb.fi) before reporting aircraft unavailable.
+            notices = _merge_privacy_notices(notices, getattr(backup_error, "privacy_notices", None) or [])
+            try:
+                third = fetch("https://opendata.adsb.fi/api/v2/lat/%.4f/lon/%.4f/dist/%d" % (lat, lon, dist),
+                              ttl=3, honor_quota=True)
+                if third[0] == 204:
+                    raise Bad("upstream unavailable", 502, "bodyless aircraft response")
+                third = _adsbfi_as_ac(third)
+            except Bad as third_error:
+                e = third_error
+                notices = _merge_privacy_notices(notices, getattr(e, "privacy_notices", None) or [])
+                if getattr(backup_error, "status", None) == 429 and e.status != 429:
+                    e = backup_error
+            else:
+                return (*_with_privacy_notices(third, notices), "adsb.fi")
             # v30: revocations are collected from both legs independently of
             # which leg failed, so a backup restriction without a source time
             # still revokes Replay identities.
-            notices = _merge_privacy_notices(notices, getattr(e, "privacy_notices", None) or [])
             if notices or notices.overflow:
                 body = _privacy_payload(notices)
                 source = "adsb.lol" if not getattr(e, "privacy_notices", None) else "airplanes.live"
@@ -608,7 +638,24 @@ def api_metar(p):
     if not (-90 <= s < n <= 90 and -180 <= w <= 180 and -180 <= e <= 180):
         raise Bad("bbox out of range")
     url = "https://aviationweather.gov/api/data/metar?bbox=%.3f,%.3f,%.3f,%.3f&format=json" % (s, w, n, e)
-    return fetch(url, ttl=120)
+    try:
+        primary = fetch(url, ttl=120)
+        if primary[0] in (200, 204):
+            return primary
+    except Bad as exc:
+        if exc.status == 429:
+            raise
+    # v31: never accept "unavailable" before the secondary and tertiary free sources.
+    for source in (_metar_from_csv, _metar_from_iem):
+        try:
+            rows = source(s, w, n, e)
+        except Bad:
+            continue
+        except Exception:
+            continue
+        if rows:
+            return 200, "application/json", json.dumps(rows).encode()
+    raise Bad("upstream unavailable", 502, "all METAR sources unavailable")
 
 
 _WX_KEYS = {"latitude", "longitude", "current", "hourly", "temperature_unit", "wind_speed_unit",
@@ -726,12 +773,166 @@ def _atis_payload(status, ctype, body):
     raise Bad("upstream unavailable", 502, "invalid or failed ATIS response")
 
 
+
+# v31: METAR bbox fallbacks. Primary aviationweather.gov JSON API -> secondary
+# aviationweather.gov bulk cache CSV -> tertiary Iowa Environmental Mesonet
+# per-network current observations, converted to the aviationweather JSON shape.
+_METAR_CSV = "https://aviationweather.gov/data/cache/metars.cache.csv"
+_IEM_CURRENTS = "https://mesonet.agron.iastate.edu/api/1/currents.json?network=%s"
+# Approximate bounds (south, west, north, east) used only to pick which free
+# IEM ASOS networks to query; rows are filtered exactly against the bbox.
+_IEM_NETWORK_BOUNDS = {
+    "AL": (30.1, -88.5, 35.1, -84.8), "AZ": (31.3, -114.9, 37.1, -109.0),
+    "AR": (33.0, -94.7, 36.6, -89.6), "CA": (32.5, -124.5, 42.1, -114.1),
+    "CO": (36.9, -109.1, 41.1, -102.0), "CT": (40.9, -73.8, 42.1, -71.7),
+    "DE": (38.4, -75.8, 39.9, -75.0), "FL": (24.4, -87.7, 31.1, -79.9),
+    "GA": (30.3, -85.7, 35.1, -80.8), "IA": (40.3, -96.7, 43.6, -90.1),
+    "ID": (41.9, -117.3, 49.1, -111.0), "IL": (36.9, -91.6, 42.6, -87.4),
+    "IN": (37.7, -88.1, 41.8, -84.7), "KS": (36.9, -102.1, 40.1, -94.5),
+    "KY": (36.4, -89.6, 39.2, -81.9), "LA": (28.9, -94.1, 33.1, -88.8),
+    "MA": (41.2, -73.6, 42.9, -69.9), "MD": (37.9, -79.5, 39.8, -75.0),
+    "ME": (42.9, -71.1, 47.5, -66.9), "MI": (41.6, -90.5, 48.4, -82.1),
+    "MN": (43.4, -97.3, 49.4, -89.4), "MO": (35.9, -95.8, 40.7, -89.0),
+    "MS": (30.1, -91.7, 35.1, -88.0), "MT": (44.3, -116.1, 49.1, -104.0),
+    "NC": (33.8, -84.4, 36.6, -75.4), "ND": (45.9, -104.1, 49.1, -96.5),
+    "NE": (39.9, -104.1, 43.1, -95.3), "NH": (42.6, -72.6, 45.4, -70.6),
+    "NJ": (38.9, -75.6, 41.4, -73.8), "NM": (31.3, -109.1, 37.1, -103.0),
+    "NV": (35.0, -120.1, 42.1, -114.0), "NY": (40.4, -79.8, 45.1, -71.8),
+    "OH": (38.4, -84.9, 42.4, -80.5), "OK": (33.6, -103.1, 37.1, -94.4),
+    "OR": (41.9, -124.6, 46.3, -116.4), "PA": (39.7, -80.6, 42.3, -74.6),
+    "RI": (41.1, -71.9, 42.1, -71.1), "SC": (32.0, -83.4, 35.3, -78.5),
+    "SD": (42.4, -104.1, 46.0, -96.4), "TN": (34.9, -90.4, 36.7, -81.6),
+    "TX": (25.8, -106.7, 36.6, -93.5), "UT": (36.9, -114.1, 42.1, -109.0),
+    "VA": (36.5, -83.7, 39.5, -75.2), "VT": (42.7, -73.5, 45.1, -71.4),
+    "WA": (45.5, -124.8, 49.1, -116.9), "WI": (42.4, -92.9, 47.1, -86.7),
+    "WV": (37.2, -82.7, 40.7, -77.7), "WY": (40.9, -111.1, 45.1, -104.0),
+    "AK": (51.0, -180.0, 71.5, -129.0), "HI": (18.8, -160.3, 22.3, -154.7),
+    "PR": (17.6, -67.3, 18.6, -65.2), "VI": (17.6, -65.1, 18.5, -64.5),
+    "GU": (13.2, 144.6, 13.7, 145.0),
+}
+_CA_PROVINCES = ("AB", "BC", "MB", "NB", "NF", "NS", "NT", "NU", "ON", "PE", "QC", "SK", "YT")
+
+
+def _in_bbox(lat, lon, s, w, n, e):
+    if not (s <= lat <= n):
+        return False
+    return w <= lon <= e if w <= e else (lon >= w or lon <= e)
+
+
+def _metar_row(icao, raw, stamp, lat, lon):
+    return {"icaoId": icao, "rawOb": raw, "obsTime": int(stamp), "lat": lat, "lon": lon}
+
+
+def _iso_epoch(text):
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return 0
+
+
+def _metar_from_csv(s, w, n, e):
+    import csv, io
+    status, _, body = fetch(_METAR_CSV, ttl=120, max_bytes=2 * 1024 * KiB)
+    if status != 200:
+        raise Bad("upstream unavailable", 502, "metar cache unavailable")
+    rows, reader = [], csv.reader(io.StringIO(body.decode("utf-8", "replace")))
+    header = next(reader, None)
+    if not header or "station_id" not in header:
+        raise Bad("upstream unavailable", 502, "metar cache invalid")
+    col = {name: i for i, name in enumerate(header)}
+    for rec in reader:
+        try:
+            lat, lon = float(rec[col["latitude"]]), float(rec[col["longitude"]])
+            icao = rec[col["station_id"]].strip().upper()
+        except (ValueError, IndexError, KeyError):
+            continue
+        if (lat, lon) == (-99.99, -99.99) or not _in_bbox(lat, lon, s, w, n, e):
+            continue
+        rows.append(_metar_row(icao, rec[col["raw_text"]], _iso_epoch(rec[col["observation_time"]]), lat, lon))
+    return rows
+
+
+def _iem_networks(s, w, n, e):
+    names = []
+    spans = [(w, e)] if w <= e else [(w, 180), (-180, e)]
+    for code, (bs, bw, bn, be) in _IEM_NETWORK_BOUNDS.items():
+        if bs <= n and bn >= s and any(bw <= pe and be >= pw for pw, pe in spans):
+            names.append(code + "_ASOS")
+    if any(bs <= n and bn >= s for bs, bn in [(41.6, 83.2)]):
+        names.extend("CA_%s_ASOS" % p for p in _CA_PROVINCES)
+    if s <= 32.8 and n >= 14.5:
+        names.append("MX__ASOS")
+    return names[:12]
+
+
+def _metar_from_iem(s, w, n, e):
+    rows, reached = [], False
+    for network in _iem_networks(s, w, n, e):
+        try:
+            status, _, body = fetch(_IEM_CURRENTS % network, ttl=300, max_bytes=2 * 1024 * KiB)
+            data = json.loads(body).get("data", []) if status == 200 else None
+        except (Bad, ValueError, AttributeError):
+            data = None
+        if data is None:
+            continue
+        reached = True
+        for ob in data:
+            try:
+                lat, lon = float(ob["lat"]), float(ob["lon"])
+                raw = str(ob.get("raw") or "").strip()
+            except (TypeError, ValueError, KeyError):
+                continue
+            stamp = _iso_epoch(ob.get("utc_valid"))
+            if not raw or not stamp or time.time() - stamp > 3 * 3600 or not _in_bbox(lat, lon, s, w, n, e):
+                continue  # drop stale IEM "current" rows
+            ids = [t for t in raw.split()[:2] if re.fullmatch(r"[A-Z0-9]{4}", t)]
+            if not ids:
+                continue
+            rows.append(_metar_row(ids[0], raw, stamp, lat, lon))
+    if not reached:
+        raise Bad("upstream unavailable", 502, "iem metar unavailable")
+    newest = {}
+    for row in rows:  # neighbouring networks can repeat a station
+        if row["icaoId"] not in newest or row["obsTime"] > newest[row["icaoId"]]["obsTime"]:
+            newest[row["icaoId"]] = row
+    return list(newest.values())
+
 def api_report(p):
     _only(p, {"type", "ids"})
     kind = (p.get("type") or ["metar"])[0].lower()
     ids = _station(p)
     if kind in ("metar", "taf"):
-        return fetch("https://aviationweather.gov/api/data/%s?ids=%s&format=json" % (kind, ids), ttl=120)
+        # v31: primary aviationweather.gov -> secondary NOAA tgftp raw text ->
+        # tertiary Iowa Environmental Mesonet (METAR only) before "unavailable".
+        try:
+            primary = fetch("https://aviationweather.gov/api/data/%s?ids=%s&format=json" % (kind, ids), ttl=120)
+            if primary[0] == 200 and primary[2].strip() not in (b"", b"[]"):
+                return primary
+        except Bad as exc:
+            if exc.status == 429:
+                pass
+        station = ids.split(",")[0].strip().upper()
+        folder = "metar" if kind == "metar" else "taf"
+        try:
+            status, _, body = fetch("https://tgftp.nws.noaa.gov/data/observations/metar/stations/%s.TXT" % station
+                                    if kind == "metar" else
+                                    "https://tgftp.nws.noaa.gov/data/forecasts/taf/stations/%s.TXT" % station, ttl=120)
+            lines = body.decode("utf-8", "replace").strip().splitlines()
+            text = "\n".join(lines[1:]).strip() if len(lines) > 1 else ""
+            if status == 200 and text:
+                return (200, "text/plain; charset=utf-8", text.encode("utf-8"))
+        except Bad:
+            pass
+        if kind == "metar":
+            q = urllib.parse.urlencode({"station": station[1:] if station.startswith("K") and len(station) == 4 else station,
+                                        "data": "metar", "hours": "3", "tz": "UTC", "format": "onlycomma",
+                                        "latlon": "no", "missing": "M", "trace": "T", "direct": "no"})
+            status, _, body = fetch("https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?" + q, ttl=300)
+            rows = [ln for ln in body.decode("utf-8", "replace").splitlines()[1:] if ln.strip()]
+            if rows:
+                return (200, "text/plain; charset=utf-8", rows[-1].split(",", 2)[-1].strip().encode("utf-8"))
+        raise Bad("report unavailable", 502, "all report sources unavailable")
     if kind in ("asos", "awos"):
         q = urllib.parse.urlencode({"station": ids[1:] if ids.startswith("K") else ids, "data": "metar",
                                     "hours": "3", "tz": "UTC", "format": "onlycomma", "latlon": "no",
@@ -843,7 +1044,9 @@ def api_geocode(p):
 PRECIP = precip.PrecipCache()
 
 def _read_cloud(path, limit):
-    status, _, data = fetch(cloud.BUCKET + path, max_bytes=limit)
+    # v31: "g18:" prefix selects the free NOAA GOES-18 bucket (secondary cloud source).
+    url = (cloud.BUCKET18 + path[4:]) if path.startswith("g18:") else (cloud.BUCKET + path)
+    status, _, data = fetch(url, max_bytes=limit)
     if status != 200:
         raise OSError("NOAA cloud data unavailable")
     return data
@@ -866,17 +1069,62 @@ def api_observed_cloud(p):
         return 503, "application/json", b'{"error":"cloud data unavailable"}'
     return 200, "application/json", json.dumps({"frame": stamp}).encode()
 
+def _lazy_mrms_sources(errors):
+    yield precip.SOURCE
+    try:
+        yield from _mrms_sources()[1:]
+    except Exception as exc:  # listing failures never mask the primary result
+        errors.append(repr(exc))
+
+
+def _mrms_sources(now=None):
+    """Ordered free MRMS PrecipRate URLs: NCEP latest, AWS open data, IEM archive."""
+    now = time.time() if now is None else now
+    urls = [precip.SOURCE]
+    for day_offset in (0, -86400):
+        day = time.strftime("%Y%m%d", time.gmtime(now + day_offset))
+        try:
+            status, _, body = fetch("https://noaa-mrms-pds.s3.amazonaws.com/?list-type=2&prefix=CONUS/PrecipRate_00.00/%s/&max-keys=1000" % day,
+                                    ttl=60, max_bytes=512 * KiB)
+        except Bad:
+            continue
+        keys = sorted(re.findall(r"<Key>(CONUS/PrecipRate_00\.00/\d{8}/MRMS_PrecipRate_00\.00_\d{8}-\d{6}\.grib2\.gz)</Key>",
+                                 body.decode("utf-8", "replace"))) if status == 200 else []
+        if keys:
+            urls.append("https://noaa-mrms-pds.s3.amazonaws.com/" + keys[-1])
+            break
+    for day_offset in (0, -86400):
+        day = time.strftime("%Y/%m/%d", time.gmtime(now + day_offset))
+        base = "https://mtarchive.geol.iastate.edu/%s/mrms/ncep/PrecipRate/" % day
+        try:
+            status, _, body = fetch(base, ttl=60, max_bytes=1024 * KiB)
+        except Bad:
+            continue
+        names = sorted(set(re.findall(r'href="(PrecipRate_00\.00_\d{8}-\d{6}\.grib2\.gz)"',
+                                      body.decode("utf-8", "replace")))) if status == 200 else []
+        if names:
+            urls.append(base + names[-1])
+            break
+    return urls
+
+
 def api_observed_precip(p):
     if p:
         raise Bad("unexpected parameter")
     def read_mrms():
-        try:
-            status, _, data = fetch(precip.SOURCE, max_bytes=precip.MAX_COMPRESSED)
-        except Bad as exc:
-            raise OSError("NOAA precipitation unavailable") from exc
-        if status != 200:
-            raise OSError("NOAA precipitation unavailable")
-        return data
+        # v31: primary NOAA NCEP MRMS -> secondary NOAA MRMS on AWS Open Data ->
+        # tertiary Iowa Environmental Mesonet MRMS archive, before "unavailable".
+        errors = []
+        # Fallbacks are only listed when the primary fails.
+        for url in _lazy_mrms_sources(errors):
+            try:
+                status, _, data = fetch(url, max_bytes=precip.MAX_COMPRESSED)
+                if status == 200 and data:
+                    return data
+                errors.append(status)
+            except Bad as exc:
+                errors.append(exc.status)
+        raise OSError("NOAA precipitation unavailable: %r" % (errors,))
     frame = PRECIP.latest(read_mrms)
     if frame is None:
         return 503, "application/json", b'{"error":"precipitation unavailable"}'
@@ -927,13 +1175,21 @@ def _tile_payload(status, _ctype, body):
     raise Bad("upstream unavailable", 502, "invalid tile image")
 
 
+def _tile_cascade(chain, ttl):
+    """v31: primary -> secondary -> tertiary free tile sources before reporting a tile unavailable."""
+    def fetch_one(url):
+        return _fetch_validated(url, _tile_payload, ttl=ttl)
+    result, name, tier = tile_sources.cascade(chain, fetch_one)
+    return result
+
+
 def tile_route(path):
     m = RAIN_RE.match(path)
     if m:
         z, x, y = (int(v) for v in m.groups())
         if z > 7 or x >= 2 ** z or y >= 2 ** z:
             raise Bad("tile out of range")
-        return _fetch_validated("https://tilecache.rainviewer.com" + path[len("/tiles/rain"):], _tile_payload, ttl=600)
+        return _tile_cascade(tile_sources.rain_chain(z, x, y, path), 600)
     for rx, tmpl, maxz in TILE_PATTERNS:
         m = rx.match(path)
         if not m:
@@ -941,6 +1197,12 @@ def tile_route(path):
         z, a, b = (int(v) for v in m.groups())
         if z > maxz or a >= 2 ** z or b >= 2 ** z:
             raise Bad("tile out of range")
+        if "/tiles/eox/" in rx.pattern:
+            return _tile_cascade(tile_sources.eox_chain(z, a, b), 86400)
+        if "/tiles/lights/" in rx.pattern:
+            chain = tile_sources.lights_chain(z, a, b)
+            chain[0] = (chain[0][0], tmpl % (z, a, b))
+            return _tile_cascade(chain, 86400)
         return _fetch_validated(tmpl % (z, a, b), _tile_payload, ttl=86400)
     raise Bad("unknown tile", 404)
 
@@ -983,7 +1245,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         if retry_after is not None:
             self.send_header("Retry-After", retry_after)
-        if status == 200 and source in {"adsb.lol", "airplanes.live"}:
+        if status == 200 and source in {"adsb.lol", "airplanes.live", "adsb.fi"}:
             self.send_header("X-Flight-Aircraft-Source", source)
         if precip_tile is not None:
             self.send_header("X-Precip-Coverage", precip_tile.coverage)

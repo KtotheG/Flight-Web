@@ -29,6 +29,10 @@ function show(el, on) {
     cancelMapHold();
   }
   el.classList.toggle('hidden', !on);
+  /* v31: keep the bottom-left cloud legend clear of sheets and overlays (no :has(), iPad Air 2). */
+  if (el.id === 'detail-panel' || el.id === 'weather-panel')
+    document.body.classList.toggle('v31-sheet-open', !$('detail-panel').classList.contains('hidden') || !$('weather-panel').classList.contains('hidden'));
+  if (el.id === 'legend') document.body.classList.toggle('v31-overlay-open', !!on);
   if (changed && el.id === 'setup') syncSetupModal(el, on);
   if (changed && !on && (el.id === 'settings' || el.id === 'setup')) cancelHomeChoice(el.id);
   if (changed && el.id === 'settings') syncSettingsModal(el, on);
@@ -587,7 +591,7 @@ var newestAircraftStamp = Object.create(null), lastAircraftScanEmpty = false;
 var aircraftRetryAt = 0;
 function aircraftSource(response) {
   var raw = response.headers && response.headers.get('X-Flight-Aircraft-Source');
-  return raw === 'adsb.lol' || raw === 'airplanes.live' ? raw : 'Aircraft feed';
+  return raw === 'adsb.lol' || raw === 'airplanes.live' || raw === 'adsb.fi' ? raw : 'Aircraft feed';
 }
 function liveAircraftStale(a, now) {
   return positionStale(a, now) || (!feedOk && feedFails > 0);
@@ -677,7 +681,7 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
     a.lat = r.lat; a.lon = r.lon;
     a.seenPos = posAge;
     a.seenAt = posAt;
-    a.positionSource = prov === 'adsb.lol' || prov === 'airplanes.live' ? prov : '';
+    a.positionSource = prov === 'adsb.lol' || prov === 'airplanes.live' || prov === 'adsb.fi' ? prov : '';
     a.missing = false;
     a.lastSeen = now;
     if (changed || !a.trail.length) {
@@ -731,7 +735,7 @@ function requestAircraft(path) {
           delivered.search === path.slice(path.indexOf('?'));
       } catch (_) { /* No verified delivery origin. */ }
       return { data: data, source: source, quotaHold: quotaHold,
-        privacyEligible: sameOrigin && (source === 'adsb.lol' || source === 'airplanes.live') };
+        privacyEligible: sameOrigin && (source === 'adsb.lol' || source === 'airplanes.live' || source === 'adsb.fi') };
     });
   }).catch(function (error) {
     if (error && error.status === 429) noteAdsbQuota(error.retryAfter, Date.now());
@@ -797,7 +801,7 @@ function poll(ticket) {
     var received = Date.now();
     var stamp = typeof d.now === 'number' && Number.isFinite(d.now) ?
       (d.now >= 1e12 ? d.now : d.now >= 1e9 ? d.now * 1000 : 0) : 0;
-    var source = result.source, known = source === 'adsb.lol' || source === 'airplanes.live';
+    var source = result.source, known = source === 'adsb.lol' || source === 'airplanes.live' || source === 'adsb.fi';
     var invalidTime = !stamp || stamp > received || received - stamp > 30000;
     var obsolete = invalidTime || (known && stamp < (newestAircraftStamp[source] || 0));
     if (invalidTime) {
@@ -1188,6 +1192,33 @@ function createObservedLayer(config) {
     }
     return false;
   }
+  /* v31: clouds are drawn as one mosaic at native tile resolution and then
+     scaled once with high-quality smoothing, so upscaled 2 km satellite pixels
+     blend smoothly and no seams appear between neighbouring tiles. */
+  var smoothCanvas = null;
+  function drawSmoothObserved(paints, cols, rows, size, opacity) {
+    if (!paints.length || !(cols > 0) || !(rows > 0)) return;
+    try {
+      if (!smoothCanvas) smoothCanvas = document.createElement('canvas');
+      var mw = cols * 256, mh = rows * 256;
+      if (smoothCanvas.width !== mw || smoothCanvas.height !== mh) { smoothCanvas.width = mw; smoothCanvas.height = mh; }
+      var mc = smoothCanvas.getContext && smoothCanvas.getContext('2d');
+      if (!mc) throw new Error('no mosaic context');
+      mc.clearRect(0, 0, mw, mh);
+      mc.imageSmoothingEnabled = false;
+      for (var i = 0; i < paints.length; i++) mc.drawImage(paints[i][0], paints[i][1] * 256, paints[i][2] * 256, 256, 256);
+      var originLeft = paints[0][3] - paints[0][1] * size, originTop = paints[0][4] - paints[0][2] * size;
+      ctx.save(); ctx.globalAlpha = opacity;
+      ctx.imageSmoothingEnabled = true;
+      if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(smoothCanvas, 0, 0, mw, mh, originLeft, originTop, cols * size, rows * size);
+      ctx.restore();
+    } catch (_) {
+      ctx.save(); ctx.globalAlpha = opacity; ctx.imageSmoothingEnabled = true;
+      for (var j = 0; j < paints.length; j++) ctx.drawImage(paints[j][0], paints[j][3], paints[j][4], size, size);
+      ctx.restore();
+    }
+  }
   function draw() {
     visible = null;
     if (!(S.layers & config.layer) || !weatherFresh(weatherSourceMs(frame), config.maxAge)) return;
@@ -1197,7 +1228,7 @@ function createObservedLayer(config) {
     var ty0 = Math.floor(cy - H / 2 / size), ty1 = Math.ceil(cy + H / 2 / size) - 1;
     var y0 = Math.max(0, ty0), y1 = Math.min(n - 1, ty1);
     var state = { frame: frame, total: 0, ready: 0, full: 0, covered: 0, present: false, unknown: false, failed: 0, clipped: y0 !== ty0 || y1 !== ty1 };
-    ctx.save(); ctx.globalAlpha = config.opacity; ctx.imageSmoothingEnabled = false;
+    var paints = [];
     for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) {
       state.total++;
       var tile = lookup(z, ((x % n) + n) % n, y);
@@ -1208,12 +1239,19 @@ function createObservedLayer(config) {
       var value = tile.value;
       state.ready++; state.covered += value.coverage !== 'none' ? 1 : 0;
       state.full += value.coverage === 'full' ? 1 : 0;
-      var inView = tilePresentInView(value, (x - cx) * size + W / 2, (y - cy) * size + H / 2, size);
+      var left = (x - cx) * size + W / 2, top = (y - cy) * size + H / 2;
+      var inView = tilePresentInView(value, left, top, size);
       if (inView === null) state.unknown = true;
       else state.present = state.present || inView;
-      if (value.img) ctx.drawImage(value.img, (x - cx) * size + W / 2, (y - cy) * size + H / 2, size, size);
+      if (value.img) paints.push([value.img, x - x0, y - y0, left, top]);
     }
-    ctx.restore(); visible = state;
+    if (config.smooth) drawSmoothObserved(paints, x1 - x0 + 1, y1 - y0 + 1, size, config.opacity);
+    else {
+      ctx.save(); ctx.globalAlpha = config.opacity; ctx.imageSmoothingEnabled = false;
+      for (var k = 0; k < paints.length; k++) ctx.drawImage(paints[k][0], paints[k][3], paints[k][4], size, size);
+      ctx.restore();
+    }
+    visible = state;
   }
   function status() {
     var stamp = weatherSourceMs(frame), last = weatherSourceMs(highWater), label = config.label;
@@ -1244,7 +1282,7 @@ var observedPrecip = createObservedLayer({
   noCoverage: 'no radar coverage', clear: 'no precipitation detected'
 });
 var observedCloud = createObservedLayer({
-  layer: CLOUD_LAYER, maxAge: 900000, opacity: 1, label: 'Clouds',
+  layer: CLOUD_LAYER, maxAge: 900000, opacity: 1, label: 'Clouds', smooth: true,
   endpoint: '/api/observed-cloud', tileBase: '/tiles/cloud/',
   coverageHeader: 'X-Cloud-Coverage', presentHeader: 'X-Cloud-Present',
   noCoverage: 'no satellite coverage', clear: 'no clouds detected'
@@ -1666,7 +1704,7 @@ function updateChrome() {
   $('btn-rain').innerHTML = !S.rain ? 'Weather radar<br>Off' : S.rain === 1 ? 'Weather radar<br>On (45%)' : 'Weather radar<br>On (75%)';
   $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
   var online = navigator.onLine !== false;
-  $('btm-wifi').textContent = !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)');
+  $('btm-wifi').textContent = !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online');
   var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
   $('home-current').textContent = 'Current home: ' + homeLine;
   $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
@@ -2113,7 +2151,7 @@ $('btn-wifi').addEventListener('click', function () {
   var aircraftStatus;
   if (navigator.onLine === false || !feedOk || !lastUpdate) aircraftStatus = 'unavailable';
   else if (Date.now() - lastUpdate + lastSourceLagMs > 60000) aircraftStatus = 'stale';
-  else if (provider === 'adsb.lol' || provider === 'airplanes.live') aircraftStatus = provider + ' via proxy';
+  else if (provider === 'adsb.lol' || provider === 'airplanes.live' || provider === 'adsb.fi') aircraftStatus = provider + ' via proxy';
   else aircraftStatus = 'responding (provider unverified)';
   $('notice-text').textContent = 'Connection\n\n' + $('btm-wifi').textContent + '\nAircraft feed: ' + aircraftStatus +
     '\n\nOn the 7B this button opens Wi-Fi setup. On iPhone and iPad, Wi-Fi is managed in iOS Settings.';
@@ -2181,6 +2219,27 @@ document.addEventListener('visibilitychange', function () {
     if (downAt) finishMapGesture();
   }
 });
+function healStuckMapGesture() {
+  replayPointer = null;
+  if (downAt) finishMapGesture();
+}
+window.addEventListener('blur', healStuckMapGesture);
+window.addEventListener('pagehide', healStuckMapGesture);
+document.addEventListener('touchcancel', function () { if (downAt) finishMapGesture(); }, { passive: true });
+/* A release delivered outside the canvas (capture lost or never taken) still ends the contact. */
+document.addEventListener('pointerup', function (e) {
+  if (!downAt || e.target === canvas) return;
+  var id = e.pointerId;
+  if (pinch) {
+    if (id === downAt.id) pinch.firstUp = true;
+    else if (id === pinch.id) pinch.secondUp = true;
+    else return;
+    if (pinch.firstUp && pinch.secondUp) finishMapGesture();
+  } else if (id === downAt.id) finishMapGesture();
+}, true);
+document.addEventListener('pointercancel', function (e) {
+  if (downAt && e.target !== canvas && (e.pointerId === downAt.id || (pinch && e.pointerId === pinch.id))) finishMapGesture();
+}, true);
 
 /* Keep a finger-drag inside a panel on that panel. The map canvas uses touch-action: none. */
 ['sheet', 'weather-panel', 'detail-panel', 'control-stack', 'layers-panel', 'toolbar'].forEach(function (id) {
@@ -2253,6 +2312,11 @@ function endMapGestureForModeChange() {
   if (changed) { resetRangeLayers(); persist(); }
 }
 canvas.addEventListener('pointerdown', function (e) {
+  /* v31: iOS Safari can drop pointerup/pointercancel (system gestures, app
+     switches, multi-touch transitions). A new primary pointer means every
+     earlier contact has ended, so discard the orphaned gesture instead of
+     ignoring the touch (which locked portrait drag/pinch until rotation). */
+  if (downAt && e.isPrimary === true) finishMapGesture();
   if (downAt) {
     cancelMapHold();
     if (downAt.held || pinch || downAt.type !== 'touch' || e.pointerType !== 'touch' || e.pointerId === downAt.id) return;
@@ -2386,7 +2450,7 @@ function updateWeatherDataStatus() {
       else if (state === 'empty') msg.push('Radar: no frames');
       else if (state === 'stale' || radarTime && !weatherFresh(radarTime, 1200000)) msg.push('Radar stale' + (radarTime ? ' · ' + weatherUTC(radarTime) : ''));
       else if (!radarTime) msg.push('Radar unavailable');
-      else msg.push('Radar frame ' + weatherUTC(radarTime) + (radarCoverage === 0 ? ' · coverage unconfirmed' : radarCoverage < 1 ? ' · partial tiles' : ' · coverage varies'));
+      else msg.push('Radar ' + weatherUTC(radarTime) + (radarCoverage === 0 ? ' · coverage unconfirmed' : radarCoverage < 1 ? ' · partial tiles' : ''));
     }
     if (showCloudCredit) msg.push(observedCloud.status());
     if (showPrecipCredit) msg.push(observedPrecip.status());

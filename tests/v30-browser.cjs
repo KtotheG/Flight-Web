@@ -243,6 +243,52 @@ async function selectCentreAircraft(page) {
       passes.push('privacyReset overflow clears emergency banner (' + JSON.stringify(shown.text) + ' -> cleared)');
       await context.close();
     }
+    // ---- v31: portrait drag/zoom lockup after a dropped touch release self-heals
+    {
+      const origin = 'https://v31-gesture.test';
+      for (const viewport of [{ width: 390, height: 844 }, { width: 844, height: 390 }]) {
+        const { context, page, errors } = await open(browser, origin, viewport,
+          { home: { lat: 32.12, lon: -110.94 }, range: 25, photo: false }, async (r, u) => {
+            if (u.pathname === '/api/adsb') { await r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } }); return true; }
+            if (u.pathname.startsWith('/api/observed')) { await r.fulfill({ status: 503, json: { error: 'unavailable' } }); return true; }
+            if (u.pathname.startsWith('/tiles/')) { await r.fulfill({ status: 204, body: '' }); return true; }
+            return false;
+          });
+        await page.evaluate(() => { Element.prototype.setPointerCapture = function () {}; Element.prototype.releasePointerCapture = function () {}; });
+        await page.waitForTimeout(800);
+        const result = await page.evaluate(async () => {
+          const c = document.getElementById('radar');
+          const pev = (type, id, x, y, primary) => c.dispatchEvent(new PointerEvent(type, { pointerId: id, pointerType: 'touch', isPrimary: primary, clientX: x, clientY: y, bubbles: true, cancelable: true }));
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const v = () => { const s = window.FlightWeb.state(); return s.view.lat.toFixed(6) + ',' + s.view.lon.toFixed(6) + ',' + s.S.range; };
+          const cx = Math.round(innerWidth / 2), cy = Math.round(innerHeight / 2);
+          // Orphaned pinch: both releases are lost (iOS system gesture / app switch).
+          pev('pointerdown', 7, cx - 30, cy, true); pev('pointerdown', 9, cx + 30, cy, false);
+          pev('pointermove', 9, cx + 60, cy, false);
+          await sleep(100);
+          const beforeDrag = v();
+          pev('pointerdown', 8, cx, cy, true);
+          for (let i = 1; i <= 6; i++) pev('pointermove', 8, cx + i * 12, cy + i * 6, true);
+          pev('pointerup', 8, cx + 72, cy + 36, true);
+          await sleep(300);
+          const afterDrag = v();
+          // Orphaned single drag, then a fresh two-finger pinch must zoom.
+          pev('pointerdown', 11, cx, cy, true); pev('pointermove', 11, cx + 10, cy + 4, true);
+          await sleep(50);
+          const beforePinch = window.FlightWeb.state().S.range;
+          pev('pointerdown', 12, cx - 30, cy, true); pev('pointerdown', 13, cx + 30, cy, false);
+          for (let i = 1; i <= 5; i++) pev('pointermove', 13, cx + 30 + i * 12, cy, false);
+          pev('pointerup', 13, cx + 90, cy, false); pev('pointerup', 12, cx - 30, cy, true);
+          await sleep(300);
+          return { beforeDrag, afterDrag, beforePinch, afterPinch: window.FlightWeb.state().S.range };
+        });
+        assert.notEqual(result.afterDrag, result.beforeDrag, 'portrait/landscape drag works after an orphaned pinch ' + viewport.width + 'x' + viewport.height + ' ' + JSON.stringify(result));
+        assert.notEqual(result.afterPinch, result.beforePinch, 'pinch zoom works after an orphaned drag ' + viewport.width + 'x' + viewport.height + ' ' + JSON.stringify(result));
+        assert.deepEqual(errors, [], 'gesture page errors');
+        passes.push('orphaned touch self-heal keeps drag and pinch working (' + viewport.width + 'x' + viewport.height + ')');
+        await context.close();
+      }
+    }
     for (const p of passes) console.log('  ' + p);
     console.log('PASS v30 browser: readback-failure honesty, detail card fit on 8 viewports, Follow viewport radius, WX pill reshow, privacyReset emergency banner clear');
   } finally { await browser.close(); }

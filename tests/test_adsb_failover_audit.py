@@ -110,7 +110,7 @@ class AdsbFailoverAuditTests(TestCase):
             with self.assertRaises(server.Bad) as caught:
                 _query(231)
         self.assertEqual(caught.exception.status, 502)
-        self.assertEqual(open_upstream.call_count, 2)
+        self.assertEqual(open_upstream.call_count, 3)  # v31 tertiary adsb.fi is tried before unavailable
 
     def test_quota_never_fails_over(self):
         def provider(req, timeout):

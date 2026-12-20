@@ -59,16 +59,16 @@ class UpstreamTruth(unittest.TestCase):
             status, headers, data = self.get(path)
             self.assertEqual((status, data), (204, b""))
             self.assertIn("no-store", headers["Cache-Control"])
+            # v31: an invalid primary tile falls through to the secondary and tertiary
+            # free imagery sources instead of reporting the tile unavailable.
             status, headers, data = self.get(path)
-            self.assertEqual(status, 502)
-            self.assertIn("no-store", headers["Cache-Control"])
+            self.assertEqual((status, data), (200, PNG))
             self.assertNotIn(b"Maintenance", data)
-            self.assertEqual(self.get(path)[0], 502)
             for _ in range(2):
                 status, headers, data = self.get(path)
                 self.assertEqual((status, headers["Content-Type"], data), (200, "image/png", PNG))
                 self.assertIn("max-age=3600", headers["Cache-Control"])
-            self.assertEqual(OPEN.call_count, 4)
+            self.assertEqual(OPEN.call_count, 8)  # v31: each uncached request retries primary, then secondary, then tertiary
 
     def test_jpeg_body_is_forwarded_unchanged(self):
         with patch.object(server, "_open_upstream", return_value=Reply(JPEG, "application/octet-stream")):
@@ -81,6 +81,31 @@ class UpstreamTruth(unittest.TestCase):
             with self.subTest(route=route), patch.object(server, "_open_upstream", return_value=Reply(PNG, "image/png")):
                 status, headers, data = self.get(route)
                 self.assertEqual((status, headers["Content-Type"], data), (200, "image/png", PNG))
+
+        # v31: every tile layer cascades primary -> secondary -> tertiary free sources.
+        def cascade_case(path, hosts, good, ctype):
+            for failing in (1, 2):
+                seen = []
+                case_path = path.replace("TILE", str(25 + failing))
+
+                def upstream(req, timeout, seen=seen, failing=failing):
+                    url = req.full_url
+                    seen.append(url)
+                    tier = next((i for i, h in enumerate(hosts) if h in url), None)
+                    if tier is None or tier < failing:
+                        raise urllib.error.URLError("simulated tier failure")
+                    return Reply(good, ctype)
+
+                with patch.object(server, "_open_upstream", side_effect=upstream):
+                    status, headers, data = self.get(case_path)
+                self.assertEqual((status, data), (200, good), (case_path, failing, seen))
+                tiers = [next(i for i, h in enumerate(hosts) if h in u) for u in seen]
+                self.assertEqual(tiers, list(range(failing + 1)), (case_path, failing, seen))
+
+        cascade_case("/tiles/eox/11/1011/TILE.jpg",
+                     ("tiles.maps.eox.at", "services.arcgisonline.com", "gibs.earthdata.nasa.gov"), JPEG, "image/jpeg")
+        cascade_case("/tiles/rain/v2/radar/3bbf7547a9e4/256/6/13/TILE/2/1_1.png",
+                     ("tilecache.rainviewer.com", "mesonet.agron.iastate.edu", "opengeo.ncep.noaa.gov"), PNG, "image/png")
 
     def test_atis_errors_no_report_and_sse_recovery(self):
         path = "/api/weather-report?type=atis&ids=ZZZA"
@@ -99,6 +124,75 @@ class UpstreamTruth(unittest.TestCase):
             self.assertEqual(self.get(path)[2], b"AIRPORT INFORMATION ALPHA")
             self.assertEqual(self.get(path)[2], b"AIRPORT INFORMATION ALPHA")
             self.assertEqual(OPEN.call_count, 4)
+
+        # v31: METAR bbox cascades aviationweather API -> aviationweather cache CSV -> IEM currents.
+        csv_body = ("raw_text,station_id,observation_time,latitude,longitude\n"
+                    "\"METAR KTUS 202000Z 14003KT 10SM CLR 22/M06 A3003\",KTUS,2026-12-20T20:00:00.000Z,32.12,-110.94\n"
+                    "\"METAR KJFK 202000Z 30010KT 10SM CLR 05/M02 A3010\",KJFK,2026-12-20T20:00:00.000Z,40.64,-73.78\n").encode()
+        fresh = time.strftime("%Y-%m-%dT%H:%M:00Z", time.gmtime(time.time() - 600))
+        iem_body = json.dumps({"data": [
+            {"station": "DMA", "raw": "KDMA %s AUTO 00000KT 10SM CLR 23/M06" % time.strftime("%d%H%MZ", time.gmtime(time.time() - 600)),
+             "utc_valid": fresh, "lat": 32.16, "lon": -110.88},
+            {"station": "FHU", "raw": "KFHU 191829Z AUTO 00000KT 10SM CLR 18/M10", "utc_valid": "2026-12-19T18:29:00Z",
+             "lat": 31.58, "lon": -110.34}]}).encode()
+        for case, failing in enumerate((1, 2, 3)):
+            seen = []
+
+            def upstream(url, failing=failing, seen=seen, **kw):
+                seen.append(url)
+                if "aviationweather.gov/api" in url:
+                    tier, body = 0, b'[{"icaoId":"KTUS"}]'
+                elif "metars.cache.csv" in url:
+                    tier, body = 1, csv_body
+                elif "currents.json" in url:
+                    tier, body = 2, iem_body
+                else:
+                    tier, body = 9, b""
+                if tier < failing:
+                    raise server.Bad("upstream unavailable", 502, "simulated")
+                return 200, "application/json", body
+
+            with patch.object(server, "fetch", side_effect=upstream):
+                status, _, body = self.get("/api/metar?bbox=31.%d,-111.5,33,-110" % case)
+            if failing == 3:
+                self.assertEqual(status, 502, seen)
+                continue
+            self.assertEqual(status, 200, (failing, seen))
+            rows = json.loads(body)
+            if failing == 1:
+                self.assertEqual([r["icaoId"] for r in rows], ["KTUS"], rows)  # KJFK is outside the bbox
+                self.assertTrue(any("metars.cache.csv" in u for u in seen), seen)
+            else:
+                self.assertEqual([r["icaoId"] for r in rows], ["KDMA"], rows)  # stale IEM row dropped
+                self.assertTrue(any("currents.json?network=AZ_ASOS" in u for u in seen), seen)
+            self.assertFalse(any("aviationweather.gov/api" in u for u in seen[1:]), seen)
+
+        # v31: station METAR report cascades aviationweather -> NOAA tgftp -> IEM asos.py.
+        for case, failing in enumerate((1, 2, 3)):
+            seen = []
+
+            def upstream(url, failing=failing, seen=seen, **kw):
+                seen.append(url)
+                if "aviationweather.gov/api" in url:
+                    tier, body = 0, b"[]"
+                elif "tgftp.nws.noaa.gov" in url:
+                    tier, body = 1, b"2026/12/20 20:00\nKTUS 202000Z 14003KT 10SM CLR 22/M06 A3003\n"
+                elif "asos.py" in url:
+                    tier, body = 2, b"station,valid,metar\nTUS,2026-12-20 20:00,KTUS 202000Z IEM\n"
+                else:
+                    tier, body = 9, b""
+                if tier < failing and tier != 0:
+                    raise server.Bad("upstream unavailable", 502, "simulated")
+                return 200, "text/plain", body
+
+            with patch.object(server, "fetch", side_effect=upstream):
+                status, _, body = self.get("/api/weather-report?type=metar&ids=KTU%d" % case)
+            if failing == 1:
+                self.assertEqual((status, body), (200, b"KTUS 202000Z 14003KT 10SM CLR 22/M06 A3003"), seen)
+            elif failing == 2:
+                self.assertEqual((status, body), (200, b"KTUS 202000Z IEM"), seen)
+            else:
+                self.assertNotEqual(status, 200, seen)
 
     def test_geocoder_no_match_vs_outage_and_invalid_primary(self):
         valid = b'{"results":[{"latitude":32.2,"longitude":-110.9,"name":"Tucson"}]}'

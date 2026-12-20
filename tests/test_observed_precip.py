@@ -82,10 +82,45 @@ class ObservedPrecipTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as ctx:
                     urlopen(f"{base}/tiles/precip/{wanted-10}/9/81/183.png", timeout=10)
                 self.assertEqual(ctx.exception.code, 404)
-                with patch.object(server, "PRECIP", p.PrecipCache()), patch.object(server, "fetch", return_value=(502, "", b"")):
-                    with self.assertRaises(HTTPError) as ctx:
-                        urlopen(base + "/api/observed-precip", timeout=10)
-                    self.assertEqual(ctx.exception.code, 503)
+                # v31: MRMS primary (NCEP) -> secondary (NOAA on AWS) -> tertiary (IEM archive).
+                day = datetime.datetime.fromtimestamp(wanted, datetime.timezone.utc)
+                aws_key = "CONUS/PrecipRate_00.00/%s/MRMS_PrecipRate_00.00_%s.grib2.gz" % (day.strftime("%Y%m%d"), day.strftime("%Y%m%d-%H%M%S"))
+                iem_name = "PrecipRate_00.00_%s.grib2.gz" % day.strftime("%Y%m%d-%H%M%S")
+                for failing in (1, 2, 3):
+                    seen = []
+
+                    def tiered(url, failing=failing, seen=seen, **kw):
+                        seen.append(url)
+                        if "noaa-mrms-pds" in url and "list-type" in url:
+                            tier, body = 1, ("<ListBucketResult><Key>%s</Key></ListBucketResult>" % aws_key).encode()
+                        elif "mtarchive.geol.iastate.edu" in url and url.endswith("/"):
+                            tier, body = 2, ('<a href="%s">x</a>' % iem_name).encode()
+                        elif "noaa-mrms-pds" in url:
+                            tier, body = 1, payload
+                        elif "mtarchive.geol.iastate.edu" in url:
+                            tier, body = 2, payload
+                        else:
+                            tier, body = 0, payload
+                        if tier < failing:
+                            return 502, "", b""
+                        return 200, "application/octet-stream", body
+
+                    with patch.object(server, "PRECIP", p.PrecipCache()), patch.object(server, "fetch", tiered):
+                        try:
+                            with urlopen(base + "/api/observed-precip", timeout=10) as r:
+                                result = (r.status, json.load(r))
+                        except HTTPError as err:
+                            result = (err.code, None)
+                    if failing < 3:
+                        self.assertEqual(result, (200, {"frame": wanted}), (failing, seen))
+                        served = [u for u in seen if "list-type" not in u and not u.endswith("/")]
+                        self.assertIn("mrms.ncep.noaa.gov", served[0], seen)
+                        winner = "noaa-mrms-pds" if failing == 1 else "mtarchive.geol.iastate.edu"
+                        self.assertIn(winner, served[-1], seen)
+                        if failing == 2:
+                            self.assertFalse(any("noaa-mrms-pds" in u and "list-type" not in u for u in served), seen)
+                    else:
+                        self.assertEqual(result[0], 503, seen)
             finally:
                 httpd.shutdown()
                 thread.join()
