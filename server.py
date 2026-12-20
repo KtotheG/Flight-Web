@@ -1007,6 +1007,44 @@ def _utc_epoch(text, fmt):
         return 0
 
 
+def _taf_issue_epoch(text, file_stamp):
+    """v31 final audit (Codex r4995446866): a tgftp TAF's issue time is the DDHHMMZ
+    group encoded in the report itself (e.g. "TAF AMD KJFK 202053Z"), not the file's
+    first-line timestamp, which can be later. The day-of-month is resolved against the
+    file's UTC year/month: a day after the file's day belongs to the previous month
+    (e.g. 312350Z in a file dated the 1st), with year rollover in January.
+    Returns 0 when the report has no valid issuance group or no file date is known."""
+    from datetime import datetime, timezone
+    import calendar
+    if not file_stamp or not text:
+        return 0
+    m = re.search(r"^\s*(?:TAF\s+)?(?:(?:AMD|COR)\s+)?(?:TAF\s+)?[A-Z][A-Z0-9]{3}\s+(\d{2})(\d{2})(\d{2})Z\b",
+                  text, re.M)
+    if not m:
+        return 0
+    day, hour, minute = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= day <= 31 and hour <= 23 and minute <= 59):
+        return 0
+    ref = datetime.fromtimestamp(file_stamp, timezone.utc)
+    # Try the file's month, the previous month and the next month; keep the valid
+    # candidate closest to the file time (handles month and year rollover both ways).
+    best = None
+    for shift in (-1, 0, 1):
+        year, month = ref.year, ref.month + shift
+        if month == 0:
+            year, month = year - 1, 12
+        elif month == 13:
+            year, month = year + 1, 1
+        if day > calendar.monthrange(year, month)[1]:
+            continue
+        candidate = datetime(year, month, day, hour, minute, tzinfo=timezone.utc).timestamp()
+        if candidate > file_stamp + 6 * 3600:
+            continue  # an issuance well after the file time is not credible
+        if best is None or abs(candidate - file_stamp) < abs(best - file_stamp):
+            best = candidate
+    return best or 0
+
+
 def _report_fallback(kind, station, text, stamp, source):
     """Fallback METAR/TAF as an aviationweather-shaped JSON row so the browser keeps
     the real observation/issue time, plus the actual source for attribution."""
@@ -1051,10 +1089,14 @@ def api_report(p):
             if status == 200 and text:
                 # tgftp's first line is the report date/time (YYYY/MM/DD HH:MM UTC).
                 stamp = _utc_epoch(lines[0], "%Y/%m/%d %H:%M")
+                if kind == "taf":
+                    # The TAF's own DDHHMMZ issuance group; never the file timestamp.
+                    stamp = _taf_issue_epoch(text, stamp)
                 return _report_fallback(kind, station, text, stamp, "NOAA tgftp.nws.noaa.gov")
         except Bad:
             pass
         if kind == "metar":
+          try:
             q = urllib.parse.urlencode({"station": station[1:] if station.startswith("K") and len(station) == 4 else station,
                                         "data": "metar", "hours": "3", "tz": "UTC", "format": "onlycomma",
                                         "latlon": "no", "missing": "M", "trace": "T", "direct": "no"})
@@ -1067,6 +1109,10 @@ def api_report(p):
                 if text:
                     stamp = _utc_epoch(fields[1], "%Y-%m-%d %H:%M") if len(fields) == 3 else 0
                     return _report_fallback(kind, station, text, stamp, "Iowa Environmental Mesonet ASOS")
+          except Exception:
+            # v31 final audit: an IEM failure (timeout, 404, bad body) is just "no fallback
+            # report"; when the primary already said there is no report, answer [] below.
+            pass
         if kind == "metar" and primary_empty:
             return 200, "application/json", b"[]"
         raise Bad("report unavailable", 502, "all report sources unavailable")
@@ -1207,22 +1253,44 @@ def api_observed_cloud(p):
         return 503, "application/json", b'{"error":"cloud data unavailable"}'
     return 200, "application/json", json.dumps({"frame": stamp}).encode()
 
+# Final audit: AWS discovery is capped and always leaves MRMS_IEM_RESERVE seconds of the
+# 13 s precipitation budget, so the IEM archive listing/download still gets a turn.
+MRMS_AWS_DISCOVERY_BUDGET = 4.0
+MRMS_IEM_RESERVE = 5.0
+
+
 def _mrms_aws_source(now=None):
     """Newest NOAA MRMS PrecipRate object on AWS Open Data, or None."""
     now = time.time() if now is None else now
-    for day_offset in (0, -86400):
-        day = time.strftime("%Y%m%d", time.gmtime(now + day_offset))
-        try:
-            with _leg_deadline(LEG_TIMEOUT):
-                status, _, body = fetch("https://noaa-mrms-pds.s3.amazonaws.com/?list-type=2&prefix=CONUS/PrecipRate_00.00/%s/&max-keys=1000" % day,
-                                    ttl=60, max_bytes=512 * KiB)
-        except Bad:
-            continue
-        keys = sorted(re.findall(r"<Key>(CONUS/PrecipRate_00\.00/\d{8}/MRMS_PrecipRate_00\.00_\d{8}-\d{6}\.grib2\.gz)</Key>",
-                                 body.decode("utf-8", "replace"))) if status == 200 else []
-        if keys:
-            return "https://noaa-mrms-pds.s3.amazonaws.com/" + keys[-1]
-    return None
+    clock = time.monotonic()
+    outer = _request_deadline.get()
+    deadline = clock + MRMS_AWS_DISCOVERY_BUDGET
+    if outer is not None:
+        deadline = min(deadline, outer - MRMS_IEM_RESERVE)
+    if deadline <= clock:
+        return None  # no room for AWS discovery without starving IEM
+    token = _request_deadline.set(deadline)
+    try:
+        for day_offset in (0, -86400):
+            day = time.strftime("%Y%m%d", time.gmtime(now + day_offset))
+            try:
+                with _leg_deadline(LEG_TIMEOUT):
+                    status, _, body = fetch("https://noaa-mrms-pds.s3.amazonaws.com/?list-type=2&prefix=CONUS/PrecipRate_00.00/%s/&max-keys=1000" % day,
+                                        ttl=60, max_bytes=512 * KiB)
+            except Exception:
+                # Timeout/network error: yesterday's listing would likely fail the same way
+                # and spend the time IEM needs, so stop AWS discovery here.
+                return None
+            if status != 200:
+                return None
+            keys = sorted(re.findall(r"<Key>(CONUS/PrecipRate_00\.00/\d{8}/MRMS_PrecipRate_00\.00_\d{8}-\d{6}\.grib2\.gz)</Key>",
+                                     body.decode("utf-8", "replace")))
+            if keys:
+                return "https://noaa-mrms-pds.s3.amazonaws.com/" + keys[-1]
+            # A successful but empty listing (e.g. just after 00 UTC) may still try yesterday.
+        return None
+    finally:
+        _request_deadline.reset(token)
 
 
 def _mrms_iem_source(now=None):
@@ -1600,6 +1668,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("X-Radar-Source", "iem-nexrad-n0q" if radar_fallback == 2 else "noaa-mrms-bref")
             self.send_header("X-Radar-Time", "unverified")
             self.send_header("Server-Timing", "radar-fallback")
+            self.send_header("Access-Control-Expose-Headers", "X-Radar-Fallback, X-Radar-Source, X-Radar-Time")
         if cloud_tile is not None:
             _, coverage, present = cloud_tile
             self.send_header("X-Cloud-Coverage", coverage)

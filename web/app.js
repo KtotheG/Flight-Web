@@ -226,6 +226,7 @@ function tile(url) {
   t = t || (tiles[url] = { tries: 0, usedAt: now });
   var img = new Image();
   t.img = img; t.ok = false; t.failed = false; t.loading = true;
+  t.radarFallback = false; t.objectUrl = null;
   tileInFlight++;
   img.crossOrigin = 'anonymous';
   function finish(loaded, timedOut) {
@@ -236,10 +237,15 @@ function tile(url) {
     t.loading = false;
     var bytes = img.naturalWidth * img.naturalHeight * 4;
     if (loaded && Number.isFinite(bytes) && bytes > 0 && bytes <= TILE_DECODED_LIMIT) {
-      t.ok = true; t.tries = 0; t.bytes = bytes; tileDecodedBytes += bytes; pruneTiles();
+      t.ok = true; t.tries = 0; t.bytes = bytes; tileDecodedBytes += bytes;
+      releaseTileObjectUrl(t); /* decoded bitmap no longer needs the blob: URL */
+      pruneTiles();
       return;
     }
     t.img = null; t.failed = true;
+    if (t.abort) { try { t.abort.abort(); } catch (e) { /* ignore */ } }
+    t.abort = null;
+    releaseTileObjectUrl(t);
     if (timedOut) {
       if (img.removeAttribute) img.removeAttribute('src');
       else img.src = '';
@@ -251,8 +257,55 @@ function tile(url) {
   var deadline = setTimeout(function () { finish(false, true); }, TILE_TIMEOUT_MS);
   img.onload = function () { finish(true, false); };
   img.onerror = function () { finish(false, false); };
-  img.src = url;
+  if (radarTileUrl(url) && radarHeaderFetchSupported()) loadRadarTileViaFetch(url, t, img, finish);
+  else img.src = url;
   return null;
+}
+/* v31 final audit (Codex r4995446864): radar provenance must not depend on the
+   browser's bounded resource-timing buffer (250 entries by default), which fills
+   in long sessions on an iPad or desktop. Radar tiles are fetched, their real
+   X-Radar-Fallback / X-Radar-Source response headers are read directly, and the
+   decoded image is shown from a blob: URL that is revoked as soon as it decodes
+   (or fails, times out, or is superseded), so nothing leaks. */
+function radarTileUrl(url) { return typeof url === 'string' && url.indexOf('/tiles/rain/') !== -1; }
+function radarHeaderFetchSupported() {
+  return typeof fetch === 'function' && typeof Blob === 'function' && typeof URL === 'function' &&
+    typeof URL.createObjectURL === 'function' && typeof URL.revokeObjectURL === 'function';
+}
+function releaseTileObjectUrl(t) {
+  if (t && t.objectUrl) {
+    try { URL.revokeObjectURL(t.objectUrl); } catch (e) { /* already released */ }
+    t.objectUrl = null;
+  }
+}
+function radarResponseIsFallback(headers) {
+  if (!headers || typeof headers.get !== 'function') return false;
+  var flag = headers.get('X-Radar-Fallback'), source = headers.get('X-Radar-Source') || '';
+  return flag === '1' || /^(iem|noaa)-/i.test(source);
+}
+function loadRadarTileViaFetch(url, t, img, finish) {
+  var controller = typeof AbortController === 'function' ? new AbortController() : null;
+  t.abort = controller;
+  function current() { return t.loading && t.img === img; }
+  var opts = { cache: 'no-store', credentials: 'same-origin' };
+  if (controller) opts.signal = controller.signal;
+  var pending;
+  try { pending = fetch(url, opts); } catch (e) { pending = Promise.reject(e); }
+  Promise.resolve(pending).then(function (r) {
+    if (!current()) return null;
+    if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status));
+    var fallback = radarResponseIsFallback(r.headers);
+    return r.blob().then(function (blob) {
+      if (!current()) return;
+      if (!blob || !blob.size) throw new Error('Empty radar tile');
+      t.radarFallback = fallback;
+      var objectUrl = URL.createObjectURL(blob);
+      t.objectUrl = objectUrl;
+      img.src = objectUrl;
+    });
+  }).catch(function () {
+    if (current()) finish(false, false);
+  });
 }
 function resetTileRetries() {
   Object.keys(tiles).forEach(function (url) {
@@ -269,6 +322,7 @@ function pruneTiles() {
     var key = keys[i], t = tiles[key];
     if (t.loading) continue;
     tileDecodedBytes -= t.bytes || 0;
+    releaseTileObjectUrl(t);
     delete tiles[key]; count--;
   }
 }
@@ -1353,30 +1407,13 @@ function drawSectional() {
   ctx.restore();
 }
 
-var radarFallbackSeen = typeof WeakSet === 'function' ? new WeakSet() : null;
 function radarTileIsFallback(url, img) {
-  // Radar tiles served by the IEM/NOAA fallback carry Server-Timing: radar-fallback
-  // (and X-Radar-Fallback: 1); their observation time is not the RainViewer frame time.
-  if (radarFallbackSeen && radarFallbackSeen.has(img)) return true;
-  try {
-    var perf = typeof performance !== 'undefined' ? performance : null;
-    if (!perf || typeof perf.getEntriesByName !== 'function') return false;
-    var absolute = typeof location !== 'undefined' && location.href ? new URL(url, location.href).href : url;
-    var entries = perf.getEntriesByName(absolute);
-    if (!entries.length && absolute !== url) entries = perf.getEntriesByName(url);
-    for (var i = entries.length - 1; i >= 0; i--) {
-      var timing = entries[i].serverTiming;
-      if (!timing) continue;
-      for (var j = 0; j < timing.length; j++) {
-        if (timing[j] && timing[j].name === 'radar-fallback') {
-          if (radarFallbackSeen) radarFallbackSeen.add(img);
-          return true;
-        }
-      }
-      return false; // newest entry for this URL came from RainViewer
-    }
-  } catch (e) { /* timing unavailable: keep the frame label */ }
-  return false;
+  // Radar tiles served by the IEM/NOAA fallback carry X-Radar-Fallback: 1 (and
+  // X-Radar-Source: iem-.../noaa-...); their observation time is not the RainViewer
+  // frame time. The flag is stored on the tile record when its response headers are
+  // read, so it never depends on performance resource-timing entries.
+  var t = tiles[url];
+  return !!(t && t.ok && t.img === img && t.radarFallback);
 }
 var radarFallback = false;
 function drawRain() {

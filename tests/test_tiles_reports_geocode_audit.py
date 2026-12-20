@@ -214,7 +214,8 @@ class UpstreamTruth(unittest.TestCase):
                 self.assertEqual((row["rawOb"], row["obsTime"], row["source"]),
                                  ("KTUS 202000Z IEM", 1797796800, "Iowa Environmental Mesonet ASOS"), seen)
             else:
-                self.assertNotEqual(status, 200, seen)
+                # Final audit: primary said "no report" and both fallbacks failed -> clean [].
+                self.assertEqual((status, body), (200, b"[]"), seen)
 
     def test_geocoder_no_match_vs_outage_and_invalid_primary(self):
         valid = b'{"results":[{"latitude":32.2,"longitude":-110.9,"name":"Tucson"}]}'

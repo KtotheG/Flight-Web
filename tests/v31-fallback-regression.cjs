@@ -1,14 +1,16 @@
 'use strict';
 /* v31 fallback-audit node regressions against the actual app.js IIFE (mocked DOM/network):
- *  3. radar tiles served by the IEM/NOAA fallback (Server-Timing: radar-fallback) are not
- *     labelled with the RainViewer frame time; RainViewer tiles keep the frame time.
+ *  3. radar tiles served by the IEM/NOAA fallback (X-Radar-Fallback: 1 response header, read
+ *     from fetch) are not labelled with the RainViewer frame time; RainViewer tiles keep the
+ *     frame time. Provenance never reads the bounded resource-timing buffer.
  *  5. METAR/TAF fallback reports show their real observation/issue time and real source.
  */
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm'), path = require('node:path');
 const file = process.argv[2] || path.join(__dirname, '../web/app.js');
 let now = 1797726000000, sequence = 0;
 const requests = [], timeouts = new Map(), intervals = new Map(), nodes = new Map();
-const timing = new Map(); // absolute URL -> serverTiming entries
+const radarHeaders = new Map(); // radar tile URL -> response headers
+let timingReads = 0, radarFallbackMode = false;
 class Clock extends Date { static now() { return now; } }
 function elem(id) {
   if (!nodes.has(id)) {
@@ -23,13 +25,23 @@ function elem(id) {
 const doc = { getElementById: elem, querySelectorAll: () => [], body: elem('body'), createElement: () => elem('created'), visibilityState: 'visible', addEventListener() {} };
 const win = { document: doc, addEventListener() {}, FLIGHT_WEB_CONFIG: {}, location: { origin: 'https://flight.example', href: 'https://flight.example/' }, innerWidth: 1280, innerHeight: 800 };
 const sandbox = { window: win, document: doc, navigator: { onLine: true }, Date: Clock, console, Math, URL, URLSearchParams, Set, Map, WeakSet,
-  performance: { getEntriesByName(name) { return timing.get(name) || []; } },
+  Blob,
+  performance: { getEntriesByName() { timingReads++; return []; }, getEntriesByType() { timingReads++; return []; } },
   location: win.location,
   Image: class { set src(v) { this._src = v; if (v) { this.naturalWidth = 256; this.naturalHeight = 256; if (this.onload) this.onload(); } } },
   localStorage: { getItem: () => JSON.stringify({ home: { lat: 32, lon: -111 }, range: 250 }), setItem() {} },
   setTimeout(fn, ms) { const id = ++sequence; timeouts.set(id, { fn, ms, due: now + ms }); return id; }, clearTimeout(id) { timeouts.delete(id); },
   setInterval(fn, ms) { const id = ++sequence; intervals.set(ms, fn); return id; },
-  fetch(url) { return new Promise((resolve, reject) => requests.push({ url, resolve, reject })); } };
+  fetch(url) {
+    if (String(url).includes('/tiles/rain/')) {
+      radarFetches.push(url);
+      const h = radarFallbackMode ? { 'X-Radar-Fallback': '1', 'X-Radar-Source': 'iem-nexrad-n0q', 'X-Radar-Time': 'unverified' } : {};
+      return Promise.resolve({ ok: true, status: 200, headers: { get: k => (k in h ? h[k] : null) },
+        blob: async () => new Blob([new Uint8Array(68)], { type: 'image/png' }) });
+    }
+    return new Promise((resolve, reject) => requests.push({ url, resolve, reject }));
+  } };
+const radarFetches = [];
 const src = fs.readFileSync(file, 'utf8'), split = src.indexOf('/* ---------------------------------------------------------------- boot */');
 assert.ok(split >= 0);
 vm.runInNewContext(src.slice(0, split) + `
@@ -56,18 +68,31 @@ const status = () => { api.updateWeatherDataStatus(); return elem('weather-data-
   let text = status();
   assert.match(text, /Radar \d\d:\d\dZ/, 'RainViewer tiles keep the RainViewer frame time: ' + text);
   assert.doesNotMatch(text, /unverified/);
+  assert.ok(radarFetches.length > 0, 'radar tiles are loaded through fetch so their headers can be read');
 
-  for (const u of loaded) timing.set(new URL(u, win.location.href).href, [{ serverTiming: [{ name: 'radar-fallback' }] }]);
+  // The relay now serves the same tiles from the IEM/NOAA fallback. Cached tiles keep their
+  // provenance; new tiles (a new frame path) are fetched and read X-Radar-Fallback directly.
+  radarFallbackMode = true; // relay now serves IEM/NOAA fallback tiles
+
+  api.rain({ frame: { time: frameTime, path: '/v2/radar/abcdef14' }, state: 'ready' });
+  api.drawRain();
+  await tick(); await tick(); await tick();
+  const fallbackTiles = Object.keys(api.tiles()).filter(u => u.includes('/tiles/rain/v2/radar/abcdef14/'));
+  assert.ok(fallbackTiles.length > 0, 'fallback frame tiles requested');
   api.drawRain();
   text = status();
   assert.match(text, /Radar fallback \(IEM\/NOAA\) · observation time unverified/, 'fallback radar is marked unverified: ' + text);
   assert.doesNotMatch(text, /Radar \d\d:\d\dZ/, 'fallback radar never shows the RainViewer frame time: ' + text);
 
   // A newer RainViewer frame uses different tile URLs: normal labelling returns.
+  radarFallbackMode = false; // RainViewer recovered
   api.rain({ frame: { time: frameTime + 300, path: '/v2/radar/abcdef13' }, state: 'ready' });
+  api.drawRain();
+  await tick(); await tick(); await tick();
   api.drawRain();
   text = status();
   assert.match(text, /Radar \d\d:\d\dZ/, 'new RainViewer frame labelled normally: ' + text);
+  assert.equal(timingReads, 0, 'radar provenance never consults performance resource timing');
   api.setRain(0);
 
   // ---- 5. fallback METAR/TAF keep real time and source

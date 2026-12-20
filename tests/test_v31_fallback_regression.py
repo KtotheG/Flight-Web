@@ -388,7 +388,8 @@ class ReportFallbacks(ServerCase):
         status, body, _ = self._report("taf", "KFB2", self.DOWN,
                                       tgftp=b"2026/12/20 19:30\nTAF KFB2 201730Z 2018/2118 14005KT P6SM SKC\n")
         row = json.loads(body)[0]
-        self.assertEqual(row["issueTime"], 1797795000)
+        # Final audit (Codex r4995446866): issueTime is the TAF's encoded 201730Z issuance.
+        self.assertEqual(row["issueTime"], 1797787800)
         self.assertEqual(row["source"], "NOAA tgftp.nws.noaa.gov")
         self.assertIn("TAF KFB2", row["rawTAF"])
 
