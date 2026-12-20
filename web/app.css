@@ -246,3 +246,8 @@ body.replaying #bottom, body.replaying .overlay { visibility: hidden !important;
 /* v29 touch targets: Close and Follow stay at least 44x44 CSS px. */
 #detail-close, #btn-follow { min-width: 44px; min-height: 44px; }
 #follow-chip { min-width: 44px; font-weight: 600; }
+
+/* v29: weather/radar/METAR info pill fades out 5 s after appearing or changing. */
+#weather-data-pill { transition: opacity 0.6s ease; }
+#weather-data-pill.weather-pill-fading { opacity: 0; pointer-events: none; }
+#weather-data-pill.weather-pill-faded { opacity: 0; visibility: hidden; pointer-events: none; }

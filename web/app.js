@@ -1222,7 +1222,7 @@ function createObservedLayer(config) {
     return !!((S.layers & config.layer) && visible && visible.frame === frame &&
       visible.present && weatherFresh(weatherSourceMs(frame), config.maxAge));
   }
-  return { refresh: refresh, draw: draw, status: status, hasVisibleCloud: hasVisibleCloud };
+  return { refresh: refresh, draw: draw, status: status, hasVisibleCloud: hasVisibleCloud, frame: function () { return frame; } };
 }
 var observedPrecip = createObservedLayer({
   layer: PRECIP_LAYER, maxAge: 600000, opacity: 0.72, label: 'Precip',
@@ -2409,7 +2409,51 @@ function updateWeatherDataStatus() {
   }
   var message = msg.join(' · ');
   if (status.textContent !== message) status.textContent = message;
-  show($('weather-data-pill'), !!message || showCredit || showPrecipCredit || showCloudCredit);
+  var pillVisible = !!message || showCredit || showPrecipCredit || showCloudCredit;
+  show($('weather-data-pill'), pillVisible);
+  syncWeatherPillFade(pillVisible, message);
+}
+/* v29: the weather/radar/METAR info pill fades away 5 s after it appears or
+   after the user toggles WX, a weather layer, radar mode, or the frame changes. */
+var WEATHER_PILL_MS = 5000, WEATHER_PILL_FADE_MS = 600;
+var weatherPillTimer = null, weatherPillHideTimer = null, weatherPillKey = null;
+function clearWeatherPillTimers() {
+  if (weatherPillTimer !== null) { clearTimeout(weatherPillTimer); weatherPillTimer = null; }
+  if (weatherPillHideTimer !== null) { clearTimeout(weatherPillHideTimer); weatherPillHideTimer = null; }
+}
+function weatherPillModeKey() {
+  var cloudFrame = typeof observedCloud !== 'undefined' && observedCloud.frame ? observedCloud.frame() : 0;
+  var precipFrame = typeof observedPrecip !== 'undefined' && observedPrecip.frame ? observedPrecip.frame() : 0;
+  return [S.rain || 0, S.layers & (FORECAST_LAYERS | 16 | CLOUD_LAYER | PRECIP_LAYER), cloudFrame, precipFrame].join('|');
+}
+function revealWeatherPill() {
+  var pill = $('weather-data-pill');
+  clearWeatherPillTimers();
+  if (!pill || !pill.classList) return;
+  pill.classList.remove('weather-pill-fading');
+  pill.classList.remove('weather-pill-faded');
+  weatherPillTimer = setTimeout(function () {
+    weatherPillTimer = null;
+    pill.classList.add('weather-pill-fading');
+    weatherPillHideTimer = setTimeout(function () {
+      weatherPillHideTimer = null;
+      pill.classList.remove('weather-pill-fading');
+      pill.classList.add('weather-pill-faded');
+    }, WEATHER_PILL_FADE_MS);
+  }, WEATHER_PILL_MS);
+}
+function syncWeatherPillFade(visible, message) {
+  if (!visible || replay) {
+    clearWeatherPillTimers();
+    weatherPillKey = null;
+    var pill = $('weather-data-pill');
+    if (pill && pill.classList) { pill.classList.remove('weather-pill-fading'); pill.classList.remove('weather-pill-faded'); }
+    return;
+  }
+  var key = weatherPillModeKey() + '|' + message;
+  if (key === weatherPillKey) return;
+  weatherPillKey = key;
+  revealWeatherPill();
 }
 function refreshVisibleWeather() {
   if (!weatherCanFetch()) return;
