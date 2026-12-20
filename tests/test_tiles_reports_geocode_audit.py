@@ -12,6 +12,13 @@ from unittest.mock import patch
 import server
 
 
+def _tile_size(data):
+    from PIL import Image
+    import io
+    with Image.open(io.BytesIO(data)) as im:
+        return im.size
+
+
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
 JPEG = base64.b64decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD5/ooooA//2Q==")
 
@@ -62,11 +69,14 @@ class UpstreamTruth(unittest.TestCase):
             # v31: an invalid primary tile falls through to the secondary and tertiary
             # free imagery sources instead of reporting the tile unavailable.
             status, headers, data = self.get(path)
-            self.assertEqual((status, data), (200, PNG))
+            # v31 HOLD: the zoom-12 Blue Marble fallback is the cropped parent quadrant.
+            self.assertEqual(status, 200)
+            self.assertEqual(_tile_size(data), (256, 256))
             self.assertNotIn(b"Maintenance", data)
             for _ in range(2):
                 status, headers, data = self.get(path)
-                self.assertEqual((status, headers["Content-Type"], data), (200, "image/png", PNG))
+                self.assertEqual((status, headers["Content-Type"]), (200, "image/jpeg"))
+                self.assertEqual(_tile_size(data), (256, 256))
                 self.assertIn("max-age=3600", headers["Cache-Control"])
             self.assertEqual(OPEN.call_count, 8)  # v31: each uncached request retries primary, then secondary, then tertiary
 
@@ -98,7 +108,12 @@ class UpstreamTruth(unittest.TestCase):
 
                 with patch.object(server, "_open_upstream", side_effect=upstream):
                     status, headers, data = self.get(case_path)
-                self.assertEqual((status, data), (200, good), (case_path, failing, seen))
+                if failing == 2 and "/tiles/eox/" in case_path:
+                    # v31 HOLD: Blue Marble above zoom 8 is cropped, not forwarded whole.
+                    self.assertEqual(status, 200)
+                    self.assertEqual(_tile_size(data), (256, 256))
+                else:
+                    self.assertEqual((status, data), (200, good), (case_path, failing, seen))
                 tiers = [next(i for i, h in enumerate(hosts) if h in u) for u in seen]
                 self.assertEqual(tiers, list(range(failing + 1)), (case_path, failing, seen))
 

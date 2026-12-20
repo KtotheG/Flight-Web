@@ -402,15 +402,10 @@ def _privacy_notices(body):
                 notice["flight"] = "PRIVATE"
             elif label and len(label) <= 32:
                 notice["flight"] = label
-        if not any(field in notice for field in ("dbFlags", "type", "flight")) and not row["hex"].startswith("~"):
-            notice["flight"] = "PRIVATE"
+        _ensure_notice_restricted(notice)
         if key in seen:
             prior = seen[key]
-            for field in ("dbFlags", "type", "flight"):
-                if field in notice and field not in prior:
-                    prior[field] = notice[field]
-            if notice.get("flight") == "PRIVATE":
-                prior["flight"] = "PRIVATE"
+            _combine_privacy_notice(prior, notice)
             continue
         if len(notices) >= 512:
             notices.overflow = True
@@ -421,17 +416,47 @@ def _privacy_notices(body):
     return notices
 
 
+def _ensure_notice_restricted(notice):
+    """v31 HOLD: every compacted notice must stay recognizably restricted.
+
+    A restricted row whose only marker is dropped by compaction (for example a
+    privacy type longer than 32 characters with dbFlags 0) would otherwise be
+    delivered as {hex, dbFlags: 0} and Replay would miss the revocation."""
+    if not _privacy_restricted(notice):
+        flags = notice.get("dbFlags")
+        notice["dbFlags"] = (flags | 8) if type(flags) is int else 8
+
+
+def _combine_privacy_notice(prior, notice):
+    """Merge a duplicate notice, keeping every restriction bit and marker."""
+    if type(notice.get("dbFlags")) is int:
+        if type(prior.get("dbFlags")) is int:
+            prior["dbFlags"] |= notice["dbFlags"]
+        else:
+            prior["dbFlags"] = notice["dbFlags"]
+    for field in ("type", "flight"):
+        if field in notice and (field not in prior or (
+                field == "type" and not _PRIVACY_KIND.search(str(prior[field]))
+                and _PRIVACY_KIND.search(str(notice[field])))):
+            prior[field] = notice[field]
+    if "flight" in notice and _PRIVACY_LABEL.search(str(notice["flight"]).strip()) \
+            and not _PRIVACY_LABEL.search(str(prior.get("flight", "")).strip()):
+        prior["flight"] = notice["flight"]
+    _ensure_notice_restricted(prior)
+
+
 def _merge_privacy_notices(*groups):
     merged = _PrivacyNotices()
-    seen = set()
+    seen = {}
     for group in groups:
         if getattr(group, "overflow", False):
             merged.overflow = True
         for notice in group or []:
             key = notice["hex"].lower()
             if key in seen:
+                _combine_privacy_notice(seen[key], notice)
                 continue
-            seen.add(key)
+            seen[key] = notice
             if len(merged) >= 512:
                 merged.overflow = True
                 continue
@@ -653,7 +678,12 @@ def api_adsb(p):
                 if getattr(backup_error, "status", None) == 429 and e.status != 429:
                     e = backup_error
             else:
-                return (*_with_privacy_notices(third, notices), "adsb.fi")
+                delivered = _with_privacy_notices(third, notices)
+                if getattr(backup_error, "status", None) == 429:
+                    # v31 HOLD: the secondary provider's quota hold survives a
+                    # successful tertiary scan; the browser honours Retry-After.
+                    return (*delivered[:3], "adsb.fi", backup_error.retry_after or "60")
+                return (*delivered, "adsb.fi")
             # v30: revocations are collected from both legs independently of
             # which leg failed, so a backup restriction without a source time
             # still revokes Replay identities.
@@ -669,7 +699,9 @@ def api_adsb(p):
                     # restriction notices. Deliver them without a source time so
                     # the browser revokes privacy-restricted identities.
                     return (200, "application/json", body, source)
-            raise
+            # v31 HOLD: a bare raise here re-raised the secondary's error; report
+            # the chosen final error (a tertiary 429 keeps its Retry-After).
+            raise e
         if secondary_token is not None:
             _request_deadline.reset(secondary_token)
         return (*_with_privacy_notices(backup, notices), "airplanes.live")
@@ -1198,6 +1230,7 @@ def api_observed_precip(p):
 ROUTE_LEG_TIMEOUT = 3.5
 ROUTE_TTL = 1800
 _ROUTE_CALLSIGN = re.compile(r"[A-Z0-9]{3,8}")
+_ROUTE_COMMERCIAL = re.compile(r"[A-Z]{3}[0-9][A-Z0-9]{0,4}")
 _ROUTE_AIRPORT = re.compile(r"[A-Z0-9]{3,4}")
 
 
@@ -1251,7 +1284,9 @@ def _route_from_hexdb(callsign):
 def api_route(p):
     _only(p, {"callsign"})
     raw = (p.get("callsign") or [""])[0].strip().upper()
-    if not _ROUTE_CALLSIGN.fullmatch(raw) or _route_label_restricted(raw):
+    # v31 HOLD: only commercial airline callsigns (3-letter ICAO prefix + flight
+    # number); registrations such as N123AB are rejected even when called directly.
+    if not _ROUTE_COMMERCIAL.fullmatch(raw) or _route_label_restricted(raw):
         raise Bad("invalid or restricted callsign", 400, "invalid or restricted callsign")
     reached = False
     for source in (_route_from_adsbdb, _route_from_hexdb):
@@ -1328,6 +1363,63 @@ def _tile_cascade(chain, ttl):
     return result
 
 
+BLUE_MARBLE_MAX_ZOOM = 8
+BLUE_MARBLE_CROP_MAX_ZOOM = 16  # deeper children would be a single parent pixel
+
+
+def _crop_blue_marble(result, z, y, x):
+    """v31 HOLD: above zoom 8 Blue Marble only has the zoom-8 parent tile.
+    Crop that parent to the requested child quadrant and scale it back to
+    256x256 so the fallback never paints a misplaced full parent tile."""
+    if z <= BLUE_MARBLE_MAX_ZOOM:
+        return result
+    if z > BLUE_MARBLE_CROP_MAX_ZOOM or result[0] != 200:
+        raise Bad("upstream unavailable", 502, "Blue Marble fallback unavailable above zoom 8")
+    from PIL import Image
+    import io
+    try:
+        with Image.open(io.BytesIO(result[2])) as parent:
+            parent = parent.convert("RGB")
+            width, height = parent.size
+            span = 1 << (z - BLUE_MARBLE_MAX_ZOOM)
+            left = (x % span) * width / span
+            top = (y % span) * height / span
+            child = parent.crop((round(left), round(top), round(left + width / span), round(top + height / span)))
+            child = child.resize((256, 256), Image.Resampling.BICUBIC)
+        out = io.BytesIO()
+        child.save(out, format="JPEG", quality=85)
+    except Exception:
+        raise Bad("upstream unavailable", 502, "Blue Marble crop failed") from None
+    return 200, "image/jpeg", out.getvalue()
+
+
+def _photo_tile_cascade(z, y, x):
+    chain = tile_sources.eox_chain(z, y, x)
+    if z > BLUE_MARBLE_CROP_MAX_ZOOM:
+        chain = [item for item in chain if item[0] != "gibs-blue-marble"]
+
+    def fetch_one(url):
+        with _leg_deadline(LEG_TIMEOUT):
+            return _fetch_validated(url, _tile_payload, ttl=86400)
+
+    def fetch_blue(url):
+        return _crop_blue_marble(fetch_one(url), z, y, x)
+
+    last = None
+    for name, url in chain:
+        try:
+            result = fetch_blue(url) if name == "gibs-blue-marble" else fetch_one(url)
+        except Exception as exc:
+            last = exc
+            continue
+        if result and result[0] in (200, 204):
+            return result
+        last = result
+    if isinstance(last, Exception):
+        raise last
+    raise Bad("upstream unavailable", 502, "all photo tile sources unavailable")
+
+
 def tile_route(path):
     m = RAIN_RE.match(path)
     if m:
@@ -1343,7 +1435,7 @@ def tile_route(path):
         if z > maxz or a >= 2 ** z or b >= 2 ** z:
             raise Bad("tile out of range")
         if "/tiles/eox/" in rx.pattern:
-            return _tile_cascade(tile_sources.eox_chain(z, a, b), 86400)
+            return _photo_tile_cascade(z, a, b)
         if "/tiles/lights/" in rx.pattern:
             chain = tile_sources.lights_chain(z, a, b)
             chain[0] = (chain[0][0], tmpl % (z, a, b))

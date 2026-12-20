@@ -718,9 +718,14 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
     lastAircraftScanEmpty = !list.some(function (row) {
       if (!row || typeof row.hex !== 'string') return false;
       if (Number.isFinite(row.lat) && Number.isFinite(row.lon)) return true;
-      /* v31: a genuine unpositioned aircraft is still a detection; only
-         relay restriction notices (restricted and unpositioned) are ignored. */
-      return !aircraftPrivacyRestricted(row);
+      /* v31 HOLD: a genuine unpositioned aircraft is still a detection even
+         when restricted (dbFlags 8). Relay notices are compacted to identity
+         and restriction markers only; any other field (seen, rssi, ...) marks
+         a real scan row. */
+      if (!aircraftPrivacyRestricted(row)) return true;
+      return Object.keys(row).some(function (k) {
+        return k !== 'hex' && k !== 'dbFlags' && k !== 'type' && k !== 'flight';
+      });
     });
   }
   scanAlerts(now / 1000);
@@ -819,6 +824,9 @@ function poll(ticket) {
       feedOk = true; feedFails = 0; aircraftRetryAt = 0;
       if (known) newestAircraftStamp[source] = stamp;
     }
+    /* v31 HOLD: apply a privacyReset hold before ingest renders the detail
+       card, so an overflow reset cannot race an /api/route lookup. */
+    if (d.privacyReset === true) recordLiveReplay(d, received, true);
     ingest(d.ac, result.source, received, providerLagMs(d.now, received),
       { lat: +lat, lon: +lon, radius: dist, receivedAt: received }, obsolete);
     recordLiveReplay(d, received, obsolete);
@@ -1773,7 +1781,9 @@ function routeLookupCallsign(a) {
   if (typeof a.hex !== 'string' || !/^[a-f0-9]{6}$/i.test(a.hex)) return '';
   var cs = typeof a.callsign === 'string' ? a.callsign.trim().toUpperCase() : '';
   if (!/^[A-Z]{3}[0-9][A-Z0-9]{0,4}$/.test(cs)) return '';
-  if (/^(?:BLOCKED|MASKED|REDACTED|PRIVATE|LADD|PIA)/.test(cs)) return '';
+  /* v31 HOLD: whole-token privacy labels only, so PIA123 (Pakistan
+     International Airlines) is still looked up. */
+  if (/^(?:BLOCKED|MASKED|REDACTED|PRIVATE|LADD|PIA)(?:\b|[_-])/.test(cs)) return '';
   return cs;
 }
 function routeAirportCode(ap) {
