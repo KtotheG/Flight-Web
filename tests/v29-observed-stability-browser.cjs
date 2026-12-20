@@ -36,9 +36,24 @@ async function scenario(browser, label, viewport, settings, paint) {
       const f = path.join(root, u.pathname);
       return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404 });
     });
+    // Record when each weather tile request arrives so settling can be judged by activity, not wall clock.
+    const activity = [];
+    page.on('request', req => { if (/\/tiles\/(cloud|precip)\//.test(req.url())) activity.push(Date.now()); });
+    const t0 = Date.now();
     await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(9000);
-    const status = await page.evaluate(() => document.getElementById('weather-data-status').textContent);
+    // Settling wait (runner-speed independent): initial tile loading is settled once the
+    // status no longer reports loading/partial and no cloud/precip tile request has been
+    // issued for QUIET_MS. Capped at SETTLE_CAP_MS so a load that never finishes, or a
+    // refetch loop that keeps requesting, fails instead of hanging.
+    const QUIET_MS = 3000, SETTLE_CAP_MS = 60000, POLL_MS = 250;
+    let settledAt = 0, status = '';
+    while (Date.now() - t0 < SETTLE_CAP_MS) {
+      await page.waitForTimeout(POLL_MS);
+      status = await page.evaluate(() => document.getElementById('weather-data-status').textContent);
+      const lastActivity = activity.length ? activity[activity.length - 1] : t0;
+      if (activity.length && !/loading|partial/i.test(status) && Date.now() - lastActivity >= QUIET_MS) { settledAt = Date.now(); break; }
+    }
+    const settle = { settled: !!settledAt, settleMs: settledAt ? settledAt - t0 : null, requestsAtSettle: activity.length };
     const legend = await page.evaluate(() => !document.getElementById('cloud-color-legend').classList.contains('hidden'));
     const total = k => Object.values(counts[k]).reduce((a, b) => a + b, 0);
     const distinct = k => Object.keys(counts[k]).length;
@@ -48,7 +63,7 @@ async function scenario(browser, label, viewport, settings, paint) {
     const after = { cloud: total('cloud'), precip: total('precip') };
     const status2 = await page.evaluate(() => document.getElementById('weather-data-status').textContent);
     assert.deepEqual(errors, [], label + ' page errors');
-    return { label, status, status2, legend, before, after, distinct: { cloud: distinct('cloud'), precip: distinct('precip') },
+    return { label, settle, status, status2, legend, before, after, distinct: { cloud: distinct('cloud'), precip: distinct('precip') },
       repeats: { cloud: repeats('cloud'), precip: repeats('precip') } };
   } finally { await context.close(); }
 }
@@ -59,6 +74,7 @@ async function scenario(browser, label, viewport, settings, paint) {
     const both = { home: { lat: 45.6, lon: -122.6 }, range: 1000, layers: 6, photo: false };
     const wide = await scenario(browser, 'Retina 1024x768 DPR2 100 NM Cloud+Precip', { width: 1024, height: 768 }, both, 'full');
     console.log(JSON.stringify(wide));
+    assert.ok(wide.settle.settled, 'initial Cloud+Precip tile loading settles (quiet ' + 3000 + ' ms) within cap: ' + wide.status);
     for (const k of ['cloud', 'precip']) {
       assert.ok(wide.distinct[k] > 100, k + ' view needs more than the old 100-tile cache, got ' + wide.distinct[k]);
       assert.equal(wide.repeats[k], 1, k + ' visible tiles must not be re-downloaded');
