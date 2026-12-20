@@ -32,11 +32,14 @@ const sandbox = { window: win, document: doc, navigator: { onLine: true }, Date:
 const src = fs.readFileSync(file, 'utf8'), split = src.indexOf('/* ---------------------------------------------------------------- boot */');
 assert.ok(split >= 0);
 vm.runInNewContext(src.slice(0, split) + [
-  'window.oracle = { poll, layout, startFollow, enterReplay, leaveReplay, setRange, updateWeatherDataStatus, updateChrome,',
+  'window.oracle = { poll, layout, startFollow, enterReplay, leaveReplay, setRange, updateWeatherDataStatus, updateChrome, updateDynamicText,',
   '  viewport: viewportRadiusNm, notice: trafficCoverageNotice,',
   '  follow: function (h) { followHex = h; },',
   '  retryUntil: function () { return adsbRetryUntil; },',
   '  hist: function (t) { return replayHistory.at(t, Date.now()); },',
+  '  bannerState: function () { return banner; },',
+  '  alertSeen: function () { return alertState.seen.size; },',
+  '  bannerDom: function () { const b = $("banner"); return { text: b.textContent, hidden: b.classList.contains("hidden"), emergency: b.classList.contains("emergency"), hasBanner: document.body.classList.contains("has-banner") }; },',
   '  mark: function (h) { replay.pick = { hex: h }; replay.pickTrail = [{ hex: h }]; },',
   '  picked: function () { return replay && replay.pick; },',
   '  pill: function () { const c = $("weather-data-pill").classList; return { hidden: c.contains("hidden"), faded: c.contains("weather-pill-faded") }; },',
@@ -101,6 +104,31 @@ const results = [];
   assert.ok(!api.picked(), 'privacyReset clears the Replay pick');
   api.leaveReplay();
   results.push('privacyReset fail-closed');
+
+  // 4b. privacyReset clears a displayed emergency banner even when the displayed identity
+  //     is omitted from the bounded restricted list (review 6431997291).
+  now += 960000; api.poll();
+  const emg = { hex: 'eeb007', flight: 'SECRET7', squawk: '7700', lat: 32, lon: -111, seen_pos: 0, seen: 0 };
+  send({ now, ac: [emg] }); await flush();
+  now += 1000; api.updateDynamicText();
+  let bs = api.bannerState(), bd = api.bannerDom();
+  assert.ok(bs && bs.emergency && bs.hex === 'eeb007', 'emergency banner state shown for eeb007: ' + JSON.stringify(bs));
+  assert.ok(/SECRET7/.test(bd.text) && !bd.hidden && bd.emergency, 'emergency banner DOM shows SECRET7: ' + JSON.stringify(bd));
+  now += 5000; api.poll();
+  // Overflow delivery: privacyReset with a bounded list that does NOT name eeb007.
+  send({ ac: [{ hex: 'AAA001', dbFlags: 8 }, { hex: 'AAA002', dbFlags: 8 }], privacyReset: true }, 'adsb.lol'); await flush();
+  bs = api.bannerState(); bd = api.bannerDom();
+  assert.equal(bs, null, 'privacyReset clears emergency banner state immediately: ' + JSON.stringify(bs));
+  assert.equal(bd.text, '', 'privacyReset clears emergency banner DOM text immediately: ' + JSON.stringify(bd));
+  assert.equal(bd.hidden, true, 'privacyReset hides the emergency banner');
+  assert.equal(bd.emergency, false, 'privacyReset removes emergency banner styling');
+  assert.equal(bd.hasBanner, false, 'privacyReset removes has-banner body class');
+  assert.equal(api.alertSeen(), 0, 'privacyReset drops remembered alert identities');
+  // The next chrome tick may re-raise the emergency, but only as a withheld identity.
+  now += 1000; api.updateDynamicText();
+  bd = api.bannerDom();
+  assert.ok(!/SECRET7|EEB007/i.test(bd.text), 'later chrome tick never re-shows the restricted identity: ' + bd.text);
+  results.push('privacyReset clears emergency banner');
 
   // 5. WX off/on taps within one status interval reshow the faded pill.
   api.setLayers(16); api.setRain(1); api.updateWeatherDataStatus();

@@ -2597,9 +2597,27 @@ function recordLiveReplay(payload, received, privacyOnly, trustedLate) {
       aircraft[k].detailRestricted = true;
       aircraft[k].callsign = aircraft[k].reg = '';
     }
-    if (typeof alertState !== 'undefined') { alertState.hex = ''; alertState.text = ''; alertState.until = 0; }
+    if (typeof alertState !== 'undefined') {
+      alertState.hex = ''; alertState.text = ''; alertState.until = 0;
+      alertState.seen.clear();
+    }
+    /* The banner can still name an emergency identity that the relay left out of
+       the bounded restricted list, so a global reset drops it unconditionally. */
+    if (typeof banner !== 'undefined') banner = null;
+    $('banner').textContent = '';
+    $('banner').classList.remove('emergency');
+    show($('banner'), false);
+    document.body.classList.remove('has-banner');
     if (replay) { replayHits = []; replay.pick = replay.pickTrail = null; refreshReplay(); }
-    else if (typeof selected !== 'undefined' && selected && aircraft[selected]) renderDetail();
+    if (typeof selected !== 'undefined' && selected) {
+      if (aircraft[selected]) renderDetail();
+      else {
+        /* A card left over from an aircraft that is no longer tracked must not keep its identity text. */
+        selected = '';
+        $('detail-title').textContent = ''; $('detail-body').textContent = ''; $('detail-source').textContent = '';
+      }
+    }
+    if (typeof followHex !== 'undefined' && followHex && !replay) updateFollowChip();
   }
   for (var j = 0; j < payload.ac.length; j++) {
     var raw = payload.ac[j];

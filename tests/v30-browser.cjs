@@ -198,7 +198,52 @@ async function selectCentreAircraft(page) {
       passes.push('WX clicks reshow pill');
       await context.close();
     }
+    // ---- 5. privacyReset overflow clears a displayed emergency banner (review 6431997291)
+    {
+      const origin = 'https://v30-banner.test';
+      let reset = false;
+      const { context, page, errors } = await open(browser, origin, { width: 844, height: 390 },
+        { home: { lat: 32, lon: -111 }, range: 50, photo: false, alerts: 3 }, async (r, u) => {
+          if (u.pathname === '/api/adsb') {
+            const json = reset
+              ? { ac: [{ hex: 'AAA001', dbFlags: 8 }, { hex: 'AAA002', dbFlags: 8 }], privacyReset: true }
+              : { now: Date.now(), ac: [{ hex: 'eeb007', flight: 'SECRET7', squawk: '7700', lat: 32, lon: -111, seen_pos: 0, seen: 0 }] };
+            await r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json }); return true;
+          }
+          if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) { await r.fulfill({ status: 404, body: '' }); return true; }
+          return false;
+        });
+      const bannerState = () => page.evaluate(() => { const b = document.getElementById('banner'); return { text: b.textContent, hidden: b.classList.contains('hidden'), emergency: b.classList.contains('emergency'), hasBanner: document.body.classList.contains('has-banner') }; });
+      await page.waitForFunction(() => /SECRET7/.test(document.getElementById('banner').textContent), null, { timeout: 15000 });
+      const shown = await bannerState();
+      assert.ok(shown.emergency && !shown.hidden, 'emergency banner visible before reset: ' + JSON.stringify(shown));
+      reset = true;
+      // Wait for the first response that carries privacyReset, then read the banner
+      // before the next 500 ms chrome tick can recompute it.
+      const resp = await page.waitForResponse(async r => {
+        if (!new URL(r.url()).pathname.startsWith('/api/adsb')) return false;
+        try { return (await r.json()).privacyReset === true; } catch { return false; }
+      }, { timeout: 20000 });
+      await resp.finished();
+      let cleared = null;
+      for (let i = 0; i < 40; i++) {
+        cleared = await bannerState();
+        if (cleared.text === '' && cleared.hidden) break;
+        await page.waitForTimeout(10);
+      }
+      assert.equal(cleared.text, '', 'privacyReset clears emergency banner DOM text immediately: ' + JSON.stringify(cleared));
+      assert.equal(cleared.hidden, true, 'privacyReset hides the emergency banner immediately');
+      assert.equal(cleared.hasBanner, false, 'privacyReset removes has-banner');
+      await page.waitForTimeout(1500);
+      const later = await bannerState();
+      assert.ok(!/SECRET7|EEB007/i.test(later.text), 'restricted identity never returns to the banner: ' + JSON.stringify(later));
+      const body = await page.evaluate(() => document.body.innerText);
+      assert.ok(!/SECRET7/i.test(body), 'restricted callsign is not visible anywhere after privacyReset');
+      assert.deepEqual(errors, [], 'banner page errors');
+      passes.push('privacyReset overflow clears emergency banner (' + JSON.stringify(shown.text) + ' -> cleared)');
+      await context.close();
+    }
     for (const p of passes) console.log('  ' + p);
-    console.log('PASS v30 browser: readback-failure honesty, detail card fit on 8 viewports, Follow viewport radius, WX pill reshow');
+    console.log('PASS v30 browser: readback-failure honesty, detail card fit on 8 viewports, Follow viewport radius, WX pill reshow, privacyReset emergency banner clear');
   } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });
