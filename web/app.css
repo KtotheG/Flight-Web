@@ -251,3 +251,44 @@ body.replaying #bottom, body.replaying .overlay { visibility: hidden !important;
 #weather-data-pill { transition: opacity 0.6s ease; }
 #weather-data-pill.weather-pill-fading { opacity: 0; pointer-events: none; }
 #weather-data-pill.weather-pill-faded { opacity: 0; visibility: hidden; pointer-events: none; }
+
+/* v30: landscape phone aircraft card. The side panel scrolls when its rows do
+   not fit; keep the title/Close header and Follow pinned, lay the rows out in
+   two columns on short screens so every row is visible, and keep the card
+   clear of the top bar and the Controls button. */
+body.landscape #detail-panel { z-index: 26; }
+body.landscape #detail-panel > .side-head {
+  position: sticky; top: -10px; z-index: 2; margin: -10px -12px 8px; padding: 10px 12px 6px;
+  background: rgba(6, 18, 31, 1);
+}
+body.landscape #detail-panel > #btn-follow {
+  position: sticky; top: 50px; z-index: 2;
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  body.landscape #detail-panel { padding: 6px 10px 8px; bottom: calc(var(--sab) + var(--bottom) + 54px); }
+  body.landscape #detail-panel > .side-head { top: -6px; margin: -6px -10px 4px; padding: 6px 10px 4px; }
+  body.landscape #detail-panel > #btn-follow { top: 48px; margin-bottom: 4px; padding: 6px 12px; }
+  body.landscape #detail-panel { width: min(400px, calc(100% - 300px - var(--sal) - var(--sar))); }
+  body.landscape #detail-panel .detail-body {
+    columns: 2; column-gap: 10px; padding: 6px 8px; line-height: 1.4; font-size: 13px; white-space: pre;
+  }
+  body.landscape #detail-panel .source { margin-top: 3px; font-size: 11px; }
+}
+@media (orientation: landscape) and (max-height: 380px) {
+  body.landscape #detail-panel .detail-body { line-height: 1.3; padding: 4px 8px; }
+  body.landscape #detail-panel > .side-head { margin-bottom: 2px; padding-top: 4px; padding-bottom: 2px; }
+  body.landscape #detail-panel > #btn-follow { margin-bottom: 2px; }
+  body.landscape #detail-panel .source { margin-top: 1px; }
+}
+@media (orientation: landscape) and (max-height: 340px) {
+  body.landscape #detail-panel .detail-body { line-height: 1.25; font-size: 12px; padding: 4px 8px; }
+  body.landscape #detail-panel > #btn-follow { min-height: 44px; }
+  body.landscape #detail-panel > .side-head { margin-bottom: 2px; }
+  body.landscape #detail-panel .source { margin-top: 1px; }
+}
+@media (orientation: landscape) and (max-width: 640px) and (max-height: 340px) {
+  /* Very short, narrow landscape: drop the pinned Follow under the rows'
+     columns by using three compact columns across a wider card. */
+  body.landscape #detail-panel { width: min(440px, calc(100% - 120px - var(--sal) - var(--sar))); }
+  body.landscape #detail-panel .detail-body { columns: 3; column-gap: 8px; font-size: 11px; line-height: 1.3; }
+}

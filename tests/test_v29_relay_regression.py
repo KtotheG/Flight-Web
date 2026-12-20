@@ -98,8 +98,13 @@ class V29RelayTests(TestCase):
     def test_backup_quota_is_preserved_with_notices(self):
         quota = HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"}, None)
         result, _ = self.relay(244, lambda: _Response(RESTRICTION_ONLY), quota)
-        self.assertIsInstance(result, server.Bad)
-        self.assertEqual(result.status, 429)
+        # v30: the backup quota no longer drops the primary restriction. The
+        # revocation is delivered (untimed) and the quota hold rides Retry-After.
+        self.assertNotIsInstance(result, server.Bad)
+        self.assertEqual(result[0], 200)
+        self.assertEqual(json.loads(result[2])["ac"], [{"hex": "AAA001", "dbFlags": 8}])
+        self.assertNotIn("now", json.loads(result[2]))
+        self.assertEqual(result[4], "31")
 
     def test_primary_204_uses_current_backup(self):
         for dist, primary in ((245, lambda: _Response(b"", 204)),

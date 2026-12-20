@@ -79,7 +79,17 @@ function allow(ip, kind) {
     buckets.set(key, bucket);
   }
   bucket.n += 1;
-  if (buckets.size > 4000) buckets.clear();
+  if (buckets.size > 4000) {
+    // v30: drop only expired windows first, then the oldest windows, instead of
+    // resetting every client's counter when the table is full.
+    for (const [k, b] of buckets) {
+      if (k !== key && now - b.t0 >= RATE_WINDOW) buckets.delete(k);
+    }
+    for (const k of buckets.keys()) {
+      if (buckets.size <= 4000) break;
+      if (k !== key) buckets.delete(k);
+    }
+  }
   return bucket.n <= (kind === "tile" ? TILE_LIMIT : API_LIMIT);
 }
 
