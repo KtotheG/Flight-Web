@@ -581,17 +581,18 @@ async function exerciseStopOutsideWeatherCoverage() {
     if(control==='btn-follow') assert.equal(state().selected,'abc123','aircraft panel Stop must be available');
     await exerciseStop(control,stale,homeControl);
   }
-  // 1 NM on screen is 2 NM queried while healthy. A moving target 4 NM away
-  // must first miss the radius-aware provider, then be found by a bounded retry.
+  // v30: Follow queries at least the whole visible viewport (never less than
+  // 1.6x the range). A moving target beyond that healthy query must first miss,
+  // then be found by a bounded stale retry.
   const seed=await pollReply([ac(32.11)]);assert.equal(seed.n,1);
   find();tick(2000);event('detail-close','click');
   api.setRange(10);
   const seenAt=state().track.seenAt, frozen={lat:state().track.lat,lon:state().track.lon};
-  const moved=ac(32.11+4/60);
-  assert.ok(distanceNm(frozen,moved)>3.9 && distanceNm(frozen,moved)<4.1);
+  const moved=ac(32.11+6/60);
+  assert.ok(distanceNm(frozen,moved)>5.9 && distanceNm(frozen,moved)<6.1);
   tick(30000);
   const miss=await pollReply([moved]);tick(0);
-  assert.equal(trafficQuery(miss.req).radius,2);
+  assert.ok(trafficQuery(miss.req).radius>=2 && trafficQuery(miss.req).radius<6,'healthy Follow query covers the viewport but not the moved target');
   assert.equal(miss.n,0,'moving target must genuinely fall outside the narrow query');
   assert.equal(state().track.seenAt,seenAt,'must not fabricate a fresh position');
   assert.match(state().chip,/STALE/);

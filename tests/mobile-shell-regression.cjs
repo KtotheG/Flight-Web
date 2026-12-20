@@ -35,6 +35,6 @@ const root=require('node:path').join(__dirname,'../web');
 const html=fs.readFileSync(require('node:path').join(root,'index.html'),'utf8');
 const worker=fs.readFileSync(require('node:path').join(root,'sw.js'),'utf8');
 a.match(html,/<meta name="flight-web-release" content="29">/);
-for(const asset of ['manifest.json','app.css','config.js','app.js'])a.ok(html.includes(asset+'?v=29'),asset+' cache revision');
+for(const asset of ['manifest.json','app.css','config.js','app.js'])a.ok(html.includes(asset+'?v=30'),asset+' cache revision');
 a.match(worker,/shell v24/);
 a.doesNotMatch(worker,/addEventListener\(['"]fetch/);

@@ -704,7 +704,11 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
   lastUpdate = now;
   if (coverage) {
     lastAircraftCoverage = coverage;
-    lastAircraftScanEmpty = list.length === 0;
+    /* v30: restriction-only notices appended by the relay carry no position;
+       they revoke identities but do not make an empty scan non-empty. */
+    lastAircraftScanEmpty = !list.some(function (row) {
+      return row && Number.isFinite(row.lat) && Number.isFinite(row.lon);
+    });
   }
   scanAlerts(now / 1000);
   if (!replay && aircraft[selected]) renderDetail();
@@ -717,6 +721,7 @@ function requestAircraft(path) {
   if (existing) return existing;
   var promise = apiOperation(path, function (response) {
     var source = aircraftSource(response);
+    var quotaHold = response.headers && response.headers.get('Retry-After');
     return (response.status === 204 ? Promise.resolve(null) : response.json()).then(function (data) {
       var sameOrigin = false;
       try {
@@ -725,7 +730,7 @@ function requestAircraft(path) {
           delivered.origin === window.location.origin && delivered.pathname === '/api/adsb' &&
           delivered.search === path.slice(path.indexOf('?'));
       } catch (_) { /* No verified delivery origin. */ }
-      return { data: data, source: source,
+      return { data: data, source: source, quotaHold: quotaHold,
         privacyEligible: sameOrigin && (source === 'adsb.lol' || source === 'airplanes.live') };
     });
   }).catch(function (error) {
@@ -767,7 +772,9 @@ function poll(ticket) {
   }
   var c = followHex ? (aircraft[followHex] || view) : (freeMap ? view : home());
   var lat = c.lat.toFixed(4), lon = c.lon.toFixed(4);
-  var dist = clamp(Math.ceil(followHex ? S.range / 10 * 1.6 : viewportRadiusNm(+lat, +lon)), 1, 250);
+  /* v30: Follow searches at least the whole visible viewport, so zoomed-in
+     landscape screens never leave corners unscanned. */
+  var dist = clamp(Math.ceil(followHex ? Math.max(viewportRadiusNm(+lat, +lon), S.range / 10 * 1.6) : viewportRadiusNm(+lat, +lon)), 1, 250);
   /* Broaden the next stale-target query, not the display zoom or request rate. */
   if (followHex && positionStale(aircraft[followHex], now)) dist = Math.max(dist, 10);
   var pending = viewportAircraftRequest = { ticket: ticket, lat: +lat, lon: +lon, radius: dist };
@@ -777,6 +784,8 @@ function poll(ticket) {
   response.then(function (result) {
     if (viewportAircraftRequest === pending) viewportAircraftRequest = null;
     var d = result.data;
+    // v30: a revocation-only delivery that also carries the backup quota hold.
+    if (result.quotaHold && result.privacyEligible) noteAdsbQuota(result.quotaHold, Date.now());
     if (ticket !== pollGeneration) {
       // A completed, trusted request can revoke an identity, but cannot
       // publish observations, coverage, provider status, or scheduling.
@@ -1170,7 +1179,8 @@ function createObservedLayer(config) {
         }
       } catch (_) { value.alpha = null; }
     }
-    if (!value.alpha) return value.present;
+    // v30: failed readback cannot verify which pixels are on screen; unknown.
+    if (!value.alpha) return null;
     var px0 = clamp(Math.floor((0 - left) / size * 256), 0, 255), px1 = clamp(Math.ceil((W - left) / size * 256), 1, 256);
     var py0 = clamp(Math.floor((0 - top) / size * 256), 0, 255), py1 = clamp(Math.ceil((H - top) / size * 256), 1, 256);
     for (var py = py0; py < py1; py++) for (var px = px0; px < px1; px++) {
@@ -1186,7 +1196,7 @@ function createObservedLayer(config) {
     var x0 = Math.floor(cx - W / 2 / size), x1 = Math.ceil(cx + W / 2 / size) - 1;
     var ty0 = Math.floor(cy - H / 2 / size), ty1 = Math.ceil(cy + H / 2 / size) - 1;
     var y0 = Math.max(0, ty0), y1 = Math.min(n - 1, ty1);
-    var state = { frame: frame, total: 0, ready: 0, full: 0, covered: 0, present: false, failed: 0, clipped: y0 !== ty0 || y1 !== ty1 };
+    var state = { frame: frame, total: 0, ready: 0, full: 0, covered: 0, present: false, unknown: false, failed: 0, clipped: y0 !== ty0 || y1 !== ty1 };
     ctx.save(); ctx.globalAlpha = config.opacity; ctx.imageSmoothingEnabled = false;
     for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) {
       state.total++;
@@ -1198,7 +1208,9 @@ function createObservedLayer(config) {
       var value = tile.value;
       state.ready++; state.covered += value.coverage !== 'none' ? 1 : 0;
       state.full += value.coverage === 'full' ? 1 : 0;
-      state.present = state.present || tilePresentInView(value, (x - cx) * size + W / 2, (y - cy) * size + H / 2, size);
+      var inView = tilePresentInView(value, (x - cx) * size + W / 2, (y - cy) * size + H / 2, size);
+      if (inView === null) state.unknown = true;
+      else state.present = state.present || inView;
       if (value.img) ctx.drawImage(value.img, (x - cx) * size + W / 2, (y - cy) * size + H / 2, size, size);
     }
     ctx.restore(); visible = state;
@@ -1216,6 +1228,7 @@ function createObservedLayer(config) {
       return label + ' loading';
     }
     if (state.clipped || state.full < state.total) return label + ' partial coverage · ' + weatherUTC(stamp);
+    if (!state.present && state.unknown) return label + ' unverified · ' + weatherUTC(stamp);
     return state.present ? label + ' observed · ' + weatherUTC(stamp) : label + ': ' + config.clear + ' · ' + weatherUTC(stamp);
   }
   function hasVisibleCloud() {
@@ -2043,8 +2056,8 @@ $('find-cancel').addEventListener('click', function () { show($('find'), false);
 $('find-form').addEventListener('submit', function (e) { e.preventDefault(); doFind($('find-text').value); $('find-text').blur(); });
 $('btn-alert').addEventListener('click', function () { S.alerts ^= 1; persist(); updateChrome(); });
 $('btn-emrg').addEventListener('click', function () { S.alerts ^= 2; persist(); updateChrome(); });
-$('btn-wx').addEventListener('click', function () { S.rain = S.rain ? 0 : 1; if (S.rain) fetchRain(); updateChrome(); });
-$('btn-rain').addEventListener('click', function () { S.rain = (S.rain + 1) % 3; if (S.rain) fetchRain(); updateChrome(); });
+$('btn-wx').addEventListener('click', function () { S.rain = S.rain ? 0 : 1; if (S.rain) fetchRain(); updateChrome(); rearmWeatherPill(); });
+$('btn-rain').addEventListener('click', function () { S.rain = (S.rain + 1) % 3; if (S.rain) fetchRain(); updateChrome(); rearmWeatherPill(); });
 $('btn-range').addEventListener('click', function () {
   var open = $('legend').classList.contains('hidden');
   closeOverlays();
@@ -2125,6 +2138,7 @@ document.querySelectorAll('.layer').forEach(function (b) {
     if (S.layers & FORECAST_LAYERS) fetchWxGrid();
     if (S.layers & 16) fetchMetars();
     updateChrome();
+    rearmWeatherPill();
   });
 });
 document.querySelectorAll('.tab').forEach(function (b) {
@@ -2455,6 +2469,13 @@ function syncWeatherPillFade(visible, message) {
   weatherPillKey = key;
   revealWeatherPill();
 }
+/* v30: a user weather toggle re-shows the pill immediately, even when the
+   off/on taps land inside one 1.7 s status interval and the content key is
+   unchanged from before the fade. */
+function rearmWeatherPill() {
+  weatherPillKey = null;
+  updateWeatherDataStatus();
+}
 function refreshVisibleWeather() {
   if (!weatherCanFetch()) return;
   if (S.rain) fetchRain();
@@ -2553,10 +2574,16 @@ function createReplayHistory(options) {
     }
     return points.slice(-60);
   }
+  function resetPrivacy(now) {
+    // Fail closed when the relay reports more restricted IDs than it could list.
+    prune(now);
+    frames.length = 0; size = 0; seen.clear(); restricted.clear();
+    privacyHold = Math.max(privacyHold, now + span);
+  }
   function identityHeld(id, now) {
     return now < privacyHold || (restricted.has(id) && restricted.get(id) >= now - span);
   }
-  return { record: record, exclude: exclude, identityHeld: identityHeld, range: range, at: at, trail: trail };
+  return { record: record, exclude: exclude, resetPrivacy: resetPrivacy, identityHeld: identityHeld, range: range, at: at, trail: trail };
 }
 /* replay-history end */
 
@@ -2564,6 +2591,16 @@ var replayHistory = createReplayHistory();
 var replay = null, replayHits = [], replayPointer = null;
 function recordLiveReplay(payload, received, privacyOnly, trustedLate) {
   var excluded = new Set();
+  if (payload.privacyReset === true) {
+    replayHistory.resetPrivacy(received);
+    for (var k in aircraft) {
+      aircraft[k].detailRestricted = true;
+      aircraft[k].callsign = aircraft[k].reg = '';
+    }
+    if (typeof alertState !== 'undefined') { alertState.hex = ''; alertState.text = ''; alertState.until = 0; }
+    if (replay) { replayHits = []; replay.pick = replay.pickTrail = null; refreshReplay(); }
+    else if (typeof selected !== 'undefined' && selected && aircraft[selected]) renderDetail();
+  }
   for (var j = 0; j < payload.ac.length; j++) {
     var raw = payload.ac[j];
     if (trustedLate && (!raw || (raw.dbFlags !== undefined &&

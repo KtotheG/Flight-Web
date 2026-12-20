@@ -337,23 +337,34 @@ def _privacy_restricted(row):
     return bool(_PRIVACY_KIND.search(kind) or _PRIVACY_LABEL.search(label))
 
 
+class _PrivacyNotices(list):
+    """Restriction notices plus a fail-closed overflow flag."""
+    overflow = False
+
+
 def _privacy_notices(body):
-    """Validated restriction-only notices from a rejected primary body.
+    """Validated restriction-only notices from a rejected aircraft body.
 
     Only identity and restriction markers are kept; untimed positions and any
-    other fields are dropped so fallback never accepts untimed positions."""
+    other fields are dropped so fallback never accepts untimed positions.
+    More than 512 distinct restricted identities sets .overflow so the relay
+    can fail closed instead of silently dropping later restricted IDs."""
+    notices = _PrivacyNotices()
     try:
         doc = _adsb_schema(body)
     except (ValueError, RecursionError, UnicodeDecodeError):
-        return []
-    notices, seen = [], set()
+        return notices
+    seen = set()
     for row in doc["ac"]:
         if not _privacy_restricted(row):
             continue
         key = row["hex"].lower()
-        if key in seen or len(notices) >= 512:
+        if key in seen:
             continue
         seen.add(key)
+        if len(notices) >= 512:
+            notices.overflow = True
+            continue
         notice = {"hex": row["hex"]}
         for field in ("dbFlags", "type", "flight"):
             value = row.get(field)
@@ -363,8 +374,34 @@ def _privacy_notices(body):
     return notices
 
 
+def _merge_privacy_notices(*groups):
+    merged = _PrivacyNotices()
+    seen = set()
+    for group in groups:
+        if getattr(group, "overflow", False):
+            merged.overflow = True
+        for notice in group or []:
+            key = notice["hex"].lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if len(merged) >= 512:
+                merged.overflow = True
+                continue
+            merged.append(notice)
+    return merged
+
+
+def _privacy_payload(notices):
+    doc = {"ac": list(notices)}
+    if getattr(notices, "overflow", False):
+        # Bounded fail-closed signal: more restricted IDs existed than fit.
+        doc["privacyReset"] = True
+    return json.dumps(doc, separators=(",", ":")).encode("utf-8")
+
+
 def _with_privacy_notices(result, notices):
-    if not notices or result[0] != 200:
+    if (not notices and not getattr(notices, "overflow", False)) or result[0] != 200:
         return result
     try:
         doc = _adsb_schema(result[2])
@@ -373,10 +410,13 @@ def _with_privacy_notices(result, notices):
     restricted_present = {r["hex"].lower() for r in doc["ac"]
                           if isinstance(r.get("hex"), str) and _privacy_restricted(r)}
     extra = [n for n in notices if n["hex"].lower() not in restricted_present]
-    if not extra:
+    overflow = getattr(notices, "overflow", False)
+    if not extra and not overflow:
         return result
     doc = dict(doc)
     doc["ac"] = list(doc["ac"]) + extra
+    if overflow:
+        doc["privacyReset"] = True
     return result[0], result[1], json.dumps(doc, separators=(",", ":")).encode("utf-8")
 
 
@@ -515,7 +555,7 @@ def api_adsb(p):
         # a proportionate fallback window if it is already short.
         primary_deadline = min(now + ADSB_PRIMARY_TIMEOUT, now + (total_deadline - now) * (ADSB_PRIMARY_TIMEOUT / ADSB_TOTAL_TIMEOUT))
         leg_token = _request_deadline.set(primary_deadline)
-        notices = []
+        notices = _PrivacyNotices()
         try:
             primary_result = fetch(primary, ttl=3, honor_quota=True)
             if primary_result[0] != 204:
@@ -524,7 +564,7 @@ def api_adsb(p):
         except Bad as e:
             if e.status != 502:
                 raise
-            notices = getattr(e, "privacy_notices", None) or []
+            notices = getattr(e, "privacy_notices", None) or notices
         finally:
             _request_deadline.reset(leg_token)
         try:
@@ -533,12 +573,22 @@ def api_adsb(p):
             if backup[0] == 204:
                 raise Bad("upstream unavailable", 502, "bodyless aircraft response")
         except Bad as e:
-            if notices and e.status == 502:
-                # Neither leg has a usable scan, but the primary did carry
-                # restriction notices. Deliver them without a source time so
-                # the browser revokes privacy-restricted identities.
-                return (200, "application/json",
-                        json.dumps({"ac": notices}, separators=(",", ":")).encode("utf-8"), "adsb.lol")
+            # v30: revocations are collected from both legs independently of
+            # which leg failed, so a backup restriction without a source time
+            # still revokes Replay identities.
+            notices = _merge_privacy_notices(notices, getattr(e, "privacy_notices", None) or [])
+            if notices or notices.overflow:
+                body = _privacy_payload(notices)
+                source = "adsb.lol" if not getattr(e, "privacy_notices", None) else "airplanes.live"
+                if e.status == 429:
+                    # Deliver the revocations, but keep the provider quota
+                    # backoff: the browser honours Retry-After on this 200.
+                    return (200, "application/json", body, source, e.retry_after or "60")
+                if e.status == 502:
+                    # Neither leg has a usable scan, but a leg carried
+                    # restriction notices. Deliver them without a source time so
+                    # the browser revokes privacy-restricted identities.
+                    return (200, "application/json", body, source)
             raise
         return (*_with_privacy_notices(backup, notices), "airplanes.live")
     finally:
@@ -1025,8 +1075,9 @@ class Handler(SimpleHTTPRequestHandler):
             if path in API_ROUTES:
                 result = API_ROUTES[path](urllib.parse.parse_qs(parts.query))
                 if group == "aircraft":
-                    status, ctype, body, source = result
-                    return self._send(status, ctype, body, source=source)
+                    retry_after = result[4] if len(result) > 4 else None
+                    status, ctype, body, source = result[:4]
+                    return self._send(status, ctype, body, source=source, retry_after=retry_after)
                 return self._send(*result)
             if path.startswith("/api/"):
                 raise Bad("unknown API route", 404)

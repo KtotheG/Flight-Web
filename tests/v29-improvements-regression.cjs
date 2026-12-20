@@ -108,6 +108,6 @@ const css=fs.readFileSync(path.join(__dirname,'../web/app.css'),'utf8');
   assert.match(css,/--hud-bottom/,'portrait Controls drawer reserves measured HUD height');
   assert.match(source,/OBSERVED_TILE_CACHE = 256/);
   assert.match(html,/flight-web-release" content="29"/);
-  for (const x of ['app.css','app.js','config.js','manifest.json']) assert.ok(html.includes(x+'?v=29'), x+' v29');
+  for (const x of ['app.css','app.js','config.js','manifest.json']) assert.ok(html.includes(x+'?v=30'), x+' v29');
   console.log('PASS v29 alert priming, Stop affordance, stale feed age, zoom, touch targets and version tags');
 })().catch(e=>{console.error(e);process.exitCode=1;});
