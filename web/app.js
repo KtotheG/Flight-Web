@@ -327,21 +327,27 @@ function drawPhotoLayer() {
   return coverage;
 }
 
+// Use the same projected footprint for planning and reporting a search.
+function viewportRadiusNm(lat, lon) {
+  var points = [[0, 0], [W, 0], [0, H], [W, H], [W / 2, 0], [W / 2, H], [0, H / 2], [W, H / 2]];
+  var farthest = 0;
+  for (var i = 0; i < points.length; i++) {
+    var p = unproject(points[i][0], points[i][1]);
+    farthest = Math.max(farthest, haversineNm(lat, lon, invMercY(p.y), invMercX(wrapMercX(p.x))));
+  }
+  return farthest;
+}
+var viewportAircraftRequest = null;
 function trafficCoverageNotice() {
   if (demo()) return '';
-  // Optional render-only handoff from the live ingest lane. Never infer fresh
-  // coverage from the selected distance, viewport, or presence of aircraft.
-  var searched = typeof lastAircraftCoverage === 'undefined' ? null : lastAircraftCoverage;
-  if (!searched || !Number.isFinite(searched.lat) || !Number.isFinite(searched.lon) ||
-      !Number.isFinite(searched.radius) || searched.radius <= 0) return 'ADS-B coverage not confirmed';
-  var points = [[0, 0], [W, 0], [0, H], [W, H], [W / 2, 0], [W / 2, H], [0, H / 2], [W, H / 2]];
-  for (var i = 0; i < points.length; i++) {
-    var corner = unproject(points[i][0], points[i][1]);
-    if (haversineNm(searched.lat, searched.lon, invMercY(corner.y), invMercX(wrapMercX(corner.x))) > searched.radius) {
-      return 'Outside last ADS-B search: not scanned';
-    }
-  }
-  return '';
+  var searched = lastAircraftCoverage;
+  var confirmed = searched && Number.isFinite(searched.lat) && Number.isFinite(searched.lon) &&
+      Number.isFinite(searched.radius) && searched.radius > 0;
+  if (confirmed && viewportRadiusNm(searched.lat, searched.lon) <= searched.radius) return '';
+  var pending = viewportAircraftRequest;
+  if (pending && pending.ticket === pollGeneration && !mapGestureInProgress() &&
+      viewportRadiusNm(pending.lat, pending.lon) <= pending.radius) return 'Updating aircraft here…';
+  return confirmed ? 'Outside last ADS-B search: not scanned' : 'ADS-B coverage not confirmed';
 }
 function updateCoverageReadout() {
   var parts = [];
@@ -668,14 +674,16 @@ function poll(ticket) {
     return;
   }
   var c = followHex ? (aircraft[followHex] || view) : (freeMap ? view : home());
-  var dist = clamp(Math.ceil(S.range / 10 * 1.6), 1, 250);
+  var lat = c.lat.toFixed(4), lon = c.lon.toFixed(4);
+  var dist = clamp(Math.ceil(followHex ? S.range / 10 * 1.6 : viewportRadiusNm(+lat, +lon)), 1, 250);
   /* Broaden the next stale-target query, not the display zoom or request rate. */
   if (followHex && positionStale(aircraft[followHex], now)) dist = Math.max(dist, 10);
-  var lat = c.lat.toFixed(4), lon = c.lon.toFixed(4);
+  var pending = viewportAircraftRequest = { ticket: ticket, lat: +lat, lon: +lon, radius: dist };
   var response = requestAircraft('/api/adsb?lat=' + lat + '&lon=' + lon + '&dist=' + dist);
   // Dispatch ADS-B before optional weather, without serializing either response.
   releasePendingMapWeather();
   response.then(function (d) {
+    if (viewportAircraftRequest === pending) viewportAircraftRequest = null;
     if (ticket !== pollGeneration) return;
     if (!d || !Array.isArray(d.ac)) throw new Error('bad feed');
     feedOk = true; feedFails = 0;
@@ -685,6 +693,7 @@ function poll(ticket) {
     recordLiveReplay(d, received);
     schedule(POLL_MS);
   }).catch(function () {
+    if (viewportAircraftRequest === pending) viewportAircraftRequest = null;
     if (ticket !== pollGeneration) return;
     feedOk = false; feedFails++;
     if (followHex && aircraft[followHex]) aircraft[followHex].missing = true;

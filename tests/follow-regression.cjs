@@ -195,7 +195,7 @@ async function exerciseSecondPan() {
     assert.ok(distanceNm(routeCenter(first[r]),a)<0.06,'first settled center: '+r);
     assert.ok(distanceNm(routeCenter(second[r]),b)<0.06,'second settled center: '+r);
   }
-  assert.equal(trafficQuery(second['/api/adsb']).radius,2);
+  assert.equal(trafficQuery(second['/api/adsb']).radius,3);
   weatherReply(second,72,'KNEW');assert.equal(reply(second['/api/adsb'],[ac(b.lat,'1eaf00')]),1);
   await flush();
   assert.equal(state().wxTemp,72);assert.equal(state().metarIds,'KNEW');assert.ok(state().trafficIds.split(',').includes('1eaf00'));
@@ -235,7 +235,7 @@ async function exerciseTouchGestures() {
   assert.deepEqual(Object.keys(zoom).sort(),['/api/adsb','/api/metar','/api/weather']);
   for(const route of Object.keys(zoom)) assert.ok(distanceNm(routeCenter(zoom[route]),before)<.06,'Home pinch refreshes current center: '+route);
   weatherReply(zoom,72,'KNEW');
-  assert.equal(trafficQuery(zoom['/api/adsb']).radius,16);
+  assert.equal(trafficQuery(zoom['/api/adsb']).radius,29);
   assert.equal(settingsWrites.length,writes+1,'settled zoom persists once');
   reply(zoom['/api/adsb'],[ac(32.01)]);await flush();
   // Reverse direction; cancel settles once without waiting forever for the other finger.
@@ -243,7 +243,7 @@ async function exerciseTouchGestures() {
   assert.equal(state().range,250);
   touch('pointercancel',13,245,160);touch('pointerup',12,155,160);
   const q=await pollReply([ac(32.01)]);
-  assert.equal(trafficQuery(q.req).radius,40);
+  assert.equal(trafficQuery(q.req).radius,72);
   assert.equal(settingsWrites.length,writes+2);
   // Real touch pointer types and distinct IDs on two successive settled drags.
   const dragWrites=settingsWrites.length;
@@ -291,7 +291,7 @@ async function exerciseTouchGestures() {
   touch('pointerup',42,87.5,160);
   runDue(200);const lostPinch=routesSince(begin);
   assert.equal(requests.length-begin,3,'unexpected loss of pinch capture cannot wedge requests');
-  assert.equal(trafficQuery(lostPinch['/api/adsb']).radius,16);
+  assert.equal(trafficQuery(lostPinch['/api/adsb']).radius,29);
   reply(lostPinch['/api/adsb'],[]);weatherReply(lostPinch,72,'KNEW');await flush();
   // iOS may background here without terminal contacts. No new query until visible.
   home('btn-home');await pollReply([]);
