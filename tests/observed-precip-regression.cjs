@@ -3,7 +3,7 @@ const assert = require('node:assert/strict'), fs = require('node:fs');
 const js = fs.readFileSync('web/app.js', 'utf8');
 const html = fs.readFileSync('web/index.html', 'utf8');
 assert.doesNotMatch(js, /cur\.precipitation|typeof c\.precip|cloud_cover,precipitation/, 'Precip is no longer forecast circles');
-assert.match(html, /flight-web-release" content="28"/);
+assert.match(html, /flight-web-release" content="29"/);
 const start = js.indexOf('/* observed precipitation start */');
 const end = js.indexOf('/* observed precipitation end */');
 assert.ok(start >= 0 && end > start, 'observed client is present');

@@ -157,14 +157,14 @@ body.landscape .overlay { top: calc(var(--sat) + var(--top)); bottom: calc(var(-
 body.portrait { --top: 80px; }
 body.portrait #topbar { flex-direction: column; align-items: stretch; justify-content: flex-start; padding-top: calc(var(--sat) + 4px); }
 body.portrait .brand { padding: 2px 0 4px 12px; font-size: 13px; }
-body.portrait .topbtns { display: grid; grid-template-columns: repeat(5, minmax(44px, 1fr)) repeat(2, minmax(55px, 1.2fr));
-  padding: 0 calc(6px + var(--sar)) 0 calc(6px + var(--sal)); gap: 3px; }
-body.portrait .tb { padding: 0 1px; font-size: 11px; }
+body.portrait .topbtns { display: grid; grid-template-columns: repeat(5, minmax(44px, 1fr)) minmax(62px, 1.4fr) minmax(66px, 1.5fr);
+  padding: 0 calc(3px + var(--sar)) 0 calc(3px + var(--sal)); gap: 2px; }
+body.portrait .tb { padding: 0 1px; font-size: 12px; }
 body.portrait #bottom span { padding: 0 6px; font-size: 12px; }
 body.portrait #btm-age { flex: 1.2 1 0; }
 body.portrait #live-hud { align-items: center; }
 body.portrait #follow-chip { align-self: flex-end; }
-body.portrait #btn-controls { right: calc(8px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 112px; height: 40px; }
+body.portrait #btn-controls { right: calc(8px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 112px; height: 44px; min-height: 44px; }
 body.portrait .side { left: 0; right: 0; bottom: calc(var(--sab) + var(--bottom) + 56px); width: auto; border-radius: 14px 14px 0 0; max-height: 52%;
   padding: 8px 12px 10px; background: rgba(6, 18, 31, 0.97);
   overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain; }
@@ -179,13 +179,16 @@ body.portrait .btnrow .btn { min-width: 70px; flex: 1 1 28%; }
 body.portrait.controls-open #sheet {
   position: absolute; left: 0; right: 0; bottom: calc(var(--sab) + var(--bottom)); z-index: 18; pointer-events: auto;
   display: flex; flex-direction: column; gap: 8px;
-  max-height: calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 12px);
+  /* Start below the measured HUD (banner, FOLLOWING/Stop chip, status pills). */
+  max-height: min(calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 12px),
+    calc(100% - var(--hud-bottom, 0px) - var(--sab) - var(--bottom) - 8px));
   padding: 8px 10px 10px; border-radius: 16px 16px 0 0;
   background: rgba(6, 18, 31, 0.97); border: 1px solid var(--line); border-bottom: 0;
   overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain;
 }
-body.portrait.controls-open.has-banner #sheet { max-height: calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 64px); }
-body.portrait.controls-open #sheet-head { position: sticky; top: 0; z-index: 2; display: flex; gap: 8px; padding-bottom: 4px; background: rgba(6, 18, 31, 0.98); }
+body.portrait.controls-open.has-banner #sheet { max-height: min(calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 64px),
+    calc(100% - var(--hud-bottom, 0px) - var(--sab) - var(--bottom) - 8px)); }
+body.portrait.controls-open #sheet-head { position: sticky; top: 0; z-index: 16; display: flex; gap: 8px; padding-bottom: 4px; background: rgba(6, 18, 31, 0.98); }
 body.portrait.controls-open #sheet-head .btn { position: static; flex: 1 1 0; width: auto; height: 44px; margin: 0; }
 body.portrait.controls-open #control-stack { position: static; display: flex; flex-direction: column; gap: 8px; width: auto; max-height: none; overflow: visible; }
 body.portrait.controls-open #layers-panel,
@@ -216,7 +219,7 @@ body.replaying #bottom, body.replaying .overlay { visibility: hidden !important;
 #replay-heading { font-size: 15px; margin: 0; }
 #replay-live { min-height: 44px; white-space: nowrap; }
 #replay-panel label, #replay-note { font-size: 12px; }
-#replay-time { display: block; width: 100%; min-height: 36px; margin: 0; accent-color: #d8b4fe; }
+#replay-time { display: block; width: 100%; min-height: 44px; height: 44px; margin: 0; accent-color: #d8b4fe; }
 #replay-note { margin: 1px 0 0; }
 
 #weather-radar-credit, #weather-precip-credit, #weather-cloud-credit { pointer-events: auto; color: var(--cyan); }
@@ -239,3 +242,7 @@ body.replaying #bottom, body.replaying .overlay { visibility: hidden !important;
   body.landscape .topbtns { grid-template-columns: repeat(4, minmax(44px, 1fr)); }
 }
 #setup-title { font-size: 15px; margin: 0; }
+
+/* v29 touch targets: Close and Follow stay at least 44x44 CSS px. */
+#detail-close, #btn-follow { min-width: 44px; min-height: 44px; }
+#follow-chip { min-width: 44px; font-weight: 600; }

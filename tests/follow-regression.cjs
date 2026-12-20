@@ -479,6 +479,41 @@ async function exerciseRejectedFutureMetar() {
   assert.ok(!drawn.includes('KFUT'),'clock movement without a new response must not promote the rejected future report');
 }
 
+async function exerciseStopAcrossRoundedKeyInsideCoverage() {
+  api.enableMapWeather();
+  api.setRange(10);
+  api.applyHome(32.049,-111,'Rounded key origin');
+  let start=requests.length;runDue(51);
+  const first=routesSince(start);
+  first['/api/metar'].resolve({ok:true,status:200,json:async()=>[]});
+  first['/api/weather'].resolve({ok:true,status:200,json:async()=>[]});
+  reply(first['/api/adsb'],[ac(32.049)]);await flush();
+  api.updateWeatherDataStatus();
+  assert.match(elem('weather-data-status').textContent,/METAR: no reports/);
+  const coarse=api.viewKey();
+  find();tick(2000);
+  api.ingest([ac(32.051)],'mock',now);tick(2000);
+  const settled=state().view;
+  assert.ok(Math.abs(settled.lat-32.051)<0.01,'Follow moved to the new latitude');
+  assert.notEqual(api.viewKey(),coarse,'rounded weather key changed across 32.05');
+  start=requests.length;
+  stop('follow-chip');
+  api.updateWeatherDataStatus();
+  const status=elem('weather-data-status').textContent;
+  runDue(201);
+  const after=routesSince(start);
+  const refreshed=!!(after['/api/weather']||after['/api/metar']);
+  if (!refreshed) {
+    assert.match(status,/METAR: no reports/,'covered center keeps its weather status when Stop does not refresh');
+    assert.doesNotMatch(status,/METAR unavailable/,'render/status eligibility must match refresh eligibility');
+    drawn.length=0;api.drawWx();
+  } else {
+    weatherReply(after,70,'KKEY');
+  }
+  if (after['/api/adsb']) reply(after['/api/adsb'],[]);
+  await flush();
+}
+
 async function exerciseStopOutsideWeatherCoverage() {
   api.enableMapWeather();
   api.setRange(10);
@@ -596,5 +631,6 @@ async function exerciseStopOutsideWeatherCoverage() {
   await exerciseLateGpsAfterClose();
   await exerciseRejectedFutureMetar();
   await exerciseStopOutsideWeatherCoverage();
+  await exerciseStopAcrossRoundedKeyInsideCoverage();
   console.log('PASS weather coverage after Stop, future METAR rejection, delayed GPS after Settings close and pointer cancel; card close, locked drag, immediate/long gap, stale position rejection, failed fetch, same-ID reacquire, both live/stale Stop controls, obsolete reply, Free Map and explicit Home without writes, bounded radius-aware 4 NM reacquisition, free-map repeated settled pans/traffic/weather/debounce, repeated touch drags and two-finger pinch, Home weather handoff, overlapping Follow and pan poll, recent tile retention, resume');
 })().catch(e=>{console.error(e);process.exitCode=1;});

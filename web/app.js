@@ -107,6 +107,7 @@ var pollTimer = null, pollGeneration = 0, lastFrame = 0, sweepPhase = 0;
 var controlsOpen = false, wxTab = 'metar', station = '';
 var banner = null;
 var alertState = { seen: new Map(), primed: false, text: '', until: 0, hex: '' };
+var acceptedAircraftScan = false;
 var tiles = {};             /* url -> {img, ok, failed, t} */
 var rainInfo = null, rainFetched = 0, radarCoverage = 0;
 var wxRequestId = 0, metarRequestId = 0, reportGeneration = 0, reportRequestedAt = 0;
@@ -638,6 +639,7 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
     if (!replay && selected && restricted.has(selected)) renderDetail();
     return;
   }
+  acceptedAircraftScan = true;
   provider = prov;
   lastSourceLagMs = sourceLagMs || 0;
   for (var i = 0; i < list.length; i++) {
@@ -849,7 +851,7 @@ function scanAlerts(now) {
     }
     if (eligible && a.hex === alertState.hex) fresh = true;
   }
-  alertState.primed = true;
+  if (acceptedAircraftScan) alertState.primed = true;
   if (emg) { banner = { text: emg, emergency: true, hex: emergencyHex }; return; }
   if (!fresh) alertState.until = 0;
   if ((S.alerts & 1) && alertState.text && now < alertState.until) { banner = { text: alertState.text, emergency: false, hex: alertState.hex }; return; }
@@ -1078,6 +1080,8 @@ var rainLatestTime = 0;
 
 /* observed precipitation start */
 var PRECIP_LAYER = 4, CLOUD_LAYER = 2, FORECAST_LAYERS = 9;
+/* Each observed layer keeps well above the ~120 tiles a Retina view can show. */
+var OBSERVED_TILE_CACHE = 256;
 function createObservedLayer(config) {
   var frame = 0, highWater = 0, checkedAt = 0, loading = false;
   var records = new Map(), inFlight = 0, visible = null;
@@ -1129,7 +1133,7 @@ function createObservedLayer(config) {
     if (tile) { records.delete(path); records.set(path, tile); }
     if (tile && (tile.value || tile.loading || now < tile.retryAt)) return tile;
     if (inFlight >= 6 || !weatherCanFetch()) return tile;
-    while (records.size >= 100) {
+    while (records.size >= OBSERVED_TILE_CACHE) {
       var evict = Array.from(records.entries()).find(function (pair) { return !pair[1].loading; });
       if (!evict) return tile;
       records.delete(evict[0]);
@@ -1142,6 +1146,37 @@ function createObservedLayer(config) {
       tile.retryAt = Date.now() + wait;
     }).finally(function () { tile.loading = false; inFlight--; });
     return tile;
+  }
+  /* Whole-tile presence can come from weather pixels that fall outside the
+     viewport. Count only pixels that are actually on screen. */
+  function tilePresentInView(value, left, top, size) {
+    if (!value.present) return false;
+    if (!value.img || !(size > 0) || (left >= 0 && top >= 0 && left + size <= W && top + size <= H)) return value.present;
+    if (value.alpha === undefined) {
+      value.alpha = null;
+      try {
+        var probe = document.createElement('canvas');
+        probe.width = 256; probe.height = 256;
+        var pc = probe.getContext && probe.getContext('2d', { willReadFrequently: true });
+        if (pc && pc.getImageData) {
+          pc.imageSmoothingEnabled = false;
+          pc.drawImage(value.img, 0, 0);
+          var data = pc.getImageData(0, 0, 256, 256).data;
+          if (data && data.length === 256 * 256 * 4) {
+            var alpha = new Uint8Array(256 * 256);
+            for (var i = 0; i < alpha.length; i++) alpha[i] = data[i * 4 + 3];
+            value.alpha = alpha;
+          }
+        }
+      } catch (_) { value.alpha = null; }
+    }
+    if (!value.alpha) return value.present;
+    var px0 = clamp(Math.floor((0 - left) / size * 256), 0, 255), px1 = clamp(Math.ceil((W - left) / size * 256), 1, 256);
+    var py0 = clamp(Math.floor((0 - top) / size * 256), 0, 255), py1 = clamp(Math.ceil((H - top) / size * 256), 1, 256);
+    for (var py = py0; py < py1; py++) for (var px = px0; px < px1; px++) {
+      if (value.alpha[py * 256 + px]) return true;
+    }
+    return false;
   }
   function draw() {
     visible = null;
@@ -1162,7 +1197,8 @@ function createObservedLayer(config) {
       }
       var value = tile.value;
       state.ready++; state.covered += value.coverage !== 'none' ? 1 : 0;
-      state.full += value.coverage === 'full' ? 1 : 0; state.present = state.present || value.present;
+      state.full += value.coverage === 'full' ? 1 : 0;
+      state.present = state.present || tilePresentInView(value, (x - cx) * size + W / 2, (y - cy) * size + H / 2, size);
       if (value.img) ctx.drawImage(value.img, (x - cx) * size + W / 2, (y - cy) * size + H / 2, size, size);
     }
     ctx.restore(); visible = state;
@@ -1458,7 +1494,7 @@ function drawWx() {
   ctx.save();
   ctx.font = '600 12px -apple-system, Helvetica, Arial, sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  if (wxGrid && (on & FORECAST_LAYERS) && !wxGridFailed && wxSourceKey === viewKey() && weatherAreaContainsCenter(wxSourceArea)) {
+  if (wxGrid && (on & FORECAST_LAYERS) && !wxGridFailed && weatherAreaContainsCenter(wxSourceArea)) {
     for (var i = 0; i < wxGrid.length; i++) {
       var c = wxGrid[i];
       if (!weatherFresh(c.sourceAt, 1800000)) continue;
@@ -1484,7 +1520,7 @@ function drawWx() {
       }
     }
   }
-  if ((on & 16) && metars && !metarFailed && metarSourceKey === viewKey() && weatherAreaContainsCenter(metarSourceArea)) {
+  if ((on & 16) && metars && !metarFailed && weatherAreaContainsCenter(metarSourceArea)) {
     for (var m = 0; m < metars.length; m++) {
       var s = metars[m];
       if (!Number.isFinite(s.lat) || !Number.isFinite(s.lon) || !weatherFresh(s.sourceAt, 5400000)) continue;
@@ -1541,7 +1577,7 @@ function updateDynamicText() {
   if (lastUpdate) {
     var age = Math.round((now - lastUpdate) / 1000);
     var feedStale = !feedOk || now - lastUpdate + lastSourceLagMs > 60000;
-    $('btm-age').textContent = 'Updated ' + age + ' s ago' + (feedStale ? ' (stale)' : '');
+    $('btm-age').textContent = feedStale ? 'Feed stale · updated ' + age + ' s ago' : 'Updated ' + age + ' s ago';
   }
   var d = new Date();
   var tz = '';
@@ -1553,6 +1589,7 @@ function updateDynamicText() {
   document.body.classList.toggle('has-banner', !!banner);
   if (selected && aircraft[selected]) renderDetail();
   updateFollowChip();
+  reserveHudHeight();
 }
 
 function visibleCount(now) {
@@ -1565,11 +1602,21 @@ function visibleCount(now) {
   }
   return n;
 }
+function reserveHudHeight() {
+  var hud = $('live-hud');
+  if (!hud || !document.body || !document.body.style || !document.body.style.setProperty) return;
+  var height = Math.ceil((hud.offsetTop || 0) + (hud.offsetHeight || 0));
+  if (height !== reservedHudBottom) {
+    reservedHudBottom = height;
+    document.body.style.setProperty('--hud-bottom', height + 'px');
+  }
+}
+var reservedHudBottom = -1;
 function updateFollowChip() {
   var chip = $('follow-chip'), target = aircraft[followHex];
   if (followHex) {
     chip.textContent = 'FOLLOWING  ' + ((target && target.detailRestricted) ? 'Identity withheld' : (target && target.callsign) || followHex.toUpperCase()) +
-      (positionStale(target, Date.now()) ? ' · STALE' : '') + '  ×';
+      (positionStale(target, Date.now()) ? ' · STALE' : '') + '  ✕ STOP';
     chip.setAttribute('aria-label', 'Stop following' + (positionStale(target, Date.now()) ? ', position stale' : ''));
     show(chip, true);
   } else if (freeMap) {
@@ -1874,7 +1921,7 @@ function applyHome(lat, lon, label) {
   stopFollow(true);
   freeMap = false;
   view.lat = lat; view.lon = lon;
-  aircraft = {}; order = []; alertState.primed = false;
+  aircraft = {}; order = []; alertState.primed = false; acceptedAircraftScan = false;
   invalidateGestureRequests();
   panWeatherPending = true;
   setHomeStatus('Home set: ' + S.homeLabel);
@@ -2306,7 +2353,7 @@ canvas.addEventListener('pointerup', function (e) {
 canvas.addEventListener('contextmenu', function (e) {
   if (e.pointerType === 'touch' || (downAt && downAt.type === 'touch')) e.preventDefault();
 });
-document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
+/* v29: page zoom stays available for accessibility; #radar uses touch-action: none. */
 
 function updateWeatherDataStatus() {
   var status = $('weather-data-status'), msg = [];
@@ -2330,7 +2377,7 @@ function updateWeatherDataStatus() {
     if (showCloudCredit) msg.push(observedCloud.status());
     if (showPrecipCredit) msg.push(observedPrecip.status());
     if (S.layers & FORECAST_LAYERS) {
-      var currentGrid = wxSourceKey === viewKey() && weatherAreaContainsCenter(wxSourceArea) && wxGrid;
+      var currentGrid = weatherAreaContainsCenter(wxSourceArea) && wxGrid;
       var total = currentGrid ? wxGrid.length : 0;
       var valid = 0, complete = 0, newestValid = 0, wanted = S.layers & FORECAST_LAYERS;
       if (total) wxGrid.forEach(function (sample) {
@@ -2349,7 +2396,7 @@ function updateWeatherDataStatus() {
         (valid !== complete ? ' · incomplete layers' : ''));
     }
     if (S.layers & 16) {
-      if (metarFailed || metarSourceKey !== viewKey() || !weatherAreaContainsCenter(metarSourceArea) || metarEmptyAt !== null && Date.now() - metarEmptyAt > 360000) msg.push('METAR unavailable');
+      if (metarFailed || !weatherAreaContainsCenter(metarSourceArea) || metarEmptyAt !== null && Date.now() - metarEmptyAt > 360000) msg.push('METAR unavailable');
       else if (metarPartial) msg.push('METAR partial · ' +
         (weatherFresh(metarSourceAt, 5400000) ? 'observed ' + weatherUTC(metarSourceAt) : 'no current reports from available area'));
       else if (metarEmptyAt !== null) msg.push('METAR: no reports');

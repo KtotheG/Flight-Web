@@ -309,12 +309,80 @@ def _aircraft_time_current(timestamp):
     return 0 <= time.time() - timestamp <= 30
 
 
+def _adsb_schema(body):
+    doc = json.loads(body.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+    if not isinstance(doc, dict) or not isinstance(doc.get("ac"), list) or any(
+            not isinstance(row, dict) for row in doc["ac"]):
+        raise ValueError("invalid aircraft schema")
+    return doc
+
+
+_PRIVACY_HEX = re.compile(r"~?[0-9a-f]{6}", re.I)
+_PRIVACY_KIND = re.compile(r"(?:^|[_ -])(?:other|trackfile|temporary|masked|non[-_]?icao|icao[_ -]nt)(?:$|[_ -])", re.I)
+_PRIVACY_LABEL = re.compile(r"^(?:BLOCKED|MASKED|REDACTED|PRIVATE|LADD|PIA)(?:\b|[_-])", re.I)
+
+
+def _privacy_restricted(row):
+    """Mirror of the browser's aircraftPrivacyRestricted for well-formed identities."""
+    hexid = row.get("hex")
+    if not isinstance(hexid, str) or not _PRIVACY_HEX.fullmatch(hexid):
+        return False
+    if hexid.startswith("~"):
+        return True
+    flags = row.get("dbFlags")
+    if type(flags) is int and flags & 13:
+        return True
+    kind = row["type"].strip() if isinstance(row.get("type"), str) else ""
+    label = row["flight"].strip() if isinstance(row.get("flight"), str) else ""
+    return bool(_PRIVACY_KIND.search(kind) or _PRIVACY_LABEL.search(label))
+
+
+def _privacy_notices(body):
+    """Validated restriction-only notices from a rejected primary body.
+
+    Only identity and restriction markers are kept; untimed positions and any
+    other fields are dropped so fallback never accepts untimed positions."""
+    try:
+        doc = _adsb_schema(body)
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        return []
+    notices, seen = [], set()
+    for row in doc["ac"]:
+        if not _privacy_restricted(row):
+            continue
+        key = row["hex"].lower()
+        if key in seen or len(notices) >= 512:
+            continue
+        seen.add(key)
+        notice = {"hex": row["hex"]}
+        for field in ("dbFlags", "type", "flight"):
+            value = row.get(field)
+            if type(value) is int or (isinstance(value, str) and len(value) <= 32):
+                notice[field] = value
+        notices.append(notice)
+    return notices
+
+
+def _with_privacy_notices(result, notices):
+    if not notices or result[0] != 200:
+        return result
+    try:
+        doc = _adsb_schema(result[2])
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        return result
+    restricted_present = {r["hex"].lower() for r in doc["ac"]
+                          if isinstance(r.get("hex"), str) and _privacy_restricted(r)}
+    extra = [n for n in notices if n["hex"].lower() not in restricted_present]
+    if not extra:
+        return result
+    doc = dict(doc)
+    doc["ac"] = list(doc["ac"]) + extra
+    return result[0], result[1], json.dumps(doc, separators=(",", ":")).encode("utf-8")
+
+
 def _validate_adsb_json(body):
     try:
-        doc = json.loads(body.decode("utf-8-sig"), parse_constant=_reject_json_constant)
-        if not isinstance(doc, dict) or not isinstance(doc.get("ac"), list) or any(
-                not isinstance(row, dict) for row in doc["ac"]):
-            raise ValueError("invalid aircraft schema")
+        doc = _adsb_schema(body)
         timestamp = doc.get("now")
         if type(timestamp) not in (int, float) or not (1e9 <= timestamp < 1e16):
             raise ValueError("missing or invalid aircraft source time")
@@ -377,8 +445,14 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
             if raw_size and raw_size.isascii() and raw_size.isdecimal() and int(raw_size) != count:
                 raise Bad("upstream unavailable", 502, "incomplete upstream response")
             result = (resp.status, resp.headers.get("Content-Type", "application/octet-stream"), b"".join(parts))
+            if group == "aircraft" and result[0] == 204:
+                raise Bad("upstream unavailable", 502, "bodyless aircraft response")
             if group == "aircraft" and result[0] == 200:
-                source_time = _validate_adsb_json(result[2])
+                try:
+                    source_time = _validate_adsb_json(result[2])
+                except Bad as invalid:
+                    invalid.privacy_notices = _privacy_notices(result[2])
+                    raise
                 _remaining(TIMEOUT)
             completed_body = True
     except urllib.error.HTTPError as e:
@@ -388,8 +462,11 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
             if not re.fullmatch(r"(?:[0-9]{1,9}|[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT)", retry):
                 retry = "60"
             raise Bad("too many requests", 429, "aircraft provider quota", retry) from None
-        if e.code == 204:
+        if e.code == 204 and group != "aircraft":
             result = (204, "application/json", b"")
+        elif e.code == 204:
+            # A bodyless aircraft response carries no scan; try the backup.
+            raise Bad("upstream unavailable", 502, "bodyless aircraft response") from None
         else:
             raise Bad("upstream unavailable", 502, "upstream HTTP %d" % e.code)
     except (urllib.error.URLError, OSError, http.client.HTTPException):
@@ -438,15 +515,32 @@ def api_adsb(p):
         # a proportionate fallback window if it is already short.
         primary_deadline = min(now + ADSB_PRIMARY_TIMEOUT, now + (total_deadline - now) * (ADSB_PRIMARY_TIMEOUT / ADSB_TOTAL_TIMEOUT))
         leg_token = _request_deadline.set(primary_deadline)
+        notices = []
         try:
-            return (*fetch(primary, ttl=3, honor_quota=True), "adsb.lol")
+            primary_result = fetch(primary, ttl=3, honor_quota=True)
+            if primary_result[0] != 204:
+                return (*primary_result, "adsb.lol")
+            # Defensive: a bodyless aircraft response is never a scan.
         except Bad as e:
             if e.status != 502:
                 raise
+            notices = getattr(e, "privacy_notices", None) or []
         finally:
             _request_deadline.reset(leg_token)
-        return (*fetch("https://api.airplanes.live/v2/point/%.4f/%.4f/%d" % (lat, lon, dist),
-                       ttl=3, honor_quota=True), "airplanes.live")
+        try:
+            backup = fetch("https://api.airplanes.live/v2/point/%.4f/%.4f/%d" % (lat, lon, dist),
+                           ttl=3, honor_quota=True)
+            if backup[0] == 204:
+                raise Bad("upstream unavailable", 502, "bodyless aircraft response")
+        except Bad as e:
+            if notices and e.status == 502:
+                # Neither leg has a usable scan, but the primary did carry
+                # restriction notices. Deliver them without a source time so
+                # the browser revokes privacy-restricted identities.
+                return (200, "application/json",
+                        json.dumps({"ac": notices}, separators=(",", ":")).encode("utf-8"), "adsb.lol")
+            raise
+        return (*_with_privacy_notices(backup, notices), "airplanes.live")
     finally:
         _cache_group.reset(group_token)
         _request_deadline.reset(total_token)
@@ -837,7 +931,6 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
-        self.send_header("Access-Control-Allow-Origin", "*")
         if retry_after is not None:
             self.send_header("Retry-After", retry_after)
         if status == 200 and source in {"adsb.lol", "airplanes.live"}:

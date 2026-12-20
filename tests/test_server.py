@@ -161,7 +161,8 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((status, headers.get("X-Flight-Aircraft-Source")), (200, "airplanes.live"))
         with patch.object(server, "fetch", return_value=(204, "application/json", b"")):
             status, headers, _ = self.get("/api/adsb?lat=32&lon=-110&dist=10", all_headers=True)
-        self.assertEqual((status, headers.get("X-Flight-Aircraft-Source")), (204, None))
+        # v29: a bodyless aircraft response is unavailable, never an empty scan.
+        self.assertEqual((status, headers.get("X-Flight-Aircraft-Source")), (502, None))
         self.assertIsNone(self.get("/api/rainviewer", all_headers=True)[1].get("X-Flight-Aircraft-Source"))
         self.assertIsNone(self.get("/api/adsb?lat=32&lon=-110", all_headers=True)[1].get("X-Flight-Aircraft-Source"))
 
