@@ -287,7 +287,9 @@ function loadRadarTileViaFetch(url, t, img, finish) {
   var controller = typeof AbortController === 'function' ? new AbortController() : null;
   t.abort = controller;
   function current() { return t.loading && t.img === img; }
-  var opts = { cache: 'no-store', credentials: 'same-origin' };
+  // Use the browser HTTP cache (RainViewer max-age=3600, fallback max-age=90); cached
+  // responses keep their X-Radar-* headers, so fallback labelling still works.
+  var opts = { credentials: 'same-origin' };
   if (controller) opts.signal = controller.signal;
   var pending;
   try { pending = fetch(url, opts); } catch (e) { pending = Promise.reject(e); }

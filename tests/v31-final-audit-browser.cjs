@@ -5,8 +5,13 @@
  * status still reads "Radar fallback (IEM/NOAA) · observation time unverified"; when
  * RainViewer tiles return, the RainViewer frame time is shown again. Also checks the
  * blob: URLs used for header-aware radar loading are revoked (no leak).
+ * Also checks, against a REAL local HTTP server (Playwright route fulfilment bypasses the
+ * HTTP cache), that reloading a page whose IEM/NOAA fallback radar tiles (max-age=90) are
+ * cached issues 0 extra server hits for those tiles and still labels them unverified from
+ * the cached X-Radar-* headers.
  * Run: node tests/v31-final-audit-browser.cjs [web dir] */
 const { chromium } = require('playwright');
+const http = require('node:http');
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
 const root = path.resolve(process.argv[2] || path.join(__dirname, '../web'));
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC', 'base64');
@@ -110,6 +115,81 @@ const FALLBACK_TEXT = 'Radar fallback (IEM/NOAA) · observation time unverified'
     assert.equal(await page.evaluate(() => window.__liveBlobUrls), 0, 'radar blob: URLs revoked after decode');
     assert.deepEqual(errors, []);
     console.log('PASS RainViewer frame label restored: ' + text);
+
+// 4. Reload with cached fallback radar tiles: real HTTP server, browser HTTP cache honoured.
+{
+  const hits = [];
+  const types = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.json': 'application/json',
+    '.png': 'image/png', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon' };
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, type, body, headers = {}) => {
+      res.writeHead(status, Object.assign({ 'Content-Type': type, 'Content-Length': body.length }, headers));
+      res.end(body);
+    };
+    if (u.pathname === '/api/rainviewer') {
+      const t = Math.floor(Date.now() / 1000) - 300;
+      return send(200, 'application/json', Buffer.from(JSON.stringify({ radar: { past: [{ time: t, path: '/v2/radar/cccc0003' }] } })), { 'Cache-Control': 'no-store' });
+    }
+    if (u.pathname.startsWith('/tiles/rain/')) {
+      hits.push(u.pathname);
+      return send(200, 'image/png', PNG, { 'Cache-Control': 'public, max-age=90', 'X-Radar-Fallback': '1',
+        'X-Radar-Source': 'iem-nexrad-n0q', 'X-Radar-Time': 'unverified', 'Server-Timing': 'radar-fallback' });
+    }
+    if (u.pathname === '/api/adsb') return send(200, 'application/json', Buffer.from(JSON.stringify({ now: Date.now(), ac: [] })), { 'X-Flight-Aircraft-Source': 'adsb.lol', 'Cache-Control': 'no-store' });
+    if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return send(404, 'text/plain', Buffer.alloc(0), { 'Cache-Control': 'no-store' });
+    const rel = u.pathname === '/' ? 'index.html' : decodeURIComponent(u.pathname).replace(/^\/+/, '');
+    const f = path.join(root, rel);
+    if (!f.startsWith(root) || !fs.existsSync(f) || !fs.statSync(f).isFile()) return send(404, 'text/plain', Buffer.alloc(0));
+    return send(200, types[path.extname(f)] || 'application/octet-stream', fs.readFileSync(f), { 'Cache-Control': 'no-store' });
+  });
+  await new Promise(ok => server.listen(0, '127.0.0.1', ok));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const ctx2 = await browser.newContext({ viewport: { width: 1024, height: 768 }, deviceScaleFactor: 2, serviceWorkers: 'block' });
+  try {
+    const p2 = await ctx2.newPage(), errs2 = [];
+    p2.on('pageerror', e => errs2.push(e.message));
+    await p2.addInitScript(() => {
+      if (!localStorage.getItem('flight-web-settings-v1')) localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32, lon: -111 }, range: 100, photo: false }));
+    });
+    const status2 = () => p2.evaluate(() => document.getElementById('weather-data-status').textContent);
+    const settle = async () => {
+      for (let i = 0; i < 40; i++) {
+        await p2.waitForTimeout(250);
+        const txt = await status2();
+        if (txt.includes('Radar fallback') || /Radar \d\d:\d\dZ/.test(txt)) break;
+      }
+      let last = -1, stable = 0;
+      for (let i = 0; i < 40 && stable < 6; i++) {
+        await p2.waitForTimeout(250);
+        if (hits.length === last) stable++; else { stable = 0; last = hits.length; }
+      }
+      return status2();
+    };
+    await p2.goto(base + '/index.html', { waitUntil: 'domcontentloaded' });
+    await p2.waitForTimeout(1500);
+    await p2.click('#btn-wx');
+    const first = await settle();
+    const firstHits = hits.length, firstUrls = new Set(hits).size;
+    assert.ok(firstHits > 0, 'fallback radar tiles fetched from the real server on first load');
+    assert.ok(first.includes(FALLBACK_TEXT), 'fallback radar labelled unverified on first load: ' + first);
+
+    await p2.reload({ waitUntil: 'domcontentloaded' });
+    await p2.waitForTimeout(1500);
+    await p2.click('#btn-wx'); // the radar toggle is not persisted across reloads
+    const second = await settle();
+    const extra = hits.length - firstHits;
+    assert.equal(extra, 0, 'reload with cached fallback radar tiles (max-age=90) issues 0 extra server hits, got ' + extra +
+      ' (first load ' + firstHits + ' hits / ' + firstUrls + ' tiles)');
+    assert.ok(second.includes(FALLBACK_TEXT), 'cached fallback radar tiles still labelled unverified from cached X-Radar-* headers: ' + second);
+    assert.doesNotMatch(second, /Radar \d\d:\d\dZ/, 'cached fallback radar never shows the RainViewer frame time: ' + second);
+    assert.deepEqual(errs2, []);
+    console.log('PASS reload uses cached fallback radar tiles: first load ' + firstHits + ' server hits, reload ' + extra + ' extra hits; ' + second);
+  } finally {
+    await ctx2.close();
+    await new Promise(ok => server.close(ok));
+  }
+}
     await context.close();
   } finally {
     await browser.close();

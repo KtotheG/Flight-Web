@@ -32,16 +32,17 @@ const sandbox = { window: win, document: doc, navigator: { onLine: true }, Date:
   localStorage: { getItem: () => JSON.stringify({ home: { lat: 32, lon: -111 }, range: 250 }), setItem() {} },
   setTimeout(fn, ms) { const id = ++sequence; timeouts.set(id, { fn, ms, due: now + ms }); return id; }, clearTimeout(id) { timeouts.delete(id); },
   setInterval(fn, ms) { const id = ++sequence; intervals.set(ms, fn); return id; },
-  fetch(url) {
+  fetch(url, opts) {
     if (String(url).includes('/tiles/rain/')) {
       radarFetches.push(url);
+      radarFetchCaches.push(opts && opts.cache);
       const h = radarFallbackMode ? { 'X-Radar-Fallback': '1', 'X-Radar-Source': 'iem-nexrad-n0q', 'X-Radar-Time': 'unverified' } : {};
       return Promise.resolve({ ok: true, status: 200, headers: { get: k => (k in h ? h[k] : null) },
         blob: async () => new Blob([new Uint8Array(68)], { type: 'image/png' }) });
     }
     return new Promise((resolve, reject) => requests.push({ url, resolve, reject }));
   } };
-const radarFetches = [];
+const radarFetches = [], radarFetchCaches = [];
 const src = fs.readFileSync(file, 'utf8'), split = src.indexOf('/* ---------------------------------------------------------------- boot */');
 assert.ok(split >= 0);
 vm.runInNewContext(src.slice(0, split) + `
@@ -69,6 +70,8 @@ const status = () => { api.updateWeatherDataStatus(); return elem('weather-data-
   assert.match(text, /Radar \d\d:\d\dZ/, 'RainViewer tiles keep the RainViewer frame time: ' + text);
   assert.doesNotMatch(text, /unverified/);
   assert.ok(radarFetches.length > 0, 'radar tiles are loaded through fetch so their headers can be read');
+  assert.ok(radarFetchCaches.every(c => c !== 'no-store' && c !== 'reload'),
+    'radar tile fetch uses the browser HTTP cache (not no-store): ' + JSON.stringify(radarFetchCaches));
 
   // The relay now serves the same tiles from the IEM/NOAA fallback. Cached tiles keep their
   // provenance; new tiles (a new frame path) are fetched and read X-Radar-Fallback directly.
