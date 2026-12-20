@@ -286,14 +286,19 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
   ctx.save();
   ctx.globalAlpha = alpha;
   if (filter) ctx.filter = filter;
+  /* v31 polish: translucent raster layers (radar, night lights, sectional)
+     snap tile edges to device pixels and no longer overdraw by 0.6 px, so
+     neighbouring tiles meet without darker/lighter seam lines. */
+  var snap = function (v) { return Math.round(v * DPR) / DPR; };
   var missing = 0, total = 0;
   for (var ty = y0; ty <= y1; ty++) {
     for (var tx = x0; tx <= x1; tx++) {
       var wx = ((tx % n) + n) % n;
       total++;
       var img = tile(urlFn(z, wx, ty));
-      var sx = W / 2 + (tx - cx) * size, sy = H / 2 + (ty - cy) * size;
-      if (img) ctx.drawImage(img, sx, sy, size + 0.6, size + 0.6);
+      var sx0 = W / 2 + (tx - cx) * size, sy0 = H / 2 + (ty - cy) * size;
+      var sx = snap(sx0), sy = snap(sy0), sw = snap(sx0 + size) - sx, sh = snap(sy0 + size) - sy;
+      if (img) ctx.drawImage(img, sx, sy, sw, sh);
       else {
         missing++;
         /* fall back to a parent tile so panning never shows blank holes */
@@ -302,7 +307,7 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
           var pimg = tile(urlFn(z - up, Math.floor(wx / Math.pow(2, up)), Math.floor(ty / Math.pow(2, up))));
           if (pimg) {
             var f = Math.pow(2, up), ox = (wx % f) / f * 256, oy = (ty % f) / f * 256;
-            ctx.drawImage(pimg, ox, oy, 256 / f, 256 / f, sx, sy, size + 0.6, size + 0.6);
+            ctx.drawImage(pimg, ox, oy, 256 / f, 256 / f, sx, sy, sw, sh);
             break;
           }
         }
@@ -711,7 +716,11 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
     /* v30: restriction-only notices appended by the relay carry no position;
        they revoke identities but do not make an empty scan non-empty. */
     lastAircraftScanEmpty = !list.some(function (row) {
-      return row && Number.isFinite(row.lat) && Number.isFinite(row.lon);
+      if (!row || typeof row.hex !== 'string') return false;
+      if (Number.isFinite(row.lat) && Number.isFinite(row.lon)) return true;
+      /* v31: a genuine unpositioned aircraft is still a detection; only
+         relay restriction notices (restricted and unpositioned) are ignored. */
+      return !aircraftPrivacyRestricted(row);
     });
   }
   scanAlerts(now / 1000);
@@ -1278,7 +1287,7 @@ function createObservedLayer(config) {
 var observedPrecip = createObservedLayer({
   layer: PRECIP_LAYER, maxAge: 600000, opacity: 0.72, label: 'Precip',
   endpoint: '/api/observed-precip', tileBase: '/tiles/precip/',
-  coverageHeader: 'X-Precip-Coverage', presentHeader: 'X-Precip-Wet',
+  coverageHeader: 'X-Precip-Coverage', presentHeader: 'X-Precip-Wet', smooth: true,
   noCoverage: 'no radar coverage', clear: 'no precipitation detected'
 });
 var observedCloud = createObservedLayer({
@@ -1690,7 +1699,8 @@ function updateTrafficText() {
   else if (count) status = count + (controlsOpen ? ' aircraft in map area' : ' aircraft shown');
   else if (feedOk && lastAircraftScanEmpty && !trafficCoverageNotice())
     status = 'No aircraft detected in this search';
-  else if (order.length) status = 'No current aircraft shown';
+  else if (order.length || (feedOk && !lastAircraftScanEmpty && !trafficCoverageNotice()))
+    status = 'No current aircraft shown';  /* v31: unpositioned detections are not "zero aircraft" */
   else if (trafficCoverageNotice()) status = 'Aircraft coverage not confirmed';
   if ($('traffic').textContent !== status) $('traffic').textContent = status;
 }
@@ -1755,6 +1765,44 @@ function registrationLabel(v) {
 }
 
 /* ---------------------------------------------------------------- details (flight_aircraft_detail parity) */
+/* v31: on-demand airline & callsign-route lookup for a selected commercial
+   flight. Never queried for private, restricted, or withheld identities. */
+var routeCache = Object.create(null), routePending = Object.create(null), routeOrder = [], routeRetryAt = Object.create(null);
+function routeLookupCallsign(a) {
+  if (!a || a.detailRestricted || replayHistory.identityHeld(a.hex, Date.now())) return '';
+  if (typeof a.hex !== 'string' || !/^[a-f0-9]{6}$/i.test(a.hex)) return '';
+  var cs = typeof a.callsign === 'string' ? a.callsign.trim().toUpperCase() : '';
+  if (!/^[A-Z]{3}[0-9][A-Z0-9]{0,4}$/.test(cs)) return '';
+  if (/^(?:BLOCKED|MASKED|REDACTED|PRIVATE|LADD|PIA)/.test(cs)) return '';
+  return cs;
+}
+function routeAirportCode(ap) {
+  if (!ap || typeof ap !== 'object') return '';
+  var code = typeof ap.icao_code === 'string' && ap.icao_code ? ap.icao_code : ap.iata_code;
+  return typeof code === 'string' ? code.replace(/[^A-Z0-9]/gi, '').toUpperCase().slice(0, 4) : '';
+}
+function routeLine(cs) {
+  var r = routeCache[cs];
+  if (!r) return '';
+  var from = routeAirportCode(r.origin), to = routeAirportCode(r.destination);
+  if (!from || !to) return '';
+  var airline = typeof r.airline === 'string' ? r.airline.replace(/[\r\n]+/g, ' ').trim().slice(0, 60) : '';
+  return (airline ? airline + ' · ' : '') + from + ' → ' + to + ' (callsign route)';
+}
+function requestRoute(cs) {
+  if (!cs || cs in routeCache || routePending[cs] || (routeRetryAt[cs] && Date.now() < routeRetryAt[cs])) return;
+  routePending[cs] = true;
+  fetch(API + '/api/route?callsign=' + encodeURIComponent(cs), { cache: 'no-store' }).then(function (res) {
+    if (res.status === 200) return res.json();
+    if (res.status === 404 || res.status === 400) return null;
+    throw new Error('route unavailable');
+  }).then(function (data) {
+    routeCache[cs] = data && data.kind === 'callsign-route' ? data : null;
+    routeOrder.push(cs);
+    if (routeOrder.length > 64) delete routeCache[routeOrder.shift()];
+  }).catch(function () { routeRetryAt[cs] = Date.now() + 60000; /* unavailable: omit quietly */ })
+    .then(function () { delete routePending[cs]; if (selected && aircraft[selected]) renderDetail(); });
+}
 function renderDetail() {
   var a = aircraft[selected];
   if (!a) return;
@@ -1779,6 +1827,12 @@ function renderDetail() {
   var following = followHex === a.hex;
   var info = [];
   if (!a.detailRestricted && a.reg) info.push('Registration ' + a.reg);
+  var routeCs = replay ? '' : routeLookupCallsign(a);
+  if (routeCs) {
+    requestRoute(routeCs);
+    var routeText = routeLine(routeCs);
+    if (routeText) info.push(routeText);
+  }
   if (following) info.push('Following: path shows last ' + followTrail.length + ' positions');
   var source = $('detail-source'), footer = info.join('\n');
   if (source.textContent !== footer) source.textContent = footer;

@@ -89,37 +89,74 @@ def decode_grib(data, now):
         raise ValueError('invalid NOAA precipitation pixels') from exc
     return Frame(stamp, image, ref, exponent, decimal)
 
+PRECIP_BLUR_PAD = 12
+
+
+def _precip_blur(field, sigma):
+    """Separable Gaussian blur (numpy only) to round off MRMS-grid stair steps."""
+    import numpy as np
+    radius = max(1, int(round(3 * sigma)))
+    k = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
+    k /= k.sum()
+    out = field
+    for axis in (0, 1):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (radius, radius)
+        padded = np.pad(out, pad, mode='edge')
+        acc = np.zeros_like(out)
+        for i, w in enumerate(k):
+            sl = [slice(None), slice(None)]
+            sl[axis] = slice(i, i + out.shape[axis])
+            acc += w * padded[tuple(sl)]
+        out = acc
+    return out
+
+
 def render_tile(frame, z, x, y):
+    """v31 polish: render with a margin, blur premultiplied colour and opacity,
+    and crop, so ~1 km MRMS stair steps become smooth precipitation edges with
+    no seams between neighbouring tiles. Coverage/wet flags stay categorical."""
+    import numpy as np
     if not (1 <= z <= MAX_ZOOM and 0 <= x < 2**z and 0 <= y < 2**z):
         raise ValueError('invalid tile coordinate')
     span = 2**z * 256
-    columns = [round(((((x*256+i+.5)/span*360+180) % 360)-230.005)*100) for i in range(256)]
-    rows = [round((54.995-math.degrees(math.atan(math.sinh(math.pi*(1-2*(y*256+i+.5)/span)))))*100) for i in range(256)]
-    image = frame.image.load()
-    rgba = bytearray(256*256*4)
-    seen = 0
-    wet = False
+    pad = PRECIP_BLUR_PAD
+    idx = np.arange(-pad, 256 + pad) + 0.5
+    columns = np.rint(((((x * 256 + idx) / span * 360 + 180) % 360) - 230.005) * 100).astype(int)
+    rows = np.rint((54.995 - np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * (y * 256 + idx) / span))))) * 100).astype(int)
+    image = np.asarray(frame.image)
     factor = 2.0 ** frame.exponent
     decimals = 10.0 ** (-frame.decimal)
-    for yy, row in enumerate(rows):
-        if not 0 <= row < DIM[1]:
-            continue
-        for xx, col in enumerate(columns):
-            if not 0 <= col < DIM[0]:
-                continue
-            rate = (image[col, row]*factor + frame.ref)*decimals
-            if rate < 0:
-                continue
-            seen += 1
-            if rate > 0:
-                wet = True
-                color = 1 + sum(rate >= threshold for threshold in THRESHOLDS)
-                offset = (yy*256+xx)*4
-                rgba[offset:offset+4] = RGBA[color]
-    out = io.BytesIO()
-    Image.frombytes('RGBA', (256, 256), bytes(rgba)).save(out, format='PNG')
-    coverage = 'none' if not seen else ('full' if seen == 256**2 else 'partial')
-    return Tile(out.getvalue(), coverage, wet)
+    col_ok = (columns >= 0) & (columns < DIM[0])
+    row_ok = (rows >= 0) & (rows < DIM[1])
+    raw = image[np.clip(rows, 0, DIM[1] - 1)][:, np.clip(columns, 0, DIM[0] - 1)].astype(np.float64)
+    rate = (raw * factor + frame.ref) * decimals
+    inside = row_ok[:, None] & col_ok[None, :]
+    valid = inside & (rate >= 0)
+    wet_mask = valid & (rate > 0)
+    colour_index = 1 + sum((rate >= t).astype(int) for t in THRESHOLDS)
+    palette = np.asarray([list(c) for c in RGBA], dtype=np.float32)
+    src = np.zeros(rate.shape + (4,), dtype=np.float32)
+    src[wet_mask] = palette[np.clip(colour_index, 0, len(RGBA) - 1)[wet_mask]]
+    a = src[..., 3] / 255.0
+    prem = src[..., :3] * a[..., None]
+    sigma = 1.0 + 0.8 * max(0, z - 6)
+    a_b = _precip_blur(a, sigma)
+    prem_b = np.stack([_precip_blur(prem[..., c], sigma) for c in range(3)], axis=-1)
+    safe = a_b > 1e-3
+    colour = np.where(safe[..., None], prem_b / np.maximum(a_b, 1e-3)[..., None], 0.0)
+    out = np.zeros(rate.shape + (4,), dtype=np.uint8)
+    out[..., :3] = np.clip(np.rint(colour), 0, 255).astype(np.uint8)
+    out[..., 3] = np.clip(np.rint(a_b * 255.0), 0, 255).astype(np.uint8)
+    out[out[..., 3] == 0] = 0
+    out = out[pad:pad + 256, pad:pad + 256]
+    buf = io.BytesIO()
+    Image.fromarray(out, 'RGBA').save(buf, format='PNG')
+    seen = int(valid[pad:pad + 256, pad:pad + 256].sum())
+    wet = bool(wet_mask[pad:pad + 256, pad:pad + 256].any())
+    coverage = 'none' if not seen else ('full' if seen == 256 ** 2 else 'partial')
+    return Tile(buf.getvalue(), coverage, wet)
+
 
 class PrecipCache:
     def __init__(self):

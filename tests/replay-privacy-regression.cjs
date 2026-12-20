@@ -35,3 +35,16 @@ assert.ok(h.refreshes()>0);
 frame(time+2500,eligible,ordinary);
 assert.deepEqual(ids(time+2500),['bbb002'],'contradictory ordinary duplicate does not reintroduce a recently protected identity');
 console.log('PASS actual Replay recorder: restricted categories excluded, past observations and active selection revoked immediately, ordinary private tracks preserved');
+
+// v31: relay notices for padded/long PRIVATE labels carry flight "PRIVATE" and revoke Replay.
+{
+  const t = time + 5000;
+  frame(t, eligible, ordinary);
+  h.setup('aaa001', t);
+  const notice = { hex: 'AAA001', flight: 'PRIVATE', dbFlags: 8 };
+  h.recordLiveReplay({ ac: [notice] }, t + 400, 'padded PRIVATE notice');
+  assert.deepEqual(ids(t, t + 400), ['bbb002'], 'padded PRIVATE notice must purge Replay frames');
+  assert.ok(!h.picked(), 'padded PRIVATE notice must clear the Replay selection');
+  assert.equal(h.replayHistory.trail('aaa001', t, t + 400).length, 0);
+}
+console.log('PASS v31 padded PRIVATE relay notice revokes Replay frames and selection');

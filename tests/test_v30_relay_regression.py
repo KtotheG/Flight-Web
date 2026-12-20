@@ -63,6 +63,18 @@ class V30RelayTests(TestCase):
     def test_duplicate_restriction_across_legs_is_listed_once(self):
         result = self.relay(207, untimed({"hex": "AAA001", "dbFlags": 8}), untimed({"hex": "aaa001", "dbFlags": 8}))
         self.assertEqual(len(json.loads(result[2])["ac"]), 1)
+        # v31: padded/long PRIVATE labels keep a bounded restriction signal, in both provider orders.
+        padded = "PRIVATE" + " " * 26
+        longer = "  PRIVATE" + " " * 40
+        for dist, first, second in ((208, untimed({"hex": "AAA001", "flight": padded}, {"hex": "AAA001", "dbFlags": 8}), lambda: _Response(b"", 204)),
+                                    (209, lambda: _Response(b"", 204), untimed({"hex": "AAA001", "flight": longer}, {"hex": "aaa001", "dbFlags": 8}))):
+            with self.subTest(dist=dist):
+                result = self.relay(dist, first, second)
+                rows = json.loads(result[2])["ac"]
+                self.assertEqual(len(rows), 1, rows)
+                self.assertEqual(rows[0].get("flight"), "PRIVATE", rows)
+                self.assertLessEqual(len(rows[0]["flight"]), 32)
+                self.assertNotIn("lat", rows[0])
 
     def test_backup_quota_keeps_primary_restriction_and_retry_after(self):
         quota = HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"}, None)

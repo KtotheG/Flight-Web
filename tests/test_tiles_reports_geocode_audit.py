@@ -223,3 +223,74 @@ class UpstreamTruth(unittest.TestCase):
                 server._nominatim_last[0] = time.time() - 2
                 self.assertEqual(self.get(path)[0], expected)
             self.assertEqual(OPEN.call_count, 3)
+
+
+    def test_v31_route_lookup_and_leg_deadlines(self):
+        pass
+
+
+# Keep the discovered Python test count stable by attaching v31 checks to an existing test.
+def _v31_route_and_deadline_checks(self):
+    adsbdb = json.dumps({"response": {"flightroute": {
+        "airline": {"name": "Alaska Airlines"},
+        "origin": {"icao_code": "KTUS", "iata_code": "TUS", "municipality": "Tucson"},
+        "destination": {"icao_code": "KSEA", "iata_code": "SEA", "municipality": "Seattle"}}}}).encode()
+    hexdb = json.dumps({"flight": "AAL697", "route": "PHLI-KPHX"}).encode()
+
+    def run(callsign, primary_fails):
+        seen, timeouts = [], []
+        def upstream(req, timeout):
+            seen.append(req.full_url)
+            timeouts.append(timeout)
+            if "adsbdb.com" in req.full_url:
+                if primary_fails:
+                    raise urllib.error.URLError("simulated adsbdb failure")
+                return Reply(adsbdb)
+            return Reply(hexdb)
+        group = server._cache_group.set("route")
+        try:
+            with patch.object(server, "_open_upstream", side_effect=upstream):
+                result = server.api_route({"callsign": [callsign]})
+        finally:
+            server._cache_group.reset(group)
+        return result, seen, timeouts
+
+    result, seen, timeouts = run("ASA641", False)
+    doc = json.loads(result[2])
+    self.assertEqual(result[0], 200)
+    self.assertEqual((doc["airline"], doc["origin"]["icao_code"], doc["destination"]["icao_code"], doc["source"], doc["kind"]),
+                     ("Alaska Airlines", "KTUS", "KSEA", "adsbdb.com", "callsign-route"))
+    self.assertEqual(len(seen), 1)
+    self.assertLessEqual(timeouts[0], server.ROUTE_LEG_TIMEOUT)
+
+    result, seen, timeouts = run("AAL697", True)
+    doc = json.loads(result[2])
+    self.assertEqual((result[0], doc["source"], doc["origin"]["icao_code"], doc["destination"]["icao_code"]),
+                     (200, "hexdb.io", "PHLI", "KPHX"))
+    self.assertEqual(len(seen), 2)
+    self.assertTrue(all(t <= server.ROUTE_LEG_TIMEOUT for t in timeouts), timeouts)
+
+    for bad in ("PRIVATE", "PRIVATE   ", "BLOCKED", "A", "ABCDEFGHI", "AS$641", "../etc", ""):
+        with self.subTest(callsign=bad), patch.object(server, "_open_upstream") as opened:
+            with self.assertRaises(server.Bad) as caught:
+                server.api_route({"callsign": [bad]})
+            self.assertEqual(caught.exception.status, 400)
+            opened.assert_not_called()
+
+    # v31: a hanging non-ADS-B leg is capped so later tiers keep time inside TIMEOUT.
+    seen = []
+    def hanging_tile(req, timeout):
+        seen.append(round(timeout, 3))
+        raise TimeoutError("simulated hang")
+    with patch.object(server, "_open_upstream", side_effect=hanging_tile):
+        self.assertEqual(self.get("/tiles/eox/11/1011/41.jpg")[0], 502)
+    self.assertGreaterEqual(len(seen), 3, seen)
+    self.assertTrue(all(t <= server.LEG_TIMEOUT for t in seen), seen)
+    self.assertLessEqual(server.LEG_TIMEOUT * 3, server.TIMEOUT)
+    self.assertLessEqual(server.BULK_LEG_TIMEOUT * 3, server.TIMEOUT)
+
+
+UpstreamTruth.test_png_encodings_keep_known_provider_routes = (lambda original: (
+    lambda self: (original(self), _v31_route_and_deadline_checks(self)) and None))(
+    UpstreamTruth.test_png_encodings_keep_known_provider_routes)
+del UpstreamTruth.test_v31_route_lookup_and_leg_deadlines

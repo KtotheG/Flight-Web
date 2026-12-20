@@ -57,7 +57,11 @@ USER_AGENT = "Flight-Web/1.0 (personal Airspace Personal PWA; github.com/KtotheG
 TIMEOUT = 20
 # Leave transport headroom inside the browser's 15-second body deadline.
 ADSB_TOTAL_TIMEOUT = 13
-ADSB_PRIMARY_TIMEOUT = 7
+ADSB_PRIMARY_TIMEOUT = 4
+ADSB_SECONDARY_TIMEOUT = 4
+# v31: per-leg caps so a hanging source fails over quickly to the next free source.
+LEG_TIMEOUT = 4
+BULK_LEG_TIMEOUT = 5
 MAX_BYTES = 4 * 1024 * 1024
 KiB = 1024
 BODY_CAP = {"aircraft": 4 * 1024 * KiB, "metar": 2 * 1024 * KiB,
@@ -92,6 +96,24 @@ class BodyBudget:
 
 _body_budget = BodyBudget(ACTIVE_BODY_LIMIT)
 
+
+
+def _leg_deadline(seconds):
+    """Context manager capping one fallback leg without extending the outer deadline."""
+    from contextlib import contextmanager
+    @contextmanager
+    def cap():
+        now = time.monotonic()
+        outer = _request_deadline.get()
+        deadline = now + seconds
+        if outer is not None:
+            deadline = min(deadline, outer)
+        token = _request_deadline.set(deadline)
+        try:
+            yield
+        finally:
+            _request_deadline.reset(token)
+    return cap()
 
 def _remaining(default):
     deadline = _request_deadline.get()
@@ -153,7 +175,7 @@ MiB = 1024 * 1024
 CACHE_BUDGET = {"aircraft": 4 * MiB, "metar": 4 * MiB, "weather": 4 * MiB,
                 "weather-report": 2 * MiB, "rainviewer": MiB, "geocode": MiB,
                 "eox": 12 * MiB, "lights": 8 * MiB, "sectional": 12 * MiB,
-                "rain": 8 * MiB}
+                "rain": 8 * MiB, "route": MiB}
 CACHE_ENTRY_LIMIT = 512
 _cache_group = ContextVar("cache_group", default=None)
 _cache = {group: OrderedDict() for group in CACHE_BUDGET}
@@ -357,22 +379,44 @@ def _privacy_notices(body):
         doc = _adsb_schema(body)
     except (ValueError, RecursionError, UnicodeDecodeError):
         return notices
-    seen = set()
+    seen = {}
     for row in doc["ac"]:
         if not _privacy_restricted(row):
             continue
         key = row["hex"].lower()
+        # v31: keep a bounded restriction signal even when the original label
+        # is padded or longer than 32 characters, and merge later duplicates.
+        notice = {"hex": row["hex"]}
+        flags = row.get("dbFlags")
+        if type(flags) is int:
+            notice["dbFlags"] = flags
+        kind = row.get("type")
+        if isinstance(kind, str):
+            kind = kind.strip()
+            if kind and len(kind) <= 32:
+                notice["type"] = kind
+        label = row.get("flight")
+        if isinstance(label, str):
+            label = label.strip()
+            if label and _PRIVACY_LABEL.search(label):
+                notice["flight"] = "PRIVATE"
+            elif label and len(label) <= 32:
+                notice["flight"] = label
+        if not any(field in notice for field in ("dbFlags", "type", "flight")) and not row["hex"].startswith("~"):
+            notice["flight"] = "PRIVATE"
         if key in seen:
+            prior = seen[key]
+            for field in ("dbFlags", "type", "flight"):
+                if field in notice and field not in prior:
+                    prior[field] = notice[field]
+            if notice.get("flight") == "PRIVATE":
+                prior["flight"] = "PRIVATE"
             continue
-        seen.add(key)
         if len(notices) >= 512:
             notices.overflow = True
+            seen[key] = notice
             continue
-        notice = {"hex": row["hex"]}
-        for field in ("dbFlags", "type", "flight"):
-            value = row.get(field)
-            if type(value) is int or (isinstance(value, str) and len(value) <= 32):
-                notice[field] = value
+        seen[key] = notice
         notices.append(notice)
     return notices
 
@@ -583,12 +627,18 @@ def api_adsb(p):
             notices = getattr(e, "privacy_notices", None) or notices
         finally:
             _request_deadline.reset(leg_token)
+        remaining = total_deadline - time.monotonic()
+        secondary_deadline = min(time.monotonic() + ADSB_SECONDARY_TIMEOUT,
+                                 time.monotonic() + max(0.2, remaining * ADSB_SECONDARY_TIMEOUT / (ADSB_SECONDARY_TIMEOUT + 5)))
+        secondary_token = _request_deadline.set(min(secondary_deadline, total_deadline))
         try:
             backup = fetch("https://api.airplanes.live/v2/point/%.4f/%.4f/%d" % (lat, lon, dist),
                            ttl=3, honor_quota=True)
             if backup[0] == 204:
                 raise Bad("upstream unavailable", 502, "bodyless aircraft response")
         except Bad as backup_error:
+            _request_deadline.reset(secondary_token)
+            secondary_token = None
             # v31: tertiary free ADS-B source (adsb.fi) before reporting aircraft unavailable.
             notices = _merge_privacy_notices(notices, getattr(backup_error, "privacy_notices", None) or [])
             try:
@@ -620,6 +670,8 @@ def api_adsb(p):
                     # the browser revokes privacy-restricted identities.
                     return (200, "application/json", body, source)
             raise
+        if secondary_token is not None:
+            _request_deadline.reset(secondary_token)
         return (*_with_privacy_notices(backup, notices), "airplanes.live")
     finally:
         _cache_group.reset(group_token)
@@ -639,7 +691,8 @@ def api_metar(p):
         raise Bad("bbox out of range")
     url = "https://aviationweather.gov/api/data/metar?bbox=%.3f,%.3f,%.3f,%.3f&format=json" % (s, w, n, e)
     try:
-        primary = fetch(url, ttl=120)
+        with _leg_deadline(LEG_TIMEOUT):
+            primary = fetch(url, ttl=120)
         if primary[0] in (200, 204):
             return primary
     except Bad as exc:
@@ -833,7 +886,8 @@ def _iso_epoch(text):
 
 def _metar_from_csv(s, w, n, e):
     import csv, io
-    status, _, body = fetch(_METAR_CSV, ttl=120, max_bytes=2 * 1024 * KiB)
+    with _leg_deadline(LEG_TIMEOUT):
+        status, _, body = fetch(_METAR_CSV, ttl=120, max_bytes=2 * 1024 * KiB)
     if status != 200:
         raise Bad("upstream unavailable", 502, "metar cache unavailable")
     rows, reader = [], csv.reader(io.StringIO(body.decode("utf-8", "replace")))
@@ -870,7 +924,8 @@ def _metar_from_iem(s, w, n, e):
     rows, reached = [], False
     for network in _iem_networks(s, w, n, e):
         try:
-            status, _, body = fetch(_IEM_CURRENTS % network, ttl=300, max_bytes=2 * 1024 * KiB)
+            with _leg_deadline(LEG_TIMEOUT):
+                status, _, body = fetch(_IEM_CURRENTS % network, ttl=300, max_bytes=2 * 1024 * KiB)
             data = json.loads(body).get("data", []) if status == 200 else None
         except (Bad, ValueError, AttributeError):
             data = None
@@ -906,7 +961,8 @@ def api_report(p):
         # v31: primary aviationweather.gov -> secondary NOAA tgftp raw text ->
         # tertiary Iowa Environmental Mesonet (METAR only) before "unavailable".
         try:
-            primary = fetch("https://aviationweather.gov/api/data/%s?ids=%s&format=json" % (kind, ids), ttl=120)
+            with _leg_deadline(LEG_TIMEOUT):
+                primary = fetch("https://aviationweather.gov/api/data/%s?ids=%s&format=json" % (kind, ids), ttl=120)
             if primary[0] == 200 and primary[2].strip() not in (b"", b"[]"):
                 return primary
         except Bad as exc:
@@ -915,7 +971,8 @@ def api_report(p):
         station = ids.split(",")[0].strip().upper()
         folder = "metar" if kind == "metar" else "taf"
         try:
-            status, _, body = fetch("https://tgftp.nws.noaa.gov/data/observations/metar/stations/%s.TXT" % station
+            with _leg_deadline(LEG_TIMEOUT):
+                status, _, body = fetch("https://tgftp.nws.noaa.gov/data/observations/metar/stations/%s.TXT" % station
                                     if kind == "metar" else
                                     "https://tgftp.nws.noaa.gov/data/forecasts/taf/stations/%s.TXT" % station, ttl=120)
             lines = body.decode("utf-8", "replace").strip().splitlines()
@@ -928,7 +985,8 @@ def api_report(p):
             q = urllib.parse.urlencode({"station": station[1:] if station.startswith("K") and len(station) == 4 else station,
                                         "data": "metar", "hours": "3", "tz": "UTC", "format": "onlycomma",
                                         "latlon": "no", "missing": "M", "trace": "T", "direct": "no"})
-            status, _, body = fetch("https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?" + q, ttl=300)
+            with _leg_deadline(LEG_TIMEOUT):
+                status, _, body = fetch("https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?" + q, ttl=300)
             rows = [ln for ln in body.decode("utf-8", "replace").splitlines()[1:] if ln.strip()]
             if rows:
                 return (200, "text/plain; charset=utf-8", rows[-1].split(",", 2)[-1].strip().encode("utf-8"))
@@ -1046,7 +1104,8 @@ PRECIP = precip.PrecipCache()
 def _read_cloud(path, limit):
     # v31: "g18:" prefix selects the free NOAA GOES-18 bucket (secondary cloud source).
     url = (cloud.BUCKET18 + path[4:]) if path.startswith("g18:") else (cloud.BUCKET + path)
-    status, _, data = fetch(url, max_bytes=limit)
+    with _leg_deadline(BULK_LEG_TIMEOUT):
+        status, _, data = fetch(url, max_bytes=limit)
     if status != 200:
         raise OSError("NOAA cloud data unavailable")
     return data
@@ -1084,7 +1143,8 @@ def _mrms_sources(now=None):
     for day_offset in (0, -86400):
         day = time.strftime("%Y%m%d", time.gmtime(now + day_offset))
         try:
-            status, _, body = fetch("https://noaa-mrms-pds.s3.amazonaws.com/?list-type=2&prefix=CONUS/PrecipRate_00.00/%s/&max-keys=1000" % day,
+            with _leg_deadline(LEG_TIMEOUT):
+                status, _, body = fetch("https://noaa-mrms-pds.s3.amazonaws.com/?list-type=2&prefix=CONUS/PrecipRate_00.00/%s/&max-keys=1000" % day,
                                     ttl=60, max_bytes=512 * KiB)
         except Bad:
             continue
@@ -1097,7 +1157,8 @@ def _mrms_sources(now=None):
         day = time.strftime("%Y/%m/%d", time.gmtime(now + day_offset))
         base = "https://mtarchive.geol.iastate.edu/%s/mrms/ncep/PrecipRate/" % day
         try:
-            status, _, body = fetch(base, ttl=60, max_bytes=1024 * KiB)
+            with _leg_deadline(LEG_TIMEOUT):
+                status, _, body = fetch(base, ttl=60, max_bytes=1024 * KiB)
         except Bad:
             continue
         names = sorted(set(re.findall(r'href="(PrecipRate_00\.00_\d{8}-\d{6}\.grib2\.gz)"',
@@ -1118,7 +1179,8 @@ def api_observed_precip(p):
         # Fallbacks are only listed when the primary fails.
         for url in _lazy_mrms_sources(errors):
             try:
-                status, _, data = fetch(url, max_bytes=precip.MAX_COMPRESSED)
+                with _leg_deadline(BULK_LEG_TIMEOUT):
+                    status, _, data = fetch(url, max_bytes=precip.MAX_COMPRESSED)
                 if status == 200 and data:
                     return data
                 errors.append(status)
@@ -1130,6 +1192,87 @@ def api_observed_precip(p):
         return 503, "application/json", b'{"error":"precipitation unavailable"}'
     return 200, "application/json", json.dumps({"frame": frame.stamp}).encode()
 
+# v31: on-demand airline & callsign-route lookup (free, no key).
+# Primary adsbdb.com -> secondary hexdb.io. Callsign routes are crowdsourced
+# scheduled routes, not live FAA-filed IFR/VFR flight plans.
+ROUTE_LEG_TIMEOUT = 3.5
+ROUTE_TTL = 1800
+_ROUTE_CALLSIGN = re.compile(r"[A-Z0-9]{3,8}")
+_ROUTE_AIRPORT = re.compile(r"[A-Z0-9]{3,4}")
+
+
+def _route_label_restricted(callsign):
+    return bool(_PRIVACY_LABEL.search(callsign))
+
+
+def _route_airport(ap):
+    if not isinstance(ap, dict):
+        return None
+    out = {}
+    for key in ("icao_code", "iata_code", "municipality", "name"):
+        value = ap.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip()[:80]
+    return out or None
+
+
+def _route_from_adsbdb(callsign):
+    with _leg_deadline(ROUTE_LEG_TIMEOUT):
+        status, _, body = fetch("https://api.adsbdb.com/v0/callsign/" + callsign, ttl=ROUTE_TTL, max_bytes=256 * KiB)
+    if status != 200:
+        return None
+    route = (json.loads(body.decode("utf-8", "replace")).get("response") or {}).get("flightroute")
+    if not isinstance(route, dict):
+        return None
+    origin, dest = _route_airport(route.get("origin")), _route_airport(route.get("destination"))
+    if not origin or not dest:
+        return None
+    airline = route.get("airline")
+    name = airline.get("name") if isinstance(airline, dict) else None
+    return {"airline": name.strip()[:80] if isinstance(name, str) and name.strip() else None,
+            "origin": origin, "destination": dest, "source": "adsbdb.com", "kind": "callsign-route"}
+
+
+def _route_from_hexdb(callsign):
+    with _leg_deadline(ROUTE_LEG_TIMEOUT):
+        status, _, body = fetch("https://hexdb.io/api/v1/route/icao/" + callsign, ttl=ROUTE_TTL, max_bytes=64 * KiB)
+    if status != 200:
+        return None
+    route = json.loads(body.decode("utf-8", "replace")).get("route")
+    if not isinstance(route, str):
+        return None
+    parts = [x.strip().upper() for x in route.split("-")]
+    if len(parts) < 2 or not all(_ROUTE_AIRPORT.fullmatch(x) for x in (parts[0], parts[-1])):
+        return None
+    return {"airline": None, "origin": {"icao_code": parts[0]}, "destination": {"icao_code": parts[-1]},
+            "source": "hexdb.io", "kind": "callsign-route"}
+
+
+def api_route(p):
+    _only(p, {"callsign"})
+    raw = (p.get("callsign") or [""])[0].strip().upper()
+    if not _ROUTE_CALLSIGN.fullmatch(raw) or _route_label_restricted(raw):
+        raise Bad("invalid or restricted callsign", 400, "invalid or restricted callsign")
+    reached = False
+    for source in (_route_from_adsbdb, _route_from_hexdb):
+        try:
+            found = source(raw)
+            reached = True
+        except Bad as exc:
+            # Both providers answer an unknown callsign with HTTP 404.
+            if "HTTP 404" in str(getattr(exc, "detail", "") or "") or "HTTP 404" in " ".join(map(str, exc.args)):
+                reached = True
+            continue
+        except Exception:
+            continue
+        if found:
+            found["callsign"] = raw
+            return 200, "application/json", json.dumps(found, separators=(",", ":")).encode()
+    if reached:
+        return 404, "application/json", b'{"error":"route unknown"}'
+    raise Bad("route unavailable", 502, "all route sources unavailable")
+
+
 API_ROUTES = {
     "/api/observed-precip": api_observed_precip,
     "/api/observed-cloud": api_observed_cloud,
@@ -1140,6 +1283,7 @@ API_ROUTES = {
     "/api/weather-report": api_report,
     "/api/rainviewer": api_rainviewer,
     "/api/geocode": api_geocode,
+    "/api/route": api_route,
 }
 
 # ---------------------------------------------------------------- tiles
@@ -1178,7 +1322,8 @@ def _tile_payload(status, _ctype, body):
 def _tile_cascade(chain, ttl):
     """v31: primary -> secondary -> tertiary free tile sources before reporting a tile unavailable."""
     def fetch_one(url):
-        return _fetch_validated(url, _tile_payload, ttl=ttl)
+        with _leg_deadline(LEG_TIMEOUT):
+            return _fetch_validated(url, _tile_payload, ttl=ttl)
     result, name, tier = tile_sources.cascade(chain, fetch_one)
     return result
 
