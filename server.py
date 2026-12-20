@@ -66,10 +66,11 @@ _inflight_lock = threading.Lock()
 
 
 class Bad(Exception):
-    def __init__(self, message, status=400, detail=None):
+    def __init__(self, message, status=400, detail=None, retry_after=None):
         super().__init__(message)
         self.status = status
         self.detail = detail or message
+        self.retry_after = retry_after
 
 
 def _log(detail):
@@ -154,7 +155,7 @@ def _release():
         _inflight -= 1
 
 
-def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES):
+def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=False):
     """GET (or POST if data) with a small in-memory TTL cache. Returns (status, ctype, body)."""
     key = url if data is None else url + "|" + data.decode("utf-8", "replace")
     now = time.time()
@@ -176,6 +177,11 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES):
                 raise Bad("upstream unavailable", 502, "upstream response too large")
             result = (resp.status, resp.headers.get("Content-Type", "application/octet-stream"), body)
     except urllib.error.HTTPError as e:
+        if e.code == 429 and honor_quota:
+            retry = (e.headers.get("Retry-After", "") if e.headers else "").strip()
+            if not re.fullmatch(r"(?:[0-9]{1,9}|[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT)", retry):
+                retry = "60"
+            raise Bad("too many requests", 429, "aircraft provider quota", retry) from None
         if e.code == 204:
             result = (204, "application/json", b"")
         else:
@@ -204,11 +210,11 @@ def api_adsb(p):
         raise Bad("dist out of range")
     primary = "https://api.adsb.lol/v2/lat/%.4f/lon/%.4f/dist/%d" % (lat, lon, dist)
     try:
-        return fetch(primary, ttl=3)
+        return fetch(primary, ttl=3, honor_quota=True)
     except Bad as e:
         if e.status != 502:
             raise
-    return fetch("https://api.airplanes.live/v2/point/%.4f/%.4f/%d" % (lat, lon, dist), ttl=3)
+    return fetch("https://api.airplanes.live/v2/point/%.4f/%.4f/%d" % (lat, lon, dist), ttl=3, honor_quota=True)
 
 
 def api_metar(p):
@@ -426,19 +432,21 @@ class Handler(SimpleHTTPRequestHandler):
             return
         super().log_message(fmt, *args)
 
-    def _send(self, status, ctype, body, cache="no-store"):
+    def _send(self, status, ctype, body, cache="no-store", retry_after=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
         self.send_header("Access-Control-Allow-Origin", "*")
+        if retry_after is not None:
+            self.send_header("Retry-After", retry_after)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _public(self, status):
+    def _public(self, status, retry_after=None):
         msg = {429: "too many requests", 502: "upstream unavailable"}.get(status, "internal error")
-        self._send(status, "application/json", json.dumps({"error": msg}).encode())
+        self._send(status, "application/json", json.dumps({"error": msg}).encode(), retry_after=retry_after)
 
     def _fail(self, e):
         # 400/404 text is a short message we wrote. Everything else stays generic.
@@ -446,7 +454,7 @@ class Handler(SimpleHTTPRequestHandler):
         if e.status in (400, 404) and "\n" not in msg and len(msg) <= 160:
             return self._send(e.status, "application/json", json.dumps({"error": msg}).encode())
         _log("%s %s" % (e.status, getattr(e, "detail", msg)))
-        self._public(e.status if e.status in (429, 500, 502) else 500)
+        self._public(e.status if e.status in (429, 500, 502) else 500, e.retry_after)
 
     def do_HEAD(self):
         self.do_GET()

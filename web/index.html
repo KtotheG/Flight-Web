@@ -10,10 +10,11 @@
 <meta name="apple-mobile-web-app-title" content="Airspace">
 <meta name="theme-color" content="#04101a">
 <meta name="format-detection" content="telephone=no">
-<link rel="manifest" href="manifest.json">
+<meta name="flight-web-release" content="12">
+<link rel="manifest" href="manifest.json?v=12">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css?v=10">
+<link rel="stylesheet" href="app.css?v=12">
 </head>
 <body>
 <div id="app">
@@ -33,6 +34,7 @@
 
   <button id="follow-chip" class="chip hidden" type="button"></button>
   <div id="banner" class="banner hidden"></div>
+  <div id="map-coverage" class="status-pill hidden"></div>
   <div id="demo-badge" class="status-pill demo hidden">DEMO SIMULATION</div>
 
   <div id="sheet">
@@ -163,7 +165,7 @@
     </div>
   </section>
 </div>
-<script src="config.js?v=9"></script>
-<script src="app.js?v=10"></script>
+<script src="config.js?v=12"></script>
+<script src="app.js?v=12"></script>
 </body>
 </html>

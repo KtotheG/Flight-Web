@@ -58,7 +58,7 @@ vm.runInNewContext(source.slice(0,split) + `
     viewKey, fetchWxGrid, fetchMetars, setRange, enableMapWeather:()=>{S.layers=31;},
     state:()=>({view:{...view}, followHex, freeMap, range:S.range, pollTimer, selected, track:aircraft[followHex], count:order.length,
       home:{...home()}, chip: $('follow-chip').classList.contains('hidden') ? null : $('follow-chip').textContent,
-      tileCount:Object.keys(tiles).length, feedOk, banner, wxCount:wxGrid ? wxGrid.length : 0, wxTemp:wxGrid?.[0]?.temp, metarIds:(metars||[]).map(m=>m.icaoId).join(','), trafficIds:order.join(',')})
+      coverage:lastAircraftCoverage, sourceLag:lastSourceLagMs, tileCount:Object.keys(tiles).length, feedOk, banner, wxCount:wxGrid ? wxGrid.length : 0, wxTemp:wxGrid?.[0]?.temp, metarIds:(metars||[]).map(m=>m.icaoId).join(','), trafficIds:order.join(',')})
   };
   view.lat=32; view.lon=-111; layout();
 })();`,sandbox);
@@ -87,6 +87,7 @@ function reply(req,list) {
   return ac.length;
 }
 function lastRequest(){return requests[requests.length-1];}
+function latestTraffic(){return requests.findLast(req=>kind(req)==='/api/adsb');}
 function queryLat(req){return trafficQuery(req).lat;}
 function assertCenter(a,b,msg) {
   assert.ok(distanceNm(a,b)<0.01,msg+' '+JSON.stringify(a)+' vs '+JSON.stringify(b));
@@ -96,12 +97,12 @@ function scheduledPoll(){const id=state().pollTimer, task=timeouts.get(id);asser
 function find(){elem('find-text').value='TEST123';event('find-form','submit');}
 function stop(control='follow-chip'){event(control,'click');}
 function home(control='follow-chip'){event(control,'click');}
-async function pollReply(list) {scheduledPoll();const req=lastRequest();const n=reply(req,list);await flush();return {req,n};}
+async function pollReply(list) {scheduledPoll();const req=latestTraffic();const n=reply(req,list);await flush();return {req,n};}
 async function exerciseStop(control, stale, homeControl) {
   assert.equal(state().followHex,'abc123');
   if (stale) {api.ingest([],'mock',now);tick(0);assert.match(state().chip,/STALE/);}
   else assert.doesNotMatch(state().chip,/STALE/);
-  api.poll();const pending=lastRequest();
+  api.poll();const pending=latestTraffic();
   const before=state().view, savedHome=state().home, writes=settingsWrites.length;
   assert.equal(replyAfterStop(),1,'late reply must be in the old provider window');
   await flush();tick(1000);
@@ -156,7 +157,10 @@ async function exerciseSecondPan() {
   runDue(200); // a Home transition may have a queued area refresh
   intervals.get(60000)(); // prime the real interval-driven caches at Home
   const initialized=routesSince(ready);
-  weatherReply(initialized,70,'KOLD');await flush();
+  assert.equal(kind(requests[ready]),'/api/adsb','ADS-B starts before optional weather');
+  weatherReply(initialized,70,'KOLD');
+  if (initialized['/api/adsb']) reply(initialized['/api/adsb'],[]);
+  await flush();
   assert.equal(state().wxTemp,70);
   assert.equal(state().metarIds,'KOLD');
   const baseKey=api.viewKey();
@@ -171,10 +175,12 @@ async function exerciseSecondPan() {
   const b=state().view;
   assert.equal(api.viewKey(),baseKey,'both pans stay within one old coarse weather cache key');
   assert.ok(distanceNm(a,b)>1.8,'second settled center leaves the first METAR coverage');
+  const previousCoverage=state().coverage;
   if(first['/api/adsb']) assert.equal(reply(first['/api/adsb'],[ac(a.lat,'f00bad')]),1);
   weatherReply(first,99,'KBAD');
   await flush();
   const ignoredOldTraffic=!state().trafficIds.includes('f00bad');
+  assert.equal(state().coverage,previousCoverage,'obsolete reply must not overwrite accepted query coverage');
   const ignoredOldWeather=state().wxTemp!==99&&state().metarIds!=='KBAD';
   runDue(199);const earlySecond=requests.length-n;
   runDue(1);const second=routesSince(n),secondCount=requests.length-n;
@@ -183,6 +189,8 @@ async function exerciseSecondPan() {
     {first:expected,second:expected,ignoredOldTraffic:true,ignoredOldWeather:true},
     'each settled pan must request all enabled feeds and reject the previous center');
   assert.deepEqual([earlyFirst,earlySecond,firstCount,secondCount],[0,0,3,3],'one request per route only after settle debounce');
+  assert.equal(Object.keys(first)[0],'/api/adsb','first settled request is for ADS-B');
+  assert.equal(Object.keys(second)[0],'/api/adsb','second settled request is for ADS-B');
   for(const r of expected) {
     assert.ok(distanceNm(routeCenter(first[r]),a)<0.06,'first settled center: '+r);
     assert.ok(distanceNm(routeCenter(second[r]),b)<0.06,'second settled center: '+r);
@@ -377,6 +385,43 @@ async function exerciseFollowDuringPan() {
   home('btn-home');
 }
 
+async function exerciseLatencyAndQuota() {
+  now=1797726000000;
+  const count=()=>requests.filter(r=>kind(r)==='/api/adsb').length;
+  const start=count();
+  api.poll();
+  const original=latestTraffic();
+  assert.equal(count(),start+1);
+  // Resume repeats the same outbound query while its 5.6 s response is pending.
+  runDue(1500);docEvents.get('visibilitychange')();runDue(0);
+  assert.equal(count(),start+1,'same-area resume must attach to the existing request');
+  runDue(4100);
+  runDue(33400);
+  docEvents.get('visibilitychange')();runDue(0);
+  assert.equal(count(),start+1,'a 39-second deferred request must not duplicate on resume');
+  original.resolve({ok:true,status:200,json:async()=>({now:now-39000,ac:[ac(32)]})});
+  await flush();
+  assert.equal(state().sourceLag,39000,'quoted provider age must not reset at receipt');
+  const coverage=state().coverage, q=trafficQuery(original);
+  assert.equal(coverage.lat,q.lat);assert.equal(coverage.lon,q.lon);
+  assert.equal(coverage.radius,q.radius);assert.equal(coverage.receivedAt,now);
+  runDue(4999);assert.equal(count(),start+1,'completion-based cadence stays at 5 seconds');
+  runDue(1);assert.equal(count(),start+2);
+  const throttled=latestTraffic();
+  throttled.resolve({ok:false,status:429,headers:{get:k=>k==='Retry-After'?'60':null}});
+  await flush();
+  assert.equal(state().coverage,coverage,'failed reply cannot update coverage');
+  const weatherStart=requests.length;
+  panBurst(40);runDue(200);
+  assert.deepEqual(requests.slice(weatherStart).map(kind).sort(),['/api/metar','/api/weather']);
+  docEvents.get('visibilitychange')();runDue(59799);
+  assert.equal(count(),start+2,'pan and resume must not bypass a quota delay');
+  runDue(1);assert.equal(count(),start+3);
+  latestTraffic().resolve({ok:true,status:200,json:async()=>({now:(now-900)/1000,ac:[]})});
+  await flush();
+  assert.equal(state().sourceLag,900,'fractional seconds form preserves actual age');
+}
+
 (async ()=>{
   api.ingest([ac(32.1),ac(32.2,'def456')],'mock',now);
   find(); tick(2000);
@@ -391,16 +436,16 @@ async function exerciseFollowDuringPan() {
   assert.equal(state().count,1,'other expired traffic must be evicted; only requested target retained');
   assert.equal(state().view.lat,32.9,'camera must not return home');
   const beforeDrag=state().view.lat;drag(100,100,40,80);assert.equal(state().view.lat,beforeDrag,'Follow drag must not unlock');
-  scheduledPoll();assert.ok(close(queryLat(lastRequest()),32.9),'query must stay near retained target');
-  assert.equal(reply(lastRequest(),[ac(32.91,'abc123',1000)]),1,'old sample must reach the app');
+  scheduledPoll();assert.ok(close(queryLat(latestTraffic()),32.9),'query must stay near retained target');
+  assert.equal(reply(latestTraffic(),[ac(32.91,'abc123',1000)]),1,'old sample must reach the app');
   await flush();tick(0);
   assert.equal(state().view.lat,32.9,'stale fix must not move target');
   // Failed request still retains camera and independent Stop affordance.
-  api.poll();lastRequest().reject(Error('offline'));await flush();tick(0);
+  api.poll();latestTraffic().reject(Error('offline'));await flush();tick(0);
   assert.equal(state().view.lat,32.9);assert.match(state().chip,/STALE/);
   assert.equal(state().track.missing,true);
   // Fresh same-ID return reacquires camera, and panel remains closed.
-  scheduledPoll();reply(lastRequest(),[ac(32.95)]);await flush();tick(1000);
+  scheduledPoll();reply(latestTraffic(),[ac(32.95)]);await flush();tick(1000);
   assert.ok(close(state().view.lat,32.95));assert.doesNotMatch(state().chip,/STALE/);assert.equal(state().selected,'');
   await exerciseStop('follow-chip',true,'btn-home');
   // Pollable, reachable airborne target; re-enter Follow independently for each control/state pair.
@@ -440,7 +485,7 @@ async function exerciseFollowDuringPan() {
   // Pan while not following; preserve view, search current area, Home returns saved center.
   drag(100,100,120,100);const center=state().view;assert.match(state().chip,/FREE MAP/);
   tick(6000);assert.equal(state().view.lat,center.lat);assert.equal(state().view.lon,center.lon);
-  scheduledPoll();assert.ok(close(queryLat(lastRequest()),center.lat));reply(lastRequest(),[]);await flush();
+  scheduledPoll();assert.ok(close(queryLat(latestTraffic()),center.lat));reply(latestTraffic(),[]);await flush();
   api.fetchWxGrid(); const wxURL = new URL(lastRequest().url,'http://example.test');
   assert.ok(close(+wxURL.searchParams.get('latitude').split(',')[17],center.lat));
   lastRequest().resolve({ok:true,status:200,json:()=>Promise.resolve([])}); await flush();
@@ -452,6 +497,7 @@ async function exerciseFollowDuringPan() {
   await exerciseHomeWeather();
   await exerciseFollowDuringPan();
   await exerciseTouchGestures();
+  await exerciseLatencyAndQuota();
   // Prune old tiles, retain recently used tile without creating another Image.
   for(let i=0;i<901;i++){now++;api.tile('old'+i);}
   now++;api.tile('newest');

@@ -54,6 +54,7 @@ button { cursor: pointer; }
 .follow-btn { display: block; width: 100%; margin: 0 0 8px; padding: 10px 12px; font-weight: 600; touch-action: manipulation; }
 #follow-chip { cursor: pointer; touch-action: manipulation; padding: 6px 10px; z-index: 25; border: 1px solid #ff2ed1; color: #ff2ed1; }
 .status-pill { position: absolute; z-index: 12; background: rgba(0,0,0,.8); color: #fff; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
+#map-coverage { top: calc(var(--sat) + var(--top) + 39px); left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - var(--sal) - var(--sar) - 24px); text-align: center; pointer-events: none; }
 .demo { color: #ffd166; border: 1px solid #a37b1d; }
 
 /* Side panels (landscape) */

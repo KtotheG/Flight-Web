@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 import unittest
+from unittest.mock import patch
+from email.message import Message
 import urllib.error
 import urllib.request
 
@@ -24,7 +26,7 @@ class ServerTests(unittest.TestCase):
         cls.calls = []
         cls.orig_fetch = server.fetch
 
-        def fake_fetch(url, ttl=0, data=None, headers=None, max_bytes=0):
+        def fake_fetch(url, ttl=0, data=None, headers=None, max_bytes=0, honor_quota=False):
             cls.calls.append(url)
             if "weather-maps.json" in url:
                 return 200, "application/json", b'{"host":"https://tilecache.rainviewer.com","radar":{"past":[]}}'
@@ -107,7 +109,7 @@ class ServerTests(unittest.TestCase):
         orig = server.fetch
         seen = []
 
-        def flaky(url, ttl=0, data=None, headers=None, max_bytes=0):
+        def flaky(url, ttl=0, data=None, headers=None, max_bytes=0, honor_quota=False):
             seen.append(url)
             if "adsb.lol" in url:
                 raise server.Bad("upstream unavailable", 502, "timeout")
@@ -128,6 +130,26 @@ class ServerTests(unittest.TestCase):
         status, _, body = self.get("/api/geocode?q=85701")
         self.assertEqual(status, 200)
         self.assertAlmostEqual(json.loads(body)["lat"], 32.22)
+
+    def test_adsb_provider_quota_surfaces_and_does_not_fallback(self):
+        for header, expected in (("60", "60"), ("Sun, 20 Dec 2026 07:27:00 GMT", "Sun, 20 Dec 2026 07:27:00 GMT"), ("unavailable", "60")):
+            source_headers = Message()
+            source_headers["Retry-After"] = header
+            calls = []
+            def unavailable(request, **kwargs):
+                calls.append(request.full_url)
+                raise urllib.error.HTTPError(request.full_url, 429, "quota", source_headers, None)
+            with patch.object(server, "fetch", type(self).orig_fetch), patch.object(urllib.request, "urlopen", side_effect=unavailable):
+                # Use the original opener only for the local test server, and a
+                # fake upstream host to prove the normal proxy branch handles 429.
+                real_opener = urllib.request.build_opener()
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    real_opener.open("http://127.0.0.1:%d/api/adsb?lat=32.1161&lon=-110.941&dist=17" % self.port, timeout=10)
+            self.assertEqual(caught.exception.code, 429)
+            self.assertEqual(caught.exception.headers.get("Retry-After"), expected)
+            self.assertEqual(json.loads(caught.exception.read()), {"error": "too many requests"})
+            caught.exception.close()
+            self.assertEqual(calls, ["https://api.adsb.lol/v2/lat/32.1161/lon/-110.9410/dist/17"])
 
     def test_api_validation(self):
         for path in ("/api/adsb?lat=abc&lon=0&dist=10", "/api/adsb?lat=91&lon=0&dist=10",
@@ -156,7 +178,7 @@ class ServerTests(unittest.TestCase):
     def test_errors_are_sanitized(self):
         orig = server.fetch
 
-        def explode(url, ttl=0, data=None, headers=None, max_bytes=0):
+        def explode(url, ttl=0, data=None, headers=None, max_bytes=0, honor_quota=False):
             raise RuntimeError("SECRET_TOKEN traceback /opt/server.py line 12")
 
         server.fetch = explode
@@ -170,7 +192,7 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn(b"Traceback", body)
         self.assertNotIn(b"server.py", body)
 
-        def upstream(url, ttl=0, data=None, headers=None, max_bytes=0):
+        def upstream(url, ttl=0, data=None, headers=None, max_bytes=0, honor_quota=False):
             raise server.Bad("upstream unavailable", 502, "upstream HTTP 503 from https://internal.example/secret")
 
         server.fetch = upstream
