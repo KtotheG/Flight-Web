@@ -26,7 +26,7 @@ vm.runInNewContext(src.slice(0,boot)+fixture,{window:win,document:doc,navigator:
 const schedules=[],t=win.test;
 const update=(w,h,r)=>{win.innerWidth=w;win.innerHeight=h;t.layout();t.set(r);};
 const dist=()=>Number(new URL(network.at(-1).url,'https://fixture.test').searchParams.get('dist'));
-const done=async()=>{network.at(-1).resolve({ok:true,json:async()=>({ac:[]})});await new Promise(setImmediate);};
+const done=async()=>{network.at(-1).resolve({ok:true,json:async()=>({ac:[],now:FixedClock.now()})});await new Promise(setImmediate);};
 (async()=>{
  update(1536,709,116);t.poll();
  assert.equal(dist(),34,'11.6-NM wide landscape requires 34 NM, not legacy 19');

@@ -12,7 +12,7 @@
   --sab: env(safe-area-inset-bottom, 0px);
   --sal: env(safe-area-inset-left, 0px);
   --sar: env(safe-area-inset-right, 0px);
-  --top: 34px;
+  --top: 54px;
   --bottom: 26px;
   --side: 388px;
 }
@@ -36,7 +36,7 @@ button { cursor: pointer; }
   display: flex; align-items: center; justify-content: space-between; border-width: 0 0 1px 0; z-index: 35; touch-action: manipulation; }
 .brand { padding-left: 12px; color: var(--cyan); letter-spacing: 2px; font-size: 14px; white-space: nowrap; }
 .topbtns { display: flex; gap: 6px; padding-right: 8px; }
-.tb { height: 26px; padding: 0 10px; font-size: 13px; touch-action: manipulation; }
+.tb { min-width: 44px; min-height: 44px; padding: 0 10px; font-size: 13px; touch-action: manipulation; }
 .tb.toggle { color: #5f7787; }
 .tb.toggle.on { color: #fff; }
 
@@ -46,16 +46,25 @@ button { cursor: pointer; }
 #bottom span { flex: 1 1 0; padding: 0 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #btm-range { text-align: right; }
 
-.chip { position: absolute; z-index: 15; background: var(--accent); color: #fff; padding: 4px 8px; border-radius: 4px; font-size: 13px; }
-.banner { position: absolute; z-index: 16; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 4px; border: 1px solid #38bdf8;
-  background: #0c4a6e; color: #fff; text-align: center; max-width: 80%; }
+/* One flow handles simultaneous alerts, Follow and variable-length weather.
+   Noninteractive HUD text leaves the underlying map gestures alone. */
+#live-hud { position: absolute; top: calc(var(--sat) + var(--top) + 6px);
+  left: calc(var(--sal) + 8px); right: calc(var(--sar) + 8px);
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px; pointer-events: none; }
+.chip { background: var(--accent); color: #fff; padding: 4px 8px; border-radius: 4px; font-size: 13px; }
+.banner { position: relative; z-index: 24; padding: 8px 14px; border-radius: 4px; border: 1px solid #38bdf8;
+  background: #0c4a6e; color: #fff; text-align: center; }
 .banner.emergency { background: #991b1b; border-color: #fca5a5; }
 .card { position: absolute; z-index: 12; border-radius: 5px; }
 .follow-btn { display: block; width: 100%; margin: 0 0 8px; padding: 10px 12px; font-weight: 600; touch-action: manipulation; }
-#follow-chip { cursor: pointer; touch-action: manipulation; padding: 6px 10px; z-index: 25; border: 1px solid #ff2ed1; color: #ff2ed1; }
-.status-pill { position: absolute; z-index: 12; background: rgba(0,0,0,.8); color: #fff; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
-#map-coverage { top: calc(var(--sat) + var(--top) + 39px); left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - var(--sal) - var(--sar) - 24px); text-align: center; pointer-events: none; }
-.demo { color: #ffd166; border: 1px solid #a37b1d; }
+#follow-chip { position: relative; z-index: 25; cursor: pointer; touch-action: manipulation; padding: 6px 10px; min-height: 44px;
+  border: 1px solid #ff2ed1; color: #ff2ed1; pointer-events: auto; }
+#live-hud > *, #map-status-stack > * { max-width: 100%; overflow-wrap: anywhere; }
+.status-pill { background: rgba(0,0,0,.8); color: #fff; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
+#map-status-stack { position: relative; z-index: 12; display: flex; flex-direction: column; align-items: inherit; gap: 4px; }
+#map-status-stack > .status-pill { text-align: center; }
+#control-scroll-hint { display: none; }
+#settings-close, #btn-controls, #btn-rain { min-height: 44px; }
 
 /* Side panels (landscape) */
 .side { position: absolute; z-index: 14; border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; }
@@ -115,12 +124,7 @@ input { background: var(--navy2); border: 1px solid var(--cyan); border-radius: 
 .ring-swatch.on { border: 3px solid #000; }
 
 /* ---------- Landscape (iPad 1024x768 and iPhone 844x390) ---------- */
-body.landscape .banner { left: calc(8px + var(--sal)); right: auto; transform: none; top: calc(var(--sat) + var(--top) + 6px);
-  width: calc(100% - var(--side) - 36px - var(--sal) - var(--sar)); max-width: 460px; max-height: 44px; overflow: hidden; }
-body.landscape #follow-chip { left: calc(8px + var(--sal)); right: auto; top: calc(var(--sat) + var(--top) + 6px); }
-body.landscape.has-banner #follow-chip { top: calc(var(--sat) + var(--top) + 52px); }
-body.landscape #demo-badge { left: calc(12px + var(--sal)); top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); right: auto; }
-body.landscape.controls-open #demo-badge { display: none; }
+body.landscape #live-hud { max-width: 520px; right: calc(var(--sar) + var(--side) + 18px); }
 body.landscape .side { right: calc(10px + var(--sar)); width: var(--side); display: block;
   top: calc(var(--sat) + var(--top) + 8px); bottom: calc(var(--sab) + var(--bottom) + 58px);
   overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain; }
@@ -135,26 +139,25 @@ body.landscape #btn-controls { right: calc(10px + var(--sar)); bottom: calc(var(
 body.landscape #btn-rain { right: calc(118px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 132px; height: 42px; line-height: 1.15; padding: 2px; }
 body.landscape .overlay { top: calc(var(--sat) + var(--top)); bottom: calc(var(--sab) + var(--bottom)); }
 @media (orientation: landscape) and (max-height: 520px) {
-  body.landscape { --side: 300px; --top: 48px; }
+  body.landscape { --side: 300px; --top: 56px; }
   body.landscape #topbar { align-items: flex-end; padding-top: max(var(--sat), 6px); padding-bottom: 4px; }
-  body.landscape .tb { height: 36px; padding: 0 10px; font-size: 13px; }
+  body.landscape .tb { min-height: 44px; padding: 0 10px; font-size: 13px; }
   body.landscape .side { top: calc(var(--sat) + var(--top) + 4px); bottom: calc(var(--sab) + var(--bottom) + 52px); right: calc(6px + var(--sar)); }
   body.landscape #btn-controls { width: 72px; height: 36px; }
   body.landscape #btn-rain { width: 108px; height: 36px; right: calc(84px + var(--sar)); }
 }
 
 /* ---------- Portrait (iPhone 390x844, iPad 768x1024) ---------- */
-body.portrait { --top: 70px; }
+body.portrait { --top: 80px; }
 body.portrait #topbar { flex-direction: column; align-items: stretch; justify-content: flex-start; padding-top: calc(var(--sat) + 4px); }
 body.portrait .brand { padding: 2px 0 4px 12px; font-size: 13px; }
-body.portrait .topbtns { padding: 0 calc(6px + var(--sar)) 0 calc(6px + var(--sal)); gap: 4px; }
-body.portrait .tb { flex: 1 1 0; min-width: 0; padding: 0 1px; font-size: 11px; height: 30px; overflow: hidden; }
+body.portrait .topbtns { display: grid; grid-template-columns: repeat(5, minmax(44px, 1fr)) repeat(2, minmax(55px, 1.2fr));
+  padding: 0 calc(6px + var(--sar)) 0 calc(6px + var(--sal)); gap: 3px; }
+body.portrait .tb { padding: 0 1px; font-size: 11px; }
 body.portrait #bottom span { padding: 0 6px; font-size: 12px; }
 body.portrait #btm-age { flex: 1.2 1 0; }
-body.portrait .banner { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); transform: none; top: calc(var(--sat) + var(--top) + 6px); max-width: none; width: auto; font-size: 13px; }
-body.portrait #follow-chip { left: auto; right: calc(6px + var(--sar)); top: calc(var(--sat) + var(--top) + 8px); }
-body.portrait.has-banner #follow-chip { top: calc(var(--sat) + var(--top) + 50px); }
-body.portrait #demo-badge { top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); right: auto; left: calc(8px + var(--sal)); }
+body.portrait #live-hud { align-items: center; }
+body.portrait #follow-chip { align-self: flex-end; }
 body.portrait #btn-controls { right: calc(8px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 112px; height: 40px; }
 body.portrait .side { left: 0; right: 0; bottom: calc(var(--sab) + var(--bottom) + 56px); width: auto; border-radius: 14px 14px 0 0; max-height: 52%;
   padding: 8px 12px 10px; background: rgba(6, 18, 31, 0.97);
@@ -177,7 +180,7 @@ body.portrait.controls-open #sheet {
 }
 body.portrait.controls-open.has-banner #sheet { max-height: calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 64px); }
 body.portrait.controls-open #sheet-head { position: sticky; top: 0; z-index: 2; display: flex; gap: 8px; padding-bottom: 4px; background: rgba(6, 18, 31, 0.98); }
-body.portrait.controls-open #sheet-head .btn { position: static; flex: 1 1 0; width: auto; height: 40px; margin: 0; }
+body.portrait.controls-open #sheet-head .btn { position: static; flex: 1 1 0; width: auto; height: 44px; margin: 0; }
 body.portrait.controls-open #control-stack { position: static; display: flex; flex-direction: column; gap: 8px; width: auto; max-height: none; overflow: visible; }
 body.portrait.controls-open #layers-panel,
 body.portrait.controls-open #toolbar,
@@ -185,16 +188,19 @@ body.portrait.controls-open .side { position: static; display: block; left: auto
 body.portrait.controls-open .layers-title { flex: 1 1 100%; }
 body.portrait.controls-open .toolbar .btn { flex: 1 1 30%; }
 body.portrait.controls-open .report { overflow: visible; min-height: 0; max-height: none; flex: none; }
-body.portrait.controls-open #demo-badge { display: none; }
 
-@media (max-width: 430px) and (orientation: portrait) {
-  body.portrait .tb { font-size: 10px; letter-spacing: 0; }
-  body.portrait #btn-find, body.portrait #btn-settings { letter-spacing: 0; }
+@media (max-width: 359px) and (orientation: portrait) {
+  body.portrait { --top: 126px; }
+  body.portrait .topbtns { grid-template-columns: repeat(4, minmax(44px, 1fr)); }
+}
+@media (orientation: landscape) and (max-height: 340px) {
+  body.landscape.controls-open #control-scroll-hint { position: sticky; top: 0; z-index: 1; display: block;
+    margin: 0; padding: 4px 6px; background: var(--navy2); border-bottom: 1px solid var(--line); color: var(--text);
+    font-size: 12px; pointer-events: none; }
 }
 
 /* Replay is a separate historical aircraft view; the live HUD is never mixed into it. */
-body.replaying .topbtns, body.replaying #sheet, body.replaying #follow-chip,
-body.replaying #banner, body.replaying #map-coverage, body.replaying #demo-badge,
+body.replaying .topbtns, body.replaying #sheet, body.replaying #live-hud,
 body.replaying #bottom, body.replaying .overlay { visibility: hidden !important; }
 #replay-panel { position: absolute; z-index: 32; left: 50%; transform: translateX(-50%);
   bottom: calc(var(--sab) + 8px); width: min(510px, calc(100% - 24px - var(--sal) - var(--sar)));
@@ -206,3 +212,24 @@ body.replaying #bottom, body.replaying .overlay { visibility: hidden !important;
 #replay-panel label, #replay-note { font-size: 12px; }
 #replay-time { display: block; width: 100%; min-height: 36px; margin: 0; accent-color: #d8b4fe; }
 #replay-note { margin: 1px 0 0; }
+
+#weather-radar-credit { pointer-events: auto; color: var(--cyan); }
+
+#replay-aircraft { display: block; width: 100%; min-height: 44px; margin: 2px 0 5px;
+  font: inherit; color: #f8eeff; background: #302045; border: 1px solid #c084fc; border-radius: 5px; }
+
+/* Make all seven map actions fit inside landscape screen and hardware insets. */
+@media (orientation: landscape) and (max-width: 788px) {
+  body.landscape { --top: 70px; }
+  body.landscape #topbar { flex-direction: column; align-items: stretch; justify-content: flex-start;
+    padding-top: calc(var(--sat) + 3px); padding-bottom: 3px; }
+  body.landscape .brand { padding: 0 8px 3px; font-size: 12px; }
+  body.landscape .topbtns { display: grid; grid-template-columns: repeat(7, minmax(44px, 1fr));
+    padding: 0 4px; gap: 3px; }
+  body.landscape .tb { min-width: 44px; min-height: 44px; padding: 0 2px; font-size: clamp(9px, 2vw, 12px); }
+}
+@media (orientation: landscape) and (max-width: 435px) {
+  body.landscape { --top: 118px; }
+  body.landscape .topbtns { grid-template-columns: repeat(4, minmax(44px, 1fr)); }
+}
+#setup-title { font-size: 15px; margin: 0; }

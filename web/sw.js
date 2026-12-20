@@ -1,17 +1,9 @@
-/* One-shot cleanup (shell v14). iOS Safari breaks when a worker intercepts page fetches,
-   so this worker deletes its caches, reloads open windows, and unregisters. */
+/* One-shot Airspace cache cleanup (shell v21). No fetch interception. */
 self.addEventListener('install', function () { self.skipWaiting(); });
 self.addEventListener('activate', function (e) {
   e.waitUntil(caches.keys().then(function (keys) {
-    return Promise.all(keys.map(function (k) { return caches.delete(k); }));
-  }).then(function () {
-    return self.clients.claim();
-  }).then(function () {
-    return self.clients.matchAll({ type: 'window' });
-  }).then(function (clients) {
-    clients.forEach(function (client) {
-      if (client.navigate) client.navigate(client.url);
-    });
-    return self.registration.unregister();
-  }));
+    return Promise.all(keys.filter(function (key) {
+      return key.indexOf('flight-web-') === 0;
+    }).map(function (key) { return caches.delete(key); }));
+  }).then(function () { return self.registration.unregister(); }));
 });

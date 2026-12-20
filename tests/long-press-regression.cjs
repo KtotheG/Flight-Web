@@ -20,7 +20,7 @@ const src=fs.readFileSync(process.argv[2]||path.join(__dirname,'../web/app.js'),
 const boot=src.indexOf('/* ---------------------------------------------------------------- boot */');assert.ok(boot>=0);
 const fixture = `
 window.zoomFixture={
- setHome(){S.home={lat:32,lon:-111};S.demo=false;S.layers=17;},
+ setHome(){S.home={lat:32,lon:-111};S.layers=17;},
  mode(){return [freeMap,followHex];}, generation(){return pollGeneration;},
  hold(){adsbRetryUntil=Date.now()+120000;},
  hit(){hitBoxes=[{x:210,y:150,r:20,hex:'abc123'}];aircraft.abc123={hex:'abc123',lat:32,lon:-111,trail:[]};},

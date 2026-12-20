@@ -17,7 +17,12 @@ sources used by the app so Safari never hits cross-origin (CORS) restrictions:
   /tiles/rain/v2/radar/{hash}/256/{z}/{x}/{y}/2/1_1.png   RainViewer radar
   /healthz                           {"ok": true}
 """
+from collections import OrderedDict
+from contextvars import ContextVar
 import hashlib
+import ipaddress
+import http.client
+import socket
 import json
 import math
 import os
@@ -25,7 +30,6 @@ import re
 import sys
 import threading
 import time
-import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,7 +51,90 @@ SHELL_FILES = {
 SHELL_NO_STORE = {"/", "/index.html", "/sw.js"}
 USER_AGENT = "Flight-Web/1.0 (personal Airspace Personal PWA; github.com/KtotheG/Flight-Web)"
 TIMEOUT = 20
-MAX_BYTES = 8 * 1024 * 1024
+# Leave transport headroom inside the browser's 15-second body deadline.
+ADSB_TOTAL_TIMEOUT = 13
+ADSB_PRIMARY_TIMEOUT = 7
+MAX_BYTES = 4 * 1024 * 1024
+KiB = 1024
+BODY_CAP = {"aircraft": 4 * 1024 * KiB, "metar": 2 * 1024 * KiB,
+            "weather": 1 * 1024 * KiB, "weather-report": 768 * KiB,
+            "rainviewer": 256 * KiB, "geocode": 128 * KiB,
+            "eox": 1536 * KiB, "lights": 1024 * KiB,
+            "sectional": 1536 * KiB, "rain": 256 * KiB}
+ACTIVE_BODY_LIMIT = 32 * 1024 * KiB
+_request_deadline = ContextVar("request_deadline", default=None)
+_body_lease = ContextVar("body_lease", default=None)
+_socket_timers = ContextVar("socket_timers", default=None)
+
+
+class BodyBudget:
+    def __init__(self, limit):
+        self.limit = limit
+        self.used = 0
+        self.lock = threading.Lock()
+
+    def reserve(self, amount):
+        with self.lock:
+            if self.used + amount > self.limit:
+                return False
+            self.used += amount
+            return True
+
+    def release(self, amount):
+        with self.lock:
+            self.used -= amount
+
+
+_body_budget = BodyBudget(ACTIVE_BODY_LIMIT)
+
+
+def _remaining(default):
+    deadline = _request_deadline.get()
+    wait = default if deadline is None else min(default, deadline - time.monotonic())
+    if wait <= 0:
+        raise TimeoutError("relay deadline")
+    return wait
+
+
+def _stop_socket(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        self.timeout = _remaining(self.timeout)
+        super().connect()
+        try:
+            wait = _remaining(self.timeout)
+            timer = threading.Timer(wait, _stop_socket, args=(self.sock,))
+            timer.daemon = True
+            _socket_timers.get().append(timer)
+            timer.start()
+        except BaseException:
+            self.close()
+            raise
+
+
+class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(newurl)
+        if new.scheme != "https" or old.netloc != new.netloc:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_DeadlineHTTPSConnection, req, context=self._context)
+
+
+def _open_upstream(req, timeout):
+    return urllib.request.build_opener(_DeadlineHTTPSHandler(), _SameOriginRedirect()).open(req, timeout=timeout)
+
 # One iPad panning the map stays under these. Enough to stop an open proxy loop.
 API_LIMIT = 90
 TILE_LIMIT = 600
@@ -55,11 +142,23 @@ RATE_WINDOW = 10.0
 MAX_INFLIGHT = 64
 _NUM = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 
-_cache = {}
+# Budgets count payload bytes plus conservative per-entry metadata allowance;
+# not a measurement of process memory. Finite groups prevent route-key growth.
+MiB = 1024 * 1024
+CACHE_BUDGET = {"aircraft": 4 * MiB, "metar": 4 * MiB, "weather": 4 * MiB,
+                "weather-report": 2 * MiB, "rainviewer": MiB, "geocode": MiB,
+                "eox": 12 * MiB, "lights": 8 * MiB, "sectional": 12 * MiB,
+                "rain": 8 * MiB}
+CACHE_ENTRY_LIMIT = 512
+_cache_group = ContextVar("cache_group", default=None)
+_cache = {group: OrderedDict() for group in CACHE_BUDGET}
+_cache_bytes = dict.fromkeys(CACHE_BUDGET, 0)
+_cache_sweep = dict.fromkeys(CACHE_BUDGET, 0.0)
 _cache_lock = threading.Lock()
 _nominatim_lock = threading.Lock()
 _nominatim_last = [0.0]
-_buckets = {}
+_buckets = OrderedDict()
+MAX_RATE_BUCKETS = 4000
 _bucket_lock = threading.Lock()
 _inflight = 0
 _inflight_lock = threading.Lock()
@@ -74,6 +173,8 @@ class Bad(Exception):
 
 
 def _log(detail):
+    if os.environ.get("FLIGHT_WEB_QUIET"):
+        return
     sys.stderr.write("flight-web: %s\n" % detail)
     sys.stderr.flush()
 
@@ -87,29 +188,70 @@ def _only(params, allowed):
 
 
 def _client_ip(handler):
-    """Visitor address. Behind a proxy, the last X-Forwarded-For hop is the one the proxy added."""
-    peer = handler.client_address[0] if handler.client_address else ""
-    xff = handler.headers.get("X-Forwarded-For", "")
-    if xff:
-        last = xff.split(",")[-1].strip()
-        if re.fullmatch(r"[0-9A-Fa-f:.]+", last) and len(last) <= 64:
-            return last
-    return peer or "unknown"
+    """Use socket peer only. Forwarding headers have no trust boundary here."""
+    try:
+        peer = ipaddress.ip_address(handler.client_address[0])
+        return str(getattr(peer, "ipv4_mapped", None) or peer)
+    except (TypeError, ValueError, IndexError):
+        return "unknown"
 
 
-def _allow(ip, kind):
+def _rate_retry(peer, kind):
     limit = TILE_LIMIT if kind == "tile" else API_LIMIT
-    now = time.time()
+    key = (peer, kind)
     with _bucket_lock:
-        bucket = _buckets.get((ip, kind))
-        if not bucket or now - bucket[0] >= RATE_WINDOW:
+        now = time.monotonic()
+        # Fixed windows are insertion-ordered by start time; hits do not move them.
+        while _buckets and now - next(iter(_buckets.values()))[0] >= RATE_WINDOW:
+            _buckets.popitem(last=False)
+        bucket = _buckets.get(key)
+        if bucket is None:
+            if len(_buckets) >= MAX_RATE_BUCKETS:
+                return max(1, math.ceil(RATE_WINDOW - now + next(iter(_buckets.values()))[0]))
             bucket = [now, 0]
-            _buckets[(ip, kind)] = bucket
+            _buckets[key] = bucket
+        if bucket[1] >= limit:
+            return max(1, math.ceil(RATE_WINDOW - now + bucket[0]))
         bucket[1] += 1
-        if len(_buckets) > 4000:
-            _buckets.clear()
-            _buckets[(ip, kind)] = bucket
-        return bucket[1] <= limit
+    return None
+
+
+def _cache_remove(group, key):
+    entry = _cache[group].pop(key)
+    _cache_bytes[group] -= entry[2]
+
+
+def _cache_get(group, key, now):
+    with _cache_lock:
+        entries = _cache[group]
+        if now >= _cache_sweep[group]:
+            for old, (expiry, _, _) in list(entries.items()):
+                if expiry <= now:
+                    _cache_remove(group, old)
+            _cache_sweep[group] = now + 10
+        hit = entries.get(key)
+        if hit is None:
+            return None
+        if hit[0] <= now:
+            _cache_remove(group, key)
+            return None
+        entries.move_to_end(key)
+        return hit[1]
+
+
+def _cache_put(group, key, expiry, result):
+    weight = len(result[2]) + len(result[1].encode("utf-8")) + len(key) + 256
+    budget = CACHE_BUDGET[group]
+    if weight > budget or expiry <= time.monotonic():
+        return
+    with _cache_lock:
+        entries = _cache[group]
+        if key in entries:
+            _cache_remove(group, key)
+        while entries and (_cache_bytes[group] + weight > budget or len(entries) >= CACHE_ENTRY_LIMIT):
+            _cache_remove(group, next(iter(entries)))
+        entries[key] = expiry, result, weight
+        _cache_bytes[group] += weight
 
 
 def _num(params, name, lo, hi):
@@ -155,28 +297,75 @@ def _release():
         _inflight -= 1
 
 
+def _reject_json_constant(value):
+    raise ValueError("non-JSON constant")
+
+
+def _validate_adsb_json(body):
+    try:
+        doc = json.loads(body.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+        if not isinstance(doc, dict) or not isinstance(doc.get("ac"), list) or any(
+                not isinstance(row, dict) for row in doc["ac"]):
+            raise ValueError("invalid aircraft schema")
+    except (ValueError, RecursionError):
+        raise Bad("upstream unavailable", 502, "invalid aircraft response") from None
+
+
 def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=False):
     """GET (or POST if data) with a small in-memory TTL cache. Returns (status, ctype, body)."""
-    key = url if data is None else url + "|" + data.decode("utf-8", "replace")
-    now = time.time()
-    if ttl:
-        with _cache_lock:
-            hit = _cache.get(key)
-            if hit and hit[0] > now:
-                return hit[1]
+    group = _cache_group.get()
+    max_bytes = min(max_bytes, BODY_CAP.get(group, MAX_BYTES))
+    now = time.monotonic()
+    if ttl and group is not None:
+        key = hashlib.sha256(url.encode() + b"\0" + (b"G" if data is None else b"P" + data)).digest()
+        hit = _cache_get(group, key, now)
+        if hit is not None:
+            return hit
     if not _acquire():
         raise Bad("too many requests", 429, "inflight cap")
-    h = {"User-Agent": USER_AGENT, "Accept": "*/*"}
-    if headers:
-        h.update(headers)
-    req = urllib.request.Request(url, data=data, headers=h)
+    # Reserve body staging and final-copy allowances before reading. A
+    # successfully buffered leg stays charged until the handler finishes.
+    charge = 2 * (max_bytes + 1) + 64 * KiB
+    if not _body_budget.reserve(charge):
+        _release()
+        raise Bad("too many requests", 429, "active body budget", "1")
+    lease = _body_lease.get()
+    completed_body = False
+    own_deadline = (_request_deadline.set(now + TIMEOUT) if _request_deadline.get() is None else None)
+    timers = []
+    timer_token = _socket_timers.set(timers)
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            body = resp.read(max_bytes + 1)
-            if len(body) > max_bytes:
+        h = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+        if headers:
+            h.update(headers)
+        req = urllib.request.Request(url, data=data, headers=h)
+        with _open_upstream(req, timeout=_remaining(TIMEOUT)) as resp:
+            _remaining(TIMEOUT)
+            raw_size = resp.headers.get("Content-Length")
+            if raw_size and raw_size.isascii() and raw_size.isdecimal() and (
+                    len(raw_size) > 12 or int(raw_size) > max_bytes):
                 raise Bad("upstream unavailable", 502, "upstream response too large")
-            result = (resp.status, resp.headers.get("Content-Type", "application/octet-stream"), body)
+            parts = []
+            count = 0
+            while True:
+                _remaining(TIMEOUT)
+                chunk = resp.read1(min(64 * KiB, max_bytes + 1 - count))
+                _remaining(TIMEOUT)
+                if not chunk:
+                    break
+                parts.append(chunk)
+                count += len(chunk)
+                if count > max_bytes:
+                    raise Bad("upstream unavailable", 502, "upstream response too large")
+            if raw_size and raw_size.isascii() and raw_size.isdecimal() and int(raw_size) != count:
+                raise Bad("upstream unavailable", 502, "incomplete upstream response")
+            result = (resp.status, resp.headers.get("Content-Type", "application/octet-stream"), b"".join(parts))
+            if group == "aircraft" and result[0] == 200:
+                _validate_adsb_json(result[2])
+                _remaining(TIMEOUT)
+            completed_body = True
     except urllib.error.HTTPError as e:
+        e.close()
         if e.code == 429 and honor_quota:
             retry = (e.headers.get("Retry-After", "") if e.headers else "").strip()
             if not re.fullmatch(r"(?:[0-9]{1,9}|[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT)", retry):
@@ -186,15 +375,26 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
             result = (204, "application/json", b"")
         else:
             raise Bad("upstream unavailable", 502, "upstream HTTP %d" % e.code)
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
         raise Bad("upstream unavailable", 502, "upstream unreachable")
     finally:
+        for timer in timers:
+            timer.cancel()
+        _socket_timers.reset(timer_token)
+        if own_deadline is not None:
+            _request_deadline.reset(own_deadline)
+        if completed_body and lease is not None:
+            # Keep only actual payload plus its small bookkeeping once
+            # staging chunks are gone, rather than retaining the full cap.
+            retained = len(result[2]) + 256
+            lease.append(retained)
+            del parts
+            _body_budget.release(charge - retained)
+        else:
+            _body_budget.release(charge)
         _release()
-    if ttl and result[0] == 200:
-        with _cache_lock:
-            if len(_cache) > 3000:
-                _cache.clear()
-            _cache[key] = (now + ttl, result)
+    if ttl and group is not None and result[0] == 200:
+        _cache_put(group, key, now + ttl, result)
     return result
 
 
@@ -202,19 +402,37 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
 def api_adsb(p):
     _only(p, {"lat", "lon", "dist"})
     lat, lon = _num(p, "lat", -90, 90), _num(p, "lon", -180, 180)
-    dist_raw = p["dist"][0]
+    dist_raw = p.get("dist", [""])[0]
     if not re.fullmatch(r"\d{1,3}", dist_raw):
         raise Bad("missing or invalid dist")
     dist = int(dist_raw)
     if dist < 1 or dist > 250:
         raise Bad("dist out of range")
     primary = "https://api.adsb.lol/v2/lat/%.4f/lon/%.4f/dist/%d" % (lat, lon, dist)
+    now = time.monotonic()
+    outer_deadline = _request_deadline.get()
+    total_deadline = now + ADSB_TOTAL_TIMEOUT
+    if outer_deadline is not None:
+        total_deadline = min(total_deadline, outer_deadline)
+    total_token = _request_deadline.set(total_deadline)
+    group_token = _cache_group.set("aircraft")
     try:
-        return fetch(primary, ttl=3, honor_quota=True)
-    except Bad as e:
-        if e.status != 502:
-            raise
-    return fetch("https://api.airplanes.live/v2/point/%.4f/%.4f/%d" % (lat, lon, dist), ttl=3, honor_quota=True)
+        # Cap the primary leg while leaving time for the alternate. Keep
+        # a proportionate fallback window if it is already short.
+        primary_deadline = min(now + ADSB_PRIMARY_TIMEOUT, now + (total_deadline - now) * (ADSB_PRIMARY_TIMEOUT / ADSB_TOTAL_TIMEOUT))
+        leg_token = _request_deadline.set(primary_deadline)
+        try:
+            return (*fetch(primary, ttl=3, honor_quota=True), "adsb.lol")
+        except Bad as e:
+            if e.status != 502:
+                raise
+        finally:
+            _request_deadline.reset(leg_token)
+        return (*fetch("https://api.airplanes.live/v2/point/%.4f/%.4f/%d" % (lat, lon, dist),
+                       ttl=3, honor_quota=True), "airplanes.live")
+    finally:
+        _cache_group.reset(group_token)
+        _request_deadline.reset(total_token)
 
 
 def api_metar(p):
@@ -294,6 +512,59 @@ def _station(p):
     return ids
 
 
+def _fetch_validated(url, normalize, ttl, data=None, headers=None):
+    """Cache only a protocol payload that this route accepted."""
+    group = _cache_group.get()
+    now = time.monotonic()
+    if group is not None:
+        key = hashlib.sha256(b"validated\0" + url.encode() + b"\0" +
+                             (b"G" if data is None else b"P" + data)).digest()
+        hit = _cache_get(group, key, now)
+        if hit is not None:
+            return hit
+    result = normalize(*fetch(url, data=data, headers=headers))
+    if group is not None and result[0] == 200:
+        _cache_put(group, key, now + ttl, result)
+    return result
+
+
+def _atis_payload(status, ctype, body):
+    if status == 204:
+        return (204, "text/plain; charset=utf-8", b"")
+    text = body.decode("utf-8", "replace")
+    # Streamable HTTP can deliver notifications and the reply in separate SSE
+    # records. Select only the JSON-RPC reply for this request.
+    if ctype.split(";", 1)[0].strip().lower() == "text/event-stream" or text.lstrip().startswith(("data:", "event:", ":")):
+        events = text.replace("\r\n", "\n").split("\n\n")
+        candidates = ["\n".join(line[5:].lstrip(" ") for line in event.splitlines()
+                                 if line.startswith("data:")) for event in events]
+    else:
+        candidates = [text]
+    for candidate in candidates:
+        try:
+            doc = json.loads(candidate)
+        except ValueError:
+            continue
+        if not isinstance(doc, dict) or doc.get("jsonrpc") != "2.0" or doc.get("id") != 1:
+            continue
+        result = doc.get("result")
+        if "error" in doc or not isinstance(result, dict) or result.get("isError", False):
+            break
+        content = result.get("content")
+        if not isinstance(content, list):
+            break
+        parts = [c["text"].strip() for c in content if isinstance(c, dict)
+                 and c.get("type", "text") == "text" and isinstance(c.get("text"), str)
+                 and c["text"].strip()]
+        if parts:
+            return (200, "text/plain; charset=utf-8", "\n".join(parts).encode("utf-8"))
+        if any(not isinstance(c, dict) or c.get("type", "text") == "text" and
+               not isinstance(c.get("text"), str) for c in content):
+            break
+        return (204, "text/plain; charset=utf-8", b"")
+    raise Bad("upstream unavailable", 502, "invalid or failed ATIS response")
+
+
 def api_report(p):
     _only(p, {"type", "ids"})
     kind = (p.get("type") or ["metar"])[0].lower()
@@ -311,21 +582,9 @@ def api_report(p):
     if kind == "atis":
         payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                               "params": {"name": "get_datis", "arguments": {"icao": ids}}}).encode()
-        status, _, body = fetch("https://atisrelay.com/mcp", ttl=120, data=payload,
+        return _fetch_validated("https://atisrelay.com/mcp", _atis_payload, ttl=120, data=payload,
                                 headers={"Content-Type": "application/json",
                                          "Accept": "application/json, text/event-stream"})
-        text = body.decode("utf-8", "replace")
-        # Streamable HTTP may answer as SSE "data: {...}" lines.
-        for line in text.splitlines():
-            if line.startswith("data:"):
-                text = line[5:].strip()
-        try:
-            doc = json.loads(text)
-            content = doc.get("result", {}).get("content", [])
-            text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict)) or text
-        except ValueError:
-            pass
-        return (200, "text/plain; charset=utf-8", text.encode("utf-8"))
     raise Bad("type must be metar, taf, atis, asos or awos")
 
 
@@ -334,46 +593,89 @@ def api_rainviewer(p):
     return fetch("https://api.rainviewer.com/public/weather-maps.json", ttl=120)
 
 
+def _geocode_payload(source, q):
+    def normalize(status, _ctype, body):
+        if status != 200:
+            raise Bad("upstream unavailable", 502, "missing geocoder envelope")
+        try:
+            doc = json.loads(body)
+            if source == "nominatim":
+                if not isinstance(doc, list):
+                    raise ValueError
+                rows = doc
+                lat_key, lon_key = "lat", "lon"
+            else:
+                if not isinstance(doc, dict) or "error" in doc:
+                    raise ValueError
+                if "results" in doc:
+                    rows = doc["results"]
+                else:
+                    # Open-Meteo can omit results on a genuine empty search.
+                    value = doc.get("generationtime_ms")
+                    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                        raise ValueError
+                    rows = []
+                if not isinstance(rows, list):
+                    raise ValueError
+                lat_key, lon_key = "latitude", "longitude"
+            if not rows:
+                return (200, "application/json", b"null")
+            row = rows[0]
+            if not isinstance(row, dict):
+                raise ValueError
+            raw_lat, raw_lon = row[lat_key], row[lon_key]
+            if type(raw_lat) not in (str, int, float) or type(raw_lon) not in (str, int, float):
+                raise ValueError
+            lat, lon = float(raw_lat), float(raw_lon)
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ValueError
+            if source == "nominatim":
+                raw_label = row.get("display_name")
+                label = raw_label.strip() if isinstance(raw_label, str) else ""
+            else:
+                label = ", ".join(x.strip() for x in (row.get("name"), row.get("admin1"), row.get("country_code"))
+                                  if isinstance(x, str) and x.strip())
+        except (ValueError, KeyError, OverflowError):
+            raise Bad("upstream unavailable", 502, "invalid geocoder response") from None
+        result = {"lat": lat, "lon": lon, "label": label or q, "source": source}
+        return (200, "application/json", json.dumps(result).encode())
+    return normalize
+
+
 def api_geocode(p):
     _only(p, {"q"})
     q = (p.get("q") or [""])[0].strip()
-    if not q or len(q) > 120 or any(ord(ch) < 32 or ch in "<>{}\\|`^" for ch in q):
+    if not q or len(q) > 120 or any(ord(ch) < 32 or ch in "<>{}\\|\x60^" for ch in q):
         raise Bad("q required (max 120 chars)")
+    unavailable = False
     try:
         with _nominatim_lock:  # Nominatim usage policy: max 1 request/second
             wait = 1.0 - (time.time() - _nominatim_last[0])
             if wait > 0:
                 time.sleep(wait)
             _nominatim_last[0] = time.time()
-        _, _, body = fetch("https://nominatim.openstreetmap.org/search?" +
-                           urllib.parse.urlencode({"q": q, "format": "json", "limit": "1", "addressdetails": "0"}),
-                           ttl=86400)
-        hits = json.loads(body)
-        if hits:
-            out = {"lat": float(hits[0]["lat"]), "lon": float(hits[0]["lon"]),
-                   "label": hits[0].get("display_name", q), "source": "nominatim"}
-            return (200, "application/json", json.dumps(out).encode())
+        primary = _fetch_validated("https://nominatim.openstreetmap.org/search?" +
+                                    urllib.parse.urlencode({"q": q, "format": "json", "limit": "1", "addressdetails": "0"}),
+                                    _geocode_payload("nominatim", q), ttl=86400)
+        if primary[2] != b"null":
+            return primary
     except Bad as e:
         if e.status != 502:
             raise
-    except (ValueError, KeyError):
-        pass
+        unavailable = True
     # Fallback: Open-Meteo geocoding understands city / ZIP names.
     try:
-        _, _, body = fetch("https://geocoding-api.open-meteo.com/v1/search?" +
-                           urllib.parse.urlencode({"name": q, "count": "1", "language": "en", "format": "json"}),
-                           ttl=86400)
-        res = json.loads(body).get("results") or []
-        if res:
-            r = res[0]
-            label = ", ".join(x for x in (r.get("name"), r.get("admin1"), r.get("country_code")) if x)
-            out = {"lat": float(r["latitude"]), "lon": float(r["longitude"]), "label": label, "source": "open-meteo"}
-            return (200, "application/json", json.dumps(out).encode())
+        secondary = _fetch_validated("https://geocoding-api.open-meteo.com/v1/search?" +
+                                      urllib.parse.urlencode({"name": q, "count": "1", "language": "en", "format": "json"}),
+                                      _geocode_payload("open-meteo", q), ttl=86400)
+        if secondary[2] != b"null":
+            return secondary
     except Bad as e:
         if e.status != 502:
             raise
-    except (ValueError, KeyError):
-        pass
+        unavailable = True
+    if unavailable:
+        raise Bad("upstream unavailable", 502, "geocoder provider unavailable")
     raise Bad("not found", 404)
 
 
@@ -400,13 +702,27 @@ TILE_PATTERNS = [
 RAIN_RE = re.compile(r"^/tiles/rain/v2/radar/[0-9a-f]{6,32}/256/(\d)/(\d{1,3})/(\d{1,3})/2/1_1\.png$")
 
 
+def _tile_payload(status, _ctype, body):
+    if status == 204:
+        return (204, "application/octet-stream", b"")
+    # Recognize the two supported tile encodings by their byte signatures;
+    # providers can deliver either encoding as application/octet-stream.
+    if (status == 200 and body.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+            and body.find(b"IDAT", 33) >= 0 and body.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")):
+        return (200, "image/png", body)
+    if (status == 200 and body.startswith(b"\xff\xd8\xff") and body.find(b"\xff\xda", 3) >= 0
+            and body.endswith(b"\xff\xd9")):
+        return (200, "image/jpeg", body)
+    raise Bad("upstream unavailable", 502, "invalid tile image")
+
+
 def tile_route(path):
     m = RAIN_RE.match(path)
     if m:
         z, x, y = (int(v) for v in m.groups())
         if z > 7 or x >= 2 ** z or y >= 2 ** z:
             raise Bad("tile out of range")
-        return fetch("https://tilecache.rainviewer.com" + path[len("/tiles/rain"):], ttl=600)
+        return _fetch_validated("https://tilecache.rainviewer.com" + path[len("/tiles/rain"):], _tile_payload, ttl=600)
     for rx, tmpl, maxz in TILE_PATTERNS:
         m = rx.match(path)
         if not m:
@@ -414,11 +730,22 @@ def tile_route(path):
         z, a, b = (int(v) for v in m.groups())
         if z > maxz or a >= 2 ** z or b >= 2 ** z:
             raise Bad("tile out of range")
-        status, ctype, body = fetch(tmpl % (z, a, b), ttl=86400)
-        if ctype == "application/octet-stream":
-            ctype = "image/png" if body[:4] == b"\x89PNG" else "image/jpeg" if body[:2] == b"\xff\xd8" else ctype
-        return (status, ctype, body)
+        return _fetch_validated(tmpl % (z, a, b), _tile_payload, ttl=86400)
     raise Bad("unknown tile", 404)
+
+
+def _route_group(path):
+    if path in API_ROUTES:
+        return "aircraft" if path in {"/api/adsb", "/api/aircraft"} else path[5:]
+    if path.startswith("/tiles/"):
+        layer = path.split("/", 3)[2]
+        return layer if layer in {"rain", "eox", "lights", "sectional"} else None
+    return None
+
+
+class FlightHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        _log("route=unknown event=connection_error")
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -428,11 +755,17 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*a, directory=WEB_ROOT, **kw)
 
     def log_message(self, fmt, *args):
-        if os.environ.get("FLIGHT_WEB_QUIET"):
-            return
-        super().log_message(fmt, *args)
+        # Base template arguments include request lines, addresses and errors.
+        pass
 
-    def _send(self, status, ctype, body, cache="no-store", retry_after=None):
+    def log_request(self, code="-", size="-"):
+        path = getattr(self, "path", "").partition("?")[0]
+        route = _route_group(path) or ("health" if path == "/healthz" else
+                                       "shell" if path in SHELL_FILES else "other")
+        status = int(code) if isinstance(code, int) else 0
+        _log(f"route={route} status={status}")
+
+    def _send(self, status, ctype, body, cache="no-store", retry_after=None, source=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -440,6 +773,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         if retry_after is not None:
             self.send_header("Retry-After", retry_after)
+        if status == 200 and source in {"adsb.lol", "airplanes.live"}:
+            self.send_header("X-Flight-Aircraft-Source", source)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -453,16 +788,61 @@ class Handler(SimpleHTTPRequestHandler):
         msg = str(e)
         if e.status in (400, 404) and "\n" not in msg and len(msg) <= 160:
             return self._send(e.status, "application/json", json.dumps({"error": msg}).encode())
-        _log("%s %s" % (e.status, getattr(e, "detail", msg)))
         self._public(e.status if e.status in (429, 500, 502) else 500, e.retry_after)
 
+    def _ready(self):
+        # Tag describes checked local shell bytes only, not Git/release state
+        # or data providers. No environment values or asset contents are sent.
+        checked = hashlib.sha256()
+        try:
+            for name in sorted(set(SHELL_FILES.values())):
+                remaining = 2 * 1024 * 1024
+                with open(os.path.join(WEB_ROOT, name), "rb") as source:
+                    size = os.fstat(source.fileno()).st_size
+                    if size <= 0 or size > remaining:
+                        raise ValueError("invalid local shell size")
+                    checked.update(name.encode() + b"\0" + str(size).encode() + b"\0")
+                    while remaining:
+                        chunk = source.read(min(64 * KiB, remaining))
+                        if not chunk:
+                            break
+                        checked.update(chunk)
+                        remaining -= len(chunk)
+                    if 2 * 1024 * 1024 - remaining != size or source.read(1):
+                        raise ValueError("local shell changed during readiness")
+        except (OSError, ValueError):
+            return self._send(503, "application/json", b'{"ready":false}')
+        body = json.dumps({"ready": True, "shell_tag": checked.hexdigest()[:16]}).encode()
+        return self._send(200, "application/json", body)
+
     def do_HEAD(self):
-        self.do_GET()
+        # Route recognition only, never a data freshness/availability check.
+        try:
+            path = urllib.parse.urlsplit(self.path).path
+        except ValueError:
+            return self._send(400, "application/json", b"")
+        if path.startswith(("/api/", "/tiles/")):
+            known = path in API_ROUTES or RAIN_RE.fullmatch(path) or any(rx.fullmatch(path) for rx, _, _ in TILE_PATTERNS)
+            if known:
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            return self._send(404, "application/json", b"")
+        return self.do_GET()
 
     def do_GET(self):
-        parts = urllib.parse.urlsplit(self.path)
-        path = parts.path
+        token = _cache_group.set(None)
+        lease = []
+        lease_token = _body_lease.set(lease)
+        deadline_token = _request_deadline.set(time.monotonic() + TIMEOUT)
         try:
+            parts = urllib.parse.urlsplit(self.path)
+            path = parts.path
+            group = _route_group(path)
+            _cache_group.set(group)
+            if path == "/readyz":
+                return self._ready()
             if path == "/healthz":
                 return self._send(200, "application/json", b'{"ok": true}')
             proxied = path.startswith("/api/") or path.startswith("/tiles/")
@@ -470,23 +850,31 @@ class Handler(SimpleHTTPRequestHandler):
                 if len(path) > 512 or len(parts.query) > 4096:
                     raise Bad("bad request")
                 kind = "tile" if path.startswith("/tiles/") else "api"
-                if not _allow(_client_ip(self), kind):
-                    raise Bad("too many requests", 429, "rate limit")
+                retry = _rate_retry(_client_ip(self), kind)
+                if retry is not None:
+                    raise Bad("too many requests", 429, "rate limit", str(retry))
             if path in API_ROUTES:
-                status, ctype, body = API_ROUTES[path](urllib.parse.parse_qs(parts.query))
-                return self._send(status, ctype, body)
+                result = API_ROUTES[path](urllib.parse.parse_qs(parts.query))
+                if group == "aircraft":
+                    status, ctype, body, source = result
+                    return self._send(status, ctype, body, source=source)
+                return self._send(*result)
             if path.startswith("/api/"):
                 raise Bad("unknown API route", 404)
             if path.startswith("/tiles/"):
                 if parts.query:
                     raise Bad("unexpected parameter")
                 status, ctype, body = tile_route(path)
-                return self._send(status, ctype, body, cache="public, max-age=3600")
+                return self._send(status, ctype, body, cache="public, max-age=3600" if status == 200 else "no-store")
         except Bad as e:
             return self._fail(e)
         except Exception:
-            _log(traceback.format_exc().rstrip())
             return self._public(500)
+        finally:
+            _cache_group.reset(token)
+            _request_deadline.reset(deadline_token)
+            _body_lease.reset(lease_token)
+            _body_budget.release(sum(lease))
         if path in SHELL_FILES:
             return self._serve_shell(path)
         return super().do_GET()
@@ -538,7 +926,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def make_server(host="0.0.0.0", port=8080):
-    return ThreadingHTTPServer((host, port), Handler)
+    return FlightHTTPServer((host, port), Handler)
 
 
 def main():

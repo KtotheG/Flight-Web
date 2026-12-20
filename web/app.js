@@ -23,11 +23,54 @@ function $(id) { return document.getElementById(id); }
 function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
 function show(el, on) {
   if (!el) return;
-  if (el.classList.contains('hidden') === on &&
+  var changed = el.classList.contains('hidden') === on;
+  if (changed &&
       /^(legend|find|settings|notice|confirm|setup|detail-panel|weather-panel|layers-panel|toolbar)$/.test(el.id)) {
     cancelMapHold();
   }
   el.classList.toggle('hidden', !on);
+  if (changed && el.id === 'setup') syncSetupModal(el, on);
+  if (changed && !on && (el.id === 'settings' || el.id === 'setup')) cancelHomeChoice(el.id);
+  if (changed && el.id === 'settings') syncSettingsModal(el, on);
+}
+var setupFocusState = null;
+function syncSetupModal(el, open) {
+  if (!el.parentElement) return;
+  if (open && !setupFocusState) {
+    var prior = document.activeElement;
+    var siblings = Array.prototype.filter.call(el.parentElement.children, function (node) { return node !== el; });
+    setupFocusState = { prior: prior, inert: siblings.map(function (node) {
+      var entry = [node, node.inert]; node.inert = true; return entry;
+    }) };
+    $('setup-title').focus({ preventScroll: true });
+  } else if (!open && setupFocusState) {
+    var state = setupFocusState; setupFocusState = null;
+    state.inert.forEach(function (entry) { entry[0].inert = entry[1]; });
+    var restore = state.prior && state.prior !== document.body && state.prior.isConnected &&
+      state.prior.getClientRects().length ? state.prior : $('btn-find');
+    restore.focus({ preventScroll: true });
+  }
+}
+var settingsFocusState = null, settingsOpening = null;
+function canFocusSettingsNode(node) {
+  return !!(node && node.isConnected && !node.disabled && node.getClientRects().length &&
+    !node.closest('[inert]') && window.getComputedStyle(node).visibility === 'visible');
+}
+function syncSettingsModal(el, open) {
+  if (!el.parentElement) return;
+  if (open && !settingsFocusState) {
+    var entry = settingsOpening || { trigger: document.activeElement, focus: $('settings-title') };
+    var siblings = Array.prototype.filter.call(el.parentElement.children, function (node) { return node !== el; });
+    settingsFocusState = { trigger: entry.trigger, inert: siblings.map(function (node) {
+      var saved = [node, node.inert]; node.inert = true; return saved;
+    }) };
+    (entry.focus || $('settings-title')).focus({ preventScroll: !entry.focus || entry.focus.id === 'settings-title' });
+  } else if (!open && settingsFocusState) {
+    var state = settingsFocusState; settingsFocusState = null;
+    state.inert.forEach(function (entry) { entry[0].inert = entry[1]; });
+    var restore = canFocusSettingsNode(state.trigger) ? state.trigger : $('btn-settings');
+    if (canFocusSettingsNode(restore)) restore.focus({ preventScroll: true });
+  }
 }
 function pad2(n) { return (n < 10 ? '0' : '') + n; }
 function fmtRange(t) {
@@ -41,7 +84,7 @@ function validRange(v) {
 
 /* ---------------------------------------------------------------- persisted settings */
 var S = { home: null, homeLabel: '', range: 250, photo: false, theme: 0, ring: 0, ringRgb: null, alt: 0,
-          alerts: 3, layers: 0, rain: 0, favorites: [], demo: false };
+          alerts: 3, layers: 0, rain: 0, favorites: [] };
 try {
   var saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
   if (saved && typeof saved === 'object') { for (var k in S) { if (saved[k] !== undefined) S[k] = saved[k]; } }
@@ -60,19 +103,19 @@ var view = { lat: 0, lon: 0 };           /* camera centre */
 var followLocked = false, acquireStart = 0, acquireFrom = null, freeMap = false;
 var provider = '', lastUpdate = 0, lastSourceLagMs = 0, feedOk = false, feedFails = 0;
 var pendingAircraft = new Map(), adsbRetryUntil = 0, lastAircraftCoverage = null;
-var demoMode = false;
 var pollTimer = null, pollGeneration = 0, lastFrame = 0, sweepPhase = 0;
 var controlsOpen = false, wxTab = 'metar', station = '';
 var banner = null;
-var alertState = { seen: {}, primed: false, text: '', until: 0, hex: '' };
+var alertState = { seen: new Map(), primed: false, text: '', until: 0, hex: '' };
 var tiles = {};             /* url -> {img, ok, failed, t} */
-var rainInfo = null, rainFetched = 0;
+var rainInfo = null, rainFetched = 0, radarCoverage = 0;
+var wxRequestId = 0, metarRequestId = 0, reportGeneration = 0, reportRequestedAt = 0;
+var wxSourceAt = 0, metarSourceAt = 0, wxSourceKey = '', metarSourceKey = '';
 var wxGrid = null, wxGridKey = '', wxGridAt = 0, wxGridFailed = false;
-var metars = null, metarKey = '', metarAt = 0, metarFailed = false;
+var metars = null, metarKey = '', metarAt = 0, metarFailed = false, metarEmptyAt = null;
 var panWeatherGeneration = 0, panWeatherPending = false;
 var notice = '', photoViewport = null;
 
-function demo() { return !!S.demo; }
 function home() { return S.home || { lat: 32.1161, lon: -110.9410 }; }
 function ringColor() { return S.ringRgb || RING_COLORS[S.ring].rgb; }
 
@@ -119,6 +162,7 @@ function destPoint(lat, lon, bearingDeg, nm) {
 
 /* ---------------------------------------------------------------- layout */
 function layout() {
+  var oldW = W, oldH = H;
   W = window.innerWidth; H = window.innerHeight;
   DPR = Math.min(window.devicePixelRatio || 1, 3);
   canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
@@ -126,6 +170,7 @@ function layout() {
   portrait = H > W;
   document.body.classList.toggle('portrait', portrait);
   document.body.classList.toggle('landscape', !portrait);
+  if (downAt && (W !== oldW || H !== oldH)) finishMapGesture();
 }
 window.addEventListener('resize', layout);
 window.addEventListener('orientationchange', function () { setTimeout(layout, 150); });
@@ -144,51 +189,83 @@ function api(path, opts) {
     return r;
   });
 }
-function apiJson(path) { return api(path).then(function (r) { return r.status === 204 ? null : r.json(); }); }
+// Bound one same-origin operation through headers AND body. The timer also
+// settles legacy/mocked fetch implementations even if abort alone does not.
+function boundedApi(workFn) {
+  var controller = typeof AbortController === 'function' ? new AbortController() : null;
+  var timer;
+  var deadline = new Promise(function (_, reject) {
+    timer = setTimeout(function () {
+      reject(new Error('Request timed out'));
+      if (controller) controller.abort();
+    }, 15000);
+  });
+  var work;
+  try { work = workFn(controller ? controller.signal : undefined); }
+  catch (error) { work = Promise.reject(error); }
+  return Promise.race([work, deadline]).finally(function () { clearTimeout(timer); });
+}
+function apiOperation(path, consume) {
+  return boundedApi(function (signal) { return api(path, signal ? { signal: signal } : {}).then(consume); });
+}
+function apiJson(path) { return apiOperation(path, function (r) { return r.status === 204 ? null : r.json(); }); }
 
+var tileInFlight = 0, tileDecodedBytes = 0;
+var TILE_LIMIT = 12, TILE_TIMEOUT_MS = 8000, TILE_DECODED_LIMIT = 64 * 1024 * 1024;
 function tile(url) {
-  var now = Date.now();
-  var t = tiles[url];
+  var now = Date.now(), t = tiles[url];
   if (t) t.usedAt = now;
   if (t && t.ok) return t.img;
-  if (t && t.loading) return null;
-  if (t && t.failed && (t.tries >= 5 || now < t.retryAt)) return null;
+  if (t && (t.loading || (t.failed && (t.tries >= 5 || now < t.retryAt)))) return null;
+  if (tileInFlight >= TILE_LIMIT) return null;
   t = t || (tiles[url] = { tries: 0, usedAt: now });
-  tiles[url] = t;
-  t.gen = (t.gen || 0) + 1;
-  var gen = t.gen;
-  t.img = new Image();
-  t.ok = false;
-  t.failed = false;
-  t.loading = true;
-  t.img.crossOrigin = 'anonymous';
-  t.img.onload = function () {
-    if (t.gen !== gen) return;
-    t.ok = true; t.loading = false; t.failed = false; t.tries = 0;
-  };
-  t.img.onerror = function () {
-    if (t.gen !== gen) return;
-    t.loading = false; t.ok = false; t.failed = true;
-    t.tries = (t.tries || 0) + 1;
+  var img = new Image();
+  t.img = img; t.ok = false; t.failed = false; t.loading = true;
+  tileInFlight++;
+  img.crossOrigin = 'anonymous';
+  function finish(loaded, timedOut) {
+    if (!t.loading || t.img !== img) return;
+    clearTimeout(deadline);
+    img.onload = img.onerror = null;
+    tileInFlight--;
+    t.loading = false;
+    var bytes = img.naturalWidth * img.naturalHeight * 4;
+    if (loaded && Number.isFinite(bytes) && bytes > 0 && bytes <= TILE_DECODED_LIMIT) {
+      t.ok = true; t.tries = 0; t.bytes = bytes; tileDecodedBytes += bytes; pruneTiles();
+      return;
+    }
+    t.img = null; t.failed = true;
+    if (timedOut) {
+      if (img.removeAttribute) img.removeAttribute('src');
+      else img.src = '';
+    }
+    t.tries++;
     var wait = [3000, 6000, 12000, 12000, 12000][t.tries - 1] || 12000;
     t.retryAt = t.tries >= 5 ? Infinity : Date.now() + wait;
-  };
-  t.img.src = url;
+  }
+  var deadline = setTimeout(function () { finish(false, true); }, TILE_TIMEOUT_MS);
+  img.onload = function () { finish(true, false); };
+  img.onerror = function () { finish(false, false); };
+  img.src = url;
   return null;
 }
 function resetTileRetries() {
-  var keys = Object.keys(tiles);
-  for (var i = 0; i < keys.length; i++) {
-    var t = tiles[keys[i]];
-    if (t && t.failed) { t.tries = 0; t.retryAt = 0; t.loading = false; }
-  }
+  Object.keys(tiles).forEach(function (url) {
+    var t = tiles[url];
+    if (t.failed) { t.tries = 0; t.retryAt = 0; }
+  });
 }
 function pruneTiles() {
   var keys = Object.keys(tiles);
-  if (keys.length <= 900) return;
+  if (keys.length <= 900 && tileDecodedBytes <= TILE_DECODED_LIMIT) return;
   keys.sort(function (a, b) { return tiles[a].usedAt - tiles[b].usedAt; });
-  /* Keep recently drawn tiles (including parents) instead of blanking the whole map. */
-  for (var i = 0; i < keys.length - 750; i++) delete tiles[keys[i]];
+  var count = keys.length, maxCount = count > 900 ? 750 : 900;
+  for (var i = 0; i < keys.length && (count > maxCount || tileDecodedBytes > TILE_DECODED_LIMIT); i++) {
+    var key = keys[i], t = tiles[key];
+    if (t.loading) continue;
+    tileDecodedBytes -= t.bytes || 0;
+    delete tiles[key]; count--;
+  }
 }
 setInterval(pruneTiles, 15000);
 
@@ -265,7 +342,7 @@ function drawCachedPhotoChildren(z, x, y, sx, sy, size, minDetail, coverage) {
     else coverage.missing += rect.area;
   }
 }
-function photoLoading(url) { return !!(tiles[url] && tiles[url].loading); }
+function photoLoading(url) { return !tiles[url] ? tileInFlight >= TILE_LIMIT : tiles[url].loading; }
 function drawPhotoLayer() {
   var minZ = 2, maxZ = 14, sc = scale();
   var requestedZ = Math.round(Math.log(sc * DPR / 256) / Math.LN2);
@@ -339,7 +416,6 @@ function viewportRadiusNm(lat, lon) {
 }
 var viewportAircraftRequest = null;
 function trafficCoverageNotice() {
-  if (demo()) return '';
   var searched = lastAircraftCoverage;
   var confirmed = searched && Number.isFinite(searched.lat) && Number.isFinite(searched.lon) &&
       Number.isFinite(searched.radius) && searched.radius > 0;
@@ -496,10 +572,48 @@ function aircraftPrivacyRestricted(row) {
     /(?:^|[_ -])(?:other|trackfile|temporary|masked|non[-_]?icao|icao[_ -]nt)(?:$|[_ -])/i.test(kind) ||
     /^(?:BLOCKED|MASKED|REDACTED|PRIVATE|LADD|PIA)(?:\b|[_-])/i.test(label);
 }
-function ingest(list, prov, now, sourceLagMs, coverage) {
-  lastSourceLagMs = sourceLagMs || 0;
+var newestAircraftStamp = Object.create(null), lastAircraftScanEmpty = false;
+var aircraftRetryAt = 0;
+function aircraftSource(response) {
+  var raw = response.headers && response.headers.get('X-Flight-Aircraft-Source');
+  return raw === 'adsb.lol' || raw === 'airplanes.live' ? raw : 'Aircraft feed';
+}
+function liveAircraftStale(a, now) {
+  return positionStale(a, now) || (!feedOk && feedFails > 0);
+}
+function expireLiveAircraft(now) {
+  var changed = false;
+  for (var h in aircraft) {
+    if (h !== followHex && now - aircraft[h].seenAt > 60000) { delete aircraft[h]; changed = true; }
+  }
+  if (changed) {
+    order = Object.keys(aircraft);
+    if (selected && !aircraft[selected]) selectAircraft('');
+  }
+}
+function applyAircraftMessage(a, r, at) {
+  if (!Number.isFinite(at)) return;
+  var times = a.messageTimes || (a.messageTimes = Object.create(null));
+  function field(key, valid, update) {
+    if (valid && (!Number.isFinite(times[key]) || at > times[key])) {
+      times[key] = at; update();
+    }
+  }
+  field('call', typeof r.flight === 'string' && r.flight.length <= 16,
+    function () { a.callsign = r.flight.trim(); });
+  field('ground', r.alt_baro === 'ground' || Number.isFinite(r.alt_baro), function () {
+    a.ground = r.alt_baro === 'ground'; a.altKnown = Number.isFinite(r.alt_baro);
+    a.alt = a.altKnown ? r.alt_baro : 0;
+  });
+  field('squawk', typeof r.squawk === 'string' && /^[0-7]{4}$/.test(r.squawk),
+    function () { a.squawk = r.squawk; });
+  field('emergency', typeof r.emergency === 'string' &&
+    /^(none|general|lifeguard|minfuel|nordo|unlawful|downed|reserved)$/.test(r.emergency),
+    function () { a.emergFlag = r.emergency !== 'none'; });
+  a.emergency = !!squawkEmergency(a.squawk) || !!a.emergFlag;
+}
+function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
   var seen = {}, restricted = new Set();
-  provider = prov;
   list.forEach(function (row) {
     if (!row || typeof row.hex !== 'string' || !/^~?[0-9a-f]{6}$/i.test(row.hex) ||
         !aircraftPrivacyRestricted(row)) return;
@@ -510,44 +624,51 @@ function ingest(list, prov, now, sourceLagMs, coverage) {
       prior.reg = prior.type = prior.detailModel = '';
     }
   });
+  if (obsolete) {
+    if (selected && restricted.has(selected)) { detailCancel(); detailLookup = ''; renderDetail(); }
+    return;
+  }
+  provider = prov;
+  lastSourceLagMs = sourceLagMs || 0;
   for (var i = 0; i < list.length; i++) {
     var r = list[i];
-    if (!r || !Number.isFinite(r.lat) || !Number.isFinite(r.lon) || Math.abs(r.lat) > 90 || Math.abs(r.lon) > 180 || !r.hex) continue;
-    var hex = String(r.hex).toLowerCase();
+    if (!r || typeof r.hex !== 'string' || !/^~?[a-f0-9]{6}$/i.test(r.hex)) continue;
+    var hex = r.hex.toLowerCase(), a = aircraft[hex];
+    var msgAge = Number.isFinite(r.seen) && r.seen >= 0 ? r.seen * 1000 + lastSourceLagMs : Infinity;
+    var msgAt = msgAge <= 30000 ? now - msgAge : null;
+    if (a) {
+      applyAircraftMessage(a, r, msgAt);
+      if (restricted.has(hex) || replayHistory.identityHeld(hex, now)) a.callsign = '';
+    }
+    if (!Number.isFinite(r.lat) || !Number.isFinite(r.lon) || Math.abs(r.lat) > 90 || Math.abs(r.lon) > 180) continue;
     seen[hex] = true;
-    var a = aircraft[hex];
     var posAge = Number.isFinite(r.seen_pos) && r.seen_pos >= 0 ? r.seen_pos + lastSourceLagMs / 1000 : null;
     var posAt = posAge === null ? null : now - posAge * 1000;
-    /* A retained Follow target may only move on a current, non-regressing fix. */
-    if (hex === followHex && a && (posAt === null || posAge > 60 ||
-        (a.seenAt !== null && (posAt < a.seenAt || (a.missing && posAt === a.seenAt))))) {
-      a.missing = true;
+    /* Duplicate snapshots are not fresh observations and do not move
+       a marker, advance its clock, or revive a missing aircraft. */
+    if (posAt === null || posAge > 60 || (a && Number.isFinite(a.seenAt) && posAt <= a.seenAt))
       continue;
-    }
     if (!a) {
-      a = aircraft[hex] = { hex: hex, dLat: r.lat, dLon: r.lon, trail: [], first: now };
+      a = aircraft[hex] = { hex: hex, dLat: r.lat, dLon: r.lon, trail: [], first: now, callsign: '', squawk: '' };
     }
     var changed = a.lat !== r.lat || a.lon !== r.lon;
-    a.callsign = String(r.flight || '').trim();
+    applyAircraftMessage(a, r, msgAt === null && r.seen === undefined ? posAt : msgAt);
     a.detailPublic = Number.isInteger(r.dbFlags) && r.dbFlags >= 0 && r.dbFlags < 256;
-    a.detailRestricted = restricted.has(hex) || aircraftPrivacyRestricted(r);
+    a.detailRestricted = restricted.has(hex) || aircraftPrivacyRestricted(r) ||
+      replayHistory.identityHeld(hex, now);
     a.reg = a.detailRestricted ? '' : detailLabel(r.r, 16);
     a.type = a.detailRestricted ? '' : detailLabel(r.t, 8).toUpperCase();
     a.detailModel = a.detailRestricted ? '' : detailLabel(r.desc, 90);
-    a.ground = r.alt_baro === 'ground';
-    a.altKnown = typeof r.alt_baro === 'number';
-    a.alt = a.altKnown ? r.alt_baro : 0;
+    if (a.detailRestricted) { a.callsign = ''; a.detailPublic = false; }
     a.gs = typeof r.gs === 'number' ? r.gs : -1;
     var tr = typeof r.track === 'number' ? r.track : (typeof r.true_heading === 'number' ? r.true_heading : (typeof r.mag_heading === 'number' ? r.mag_heading : null));
     a.track = tr;
-    a.squawk = r.squawk || '';
     a.category = r.category || '';
     a.mil = !!(r.dbFlags & 1);
-    a.emergFlag = !!(r.emergency && r.emergency !== 'none');
-    a.emergency = !!squawkEmergency(a.squawk) || a.emergFlag;
     a.lat = r.lat; a.lon = r.lon;
     a.seenPos = posAge;
     a.seenAt = posAt;
+    a.positionSource = prov === 'adsb.lol' || prov === 'airplanes.live' ? prov : '';
     a.missing = false;
     a.lastSeen = now;
     if (changed || !a.trail.length) {
@@ -568,12 +689,14 @@ function ingest(list, prov, now, sourceLagMs, coverage) {
   for (var h in aircraft) {
     if (seen[h]) continue;
     aircraft[h].missing = true;
-    /* Retain only the requested target indefinitely, not every missing aircraft. */
-    if (h !== followHex && now - aircraft[h].lastSeen > 60000) delete aircraft[h];
   }
+  expireLiveAircraft(now);
   order = Object.keys(aircraft);
   lastUpdate = now;
-  if (coverage) lastAircraftCoverage = coverage;
+  if (coverage) {
+    lastAircraftCoverage = coverage;
+    lastAircraftScanEmpty = list.length === 0;
+  }
   scanAlerts(now / 1000);
   /* A different callsign, privacy flag, provider, or expired observation
      invalidates the card's standing data without triggering another fetch. */
@@ -586,51 +709,25 @@ function ingest(list, prov, now, sourceLagMs, coverage) {
   }
 }
 
-/* Demo simulation: deterministic traffic around home, moving continuously. */
-var demoSeed = null, crowdN = 0;
-function demoTraffic(now) {
-  if (!demoSeed) {
-    demoSeed = [];
-    var cs = [['SWA1423', 'B738', 'A3'], ['AAL2207', 'A321', 'A3'], ['UAL88', 'B739', 'A3'], ['N172SP', 'C172', 'A1'],
-              ['DRONE7', 'QUAD', 'B6'], ['LIFE2', 'EC35', 'A7'], ['GLIDE', 'AS21', 'B1'], ['VIPER1', 'F16', 'A6'],
-              ['FDX55', 'B77L', 'A5'], ['TWR', 'GVEH', 'C1'], ['DAL512', 'B752', 'A3'], ['N8642E', 'SR22', 'A1']];
-    for (var i = 0; i < cs.length; i++) {
-      demoSeed.push({ hex: 'd' + (0xa0000 + i * 7919).toString(16), flight: cs[i][0], t: cs[i][1], category: cs[i][2],
-        brg: (i * 67 + 15) % 360, dist: S.range / 10 * (0.2 + 0.72 * ((i * 5) % 12) / 11), spd: 0, hdg: (i * 113 + 40) % 360,
-        gs: cs[i][2] === 'C1' ? 12 : cs[i][2] === 'A1' || cs[i][2] === 'B1' ? 95 : cs[i][2] === 'A6' ? 420 : 260,
-        alt: cs[i][2] === 'C1' ? 'ground' : 1800 + (i * 5300) % 36000, turn: (i % 3 - 1) * 0.25, sq: '1200', r: 'N' + (100 + i) + 'FW' });
-    }
-    demoSeed[3].sq = '7700';
-    for (var k = 0; k < crowdN; k++) {
-      demoSeed.push({ hex: ('c' + (0xb0000 + k * 97).toString(16)).slice(0, 6), flight: 'N' + (1000 + k), t: 'C172', category: 'A1',
-        brg: (k * 13) % 360, dist: (k % 12) * 0.22, spd: 0, hdg: (k * 29) % 360, gs: 110,
-        alt: 4000 + (k % 18) * 900, turn: 0, sq: '1200', r: 'N' + (1000 + k) });
-    }
-    demoSeed.t0 = now;
-  }
-  var dt = (now - demoSeed.t0) / 1000;
-  var out = [];
-  for (var j = 0; j < demoSeed.length; j++) {
-    var d = demoSeed[j];
-    var p = destPoint(home().lat, home().lon, d.brg, d.dist);
-    var hdg = d.hdg + d.turn * dt;
-    /* integrate along heading in small steps for a curved path */
-    var steps = 20, stepNm = d.gs * dt / 3600 / steps;
-    for (var s = 0; s < steps; s++) { p = destPoint(p.lat, p.lon, hdg - d.turn * dt * (steps - s) / steps, stepNm); }
-    var away = haversineNm(home().lat, home().lon, p.lat, p.lon);
-    if (away > S.range / 10 * 1.05) { d.brg = (hdg + 180) % 360; d.hdg = (hdg + 180) % 360; d.dist = away * 0.98; d.turn = -d.turn; demoSeed.t0 = now; p = destPoint(home().lat, home().lon, d.brg, d.dist); hdg = d.hdg; }
-    out.push({ hex: d.hex, flight: d.flight, t: d.t, r: d.r, category: d.category, lat: p.lat, lon: p.lon, alt_baro: d.alt,
-      gs: d.gs, track: (hdg + 360) % 360, squawk: d.sq, seen_pos: 0.4, emergency: 'none' });
-  }
-  return out;
-}
-
 // Keep one network operation per exact query already underway. Reattaching to it
 // transfers display eligibility, not data between different viewport queries.
 function requestAircraft(path) {
   var existing = pendingAircraft.get(path);
   if (existing) return existing;
-  var promise = apiJson(path).catch(function (error) {
+  var promise = apiOperation(path, function (response) {
+    var source = aircraftSource(response);
+    return (response.status === 204 ? Promise.resolve(null) : response.json()).then(function (data) {
+      var sameOrigin = false;
+      try {
+        var delivered = new URL(response.url);
+        sameOrigin = response.status === 200 && response.redirected === false &&
+          delivered.origin === window.location.origin && delivered.pathname === '/api/adsb' &&
+          delivered.search === path.slice(path.indexOf('?'));
+      } catch (_) { /* No verified delivery origin. */ }
+      return { data: data, source: source,
+        privacyEligible: sameOrigin && (source === 'adsb.lol' || source === 'airplanes.live') };
+    });
+  }).catch(function (error) {
     if (error && error.status === 429) noteAdsbQuota(error.retryAfter, Date.now());
     throw error;
   }).finally(function () { pendingAircraft.delete(path); });
@@ -659,18 +756,12 @@ function providerLagMs(stamp, received) {
 }
 function poll(ticket) {
   if (ticket === undefined) ticket = ++pollGeneration;
-  if (ticket !== pollGeneration || mapGestureInProgress()) return;
+  if (ticket !== pollGeneration || mapGestureInProgress() || document.visibilityState === 'hidden') return;
   var now = Date.now();
-  if (demo()) {
+  var retryAt = Math.max(adsbRetryUntil, aircraftRetryAt);
+  if (now < retryAt) {
     releasePendingMapWeather();
-    ingest(demoTraffic(now), 'Demo simulation', now);
-    feedOk = true;
-    schedule(1000);
-    return;
-  }
-  if (now < adsbRetryUntil) {
-    releasePendingMapWeather();
-    schedule(adsbRetryUntil - now);
+    schedule(retryAt - now);
     return;
   }
   var c = followHex ? (aircraft[followHex] || view) : (freeMap ? view : home());
@@ -682,15 +773,32 @@ function poll(ticket) {
   var response = requestAircraft('/api/adsb?lat=' + lat + '&lon=' + lon + '&dist=' + dist);
   // Dispatch ADS-B before optional weather, without serializing either response.
   releasePendingMapWeather();
-  response.then(function (d) {
+  response.then(function (result) {
     if (viewportAircraftRequest === pending) viewportAircraftRequest = null;
-    if (ticket !== pollGeneration) return;
+    var d = result.data;
+    if (ticket !== pollGeneration) {
+      // A completed, trusted request can revoke an identity, but cannot
+      // publish observations, coverage, provider status, or scheduling.
+      if (result.privacyEligible && d && Array.isArray(d.ac))
+        recordLiveReplay(d, Date.now(), true, true);
+      return;
+    }
     if (!d || !Array.isArray(d.ac)) throw new Error('bad feed');
-    feedOk = true; feedFails = 0;
     var received = Date.now();
-    ingest(d.ac, 'adsb.lol', received, providerLagMs(d.now, received),
-      { lat: +lat, lon: +lon, radius: dist, receivedAt: received });
-    recordLiveReplay(d, received);
+    var stamp = typeof d.now === 'number' && Number.isFinite(d.now) ?
+      (d.now >= 1e12 ? d.now : d.now >= 1e9 ? d.now * 1000 : 0) : 0;
+    var source = result.source, known = source === 'adsb.lol' || source === 'airplanes.live';
+    var invalidTime = !stamp || stamp > received || received - stamp > 30000;
+    var obsolete = invalidTime || (known && stamp < (newestAircraftStamp[source] || 0));
+    if (invalidTime) {
+      feedOk = false; feedFails = Math.max(feedFails, 1);
+    } else if (!obsolete) {
+      feedOk = true; feedFails = 0; aircraftRetryAt = 0;
+      if (known) newestAircraftStamp[source] = stamp;
+    }
+    ingest(d.ac, result.source, received, providerLagMs(d.now, received),
+      { lat: +lat, lon: +lon, radius: dist, receivedAt: received }, obsolete);
+    recordLiveReplay(d, received, obsolete);
     schedule(POLL_MS);
   }).catch(function () {
     if (viewportAircraftRequest === pending) viewportAircraftRequest = null;
@@ -698,42 +806,55 @@ function poll(ticket) {
     feedOk = false; feedFails++;
     if (followHex && aircraft[followHex]) aircraft[followHex].missing = true;
     updateChrome();
-    schedule(feedFails <= 1 ? 4000 : feedFails === 2 ? 8000 : 15000);
+    var backoff = feedFails <= 1 ? 4000 : feedFails === 2 ? 8000 : 15000;
+    aircraftRetryAt = Date.now() + backoff;
+    schedule(backoff);
   });
 }
 function schedule(ms) {
   var ticket = ++pollGeneration;
   clearTimeout(pollTimer);
-  if (!demo() && !panWeatherPending) ms = Math.max(ms, adsbRetryUntil - Date.now());
+  if (!panWeatherPending) ms = Math.max(ms, adsbRetryUntil - Date.now());
   // Browsers clamp oversized timer values to a short delay. Keep long provider
   // holds intact by waking at a bounded interval and rechecking in poll().
-  pollTimer = setTimeout(function () { poll(ticket); }, Math.min(ms, 86400000));
+  pollTimer = setTimeout(function () { pollTimer = null; poll(ticket); }, Math.min(ms, 86400000));
 }
 
 /* ---------------------------------------------------------------- alerts (flight_alert_scan parity) */
 function scanAlerts(now) {
-  var emg = null, fresh = false;
+  var emg = null, emergencyHex = '', fresh = false;
+  alertState.seen.forEach(function (lastSeen, hex) {
+    if (now - lastSeen > 1800) alertState.seen.delete(hex);
+  });
   for (var i = 0; i < order.length; i++) {
     var a = aircraft[order[i]];
     if (!a || a.hex.length !== 6) continue;
-    var eligible = !positionStale(a, now * 1000);
-    var code = squawkEmergency(a.squawk);
-    if ((S.alerts & 2) && eligible && (code || a.emergFlag) && !emg) {
-      emg = (code || 'EMERGENCY') + '  ' + (a.callsign || a.hex) + '  SQUAWK ' + (a.squawk || '----');
+    var eligible = !liveAircraftStale(a, now * 1000);
+    var mt = a.messageTimes || {};
+    var code = now * 1000 - mt.squawk <= 30000 ? squawkEmergency(a.squawk) : null;
+    var declared = now * 1000 - mt.emergency <= 30000 && a.emergFlag;
+    a.emergency = !!(eligible && (code || declared));
+    if ((S.alerts & 2) && a.emergency && !emg) {
+      emergencyHex = a.hex;
+      emg = (code || 'EMERGENCY') + '  ' + (a.detailRestricted ? 'Identity withheld' : a.callsign || a.hex) + '  SQUAWK ' + (a.squawk || '----');
     }
-    if (!alertState.seen[a.hex] && eligible) {
-      alertState.seen[a.hex] = true;
-      if (alertState.primed) {
-        alertState.text = 'NEW AIRCRAFT  ' + (a.callsign || a.hex).slice(0, 16);
+    var first = !a.alertNotified && !alertState.seen.has(a.hex);
+    if (eligible && (first || alertState.seen.has(a.hex))) {
+      a.alertNotified = true;
+      if (first && alertState.seen.size >= 1024) alertState.seen.delete(alertState.seen.keys().next().value);
+      if (!first) alertState.seen.delete(a.hex);
+      alertState.seen.set(a.hex, now);
+      if (first && alertState.primed) {
+        alertState.text = 'NEW AIRCRAFT  ' + (a.detailRestricted ? 'Identity withheld' : a.callsign || a.hex).slice(0, 16);
         alertState.until = now + 10; alertState.hex = a.hex;
       }
     }
     if (eligible && a.hex === alertState.hex) fresh = true;
   }
   alertState.primed = true;
-  if (emg) { banner = { text: emg, emergency: true }; return; }
+  if (emg) { banner = { text: emg, emergency: true, hex: emergencyHex }; return; }
   if (!fresh) alertState.until = 0;
-  if ((S.alerts & 1) && alertState.text && now < alertState.until) { banner = { text: alertState.text, emergency: false }; return; }
+  if ((S.alerts & 1) && alertState.text && now < alertState.until) { banner = { text: alertState.text, emergency: false, hex: alertState.hex }; return; }
   banner = null;
 }
 
@@ -743,7 +864,7 @@ function glide(dt) {
   for (var i = 0; i < order.length; i++) {
     var a = aircraft[order[i]];
     if (!a) continue;
-    if (a.hex === followHex && positionStale(a, Date.now())) {
+    if (liveAircraftStale(a, Date.now())) {
       /* Do not continue projecting a missing target as live traffic. */
       a.dLat = a.lat; a.dLon = a.lon;
       continue;
@@ -753,11 +874,16 @@ function glide(dt) {
     if (a.gs > 1 && a.track !== null && !a.ground) t = destPoint(a.lat, a.lon, a.track, a.gs * age / 3600);
     /* limit extrapolation jumps */
     a.dLat += (t.lat - a.dLat) * k;
-    var dl = t.lon - a.dLon; if (dl > 180) dl -= 360; if (dl < -180) dl += 360;
-    a.dLon += dl * k;
+    a.dLon = normalizeLongitude(a.dLon + shortestLongitudeDelta(a.dLon, t.lon) * k);
   }
 }
 
+function normalizeLongitude(lon) {
+  return lon >= -180 && lon <= 180 ? lon : ((lon + 180) % 360 + 360) % 360 - 180;
+}
+function shortestLongitudeDelta(from, to) {
+  return normalizeLongitude(to - from);
+}
 /* Follow camera: ease from the centre at follow start to the gliding aircraft, then lock. */
 function updateCamera(dt, now) {
   var f = followHex && aircraft[followHex] ? aircraft[followHex] : null;
@@ -768,75 +894,179 @@ function updateCamera(dt, now) {
       var p = clamp((now - acquireStart) / 1500, 0, 1);
       var e = p * p * (3 - 2 * p);
       view.lat = acquireFrom.lat + (f.dLat - acquireFrom.lat) * e;
-      view.lon = acquireFrom.lon + (f.dLon - acquireFrom.lon) * e;
+      view.lon = p >= 1 ? f.dLon : normalizeLongitude(acquireFrom.lon + shortestLongitudeDelta(acquireFrom.lon, f.dLon) * e);
       if (p >= 1) followLocked = true;
     } else { view.lat = f.dLat; view.lon = f.dLon; }
   } else if (!followHex && !freeMap) {
     var kk = 1 - Math.exp(-dt / 0.6);
     view.lat += (home().lat - view.lat) * kk;
-    var d = home().lon - view.lon; view.lon += d * kk;
-    if (Math.abs(home().lat - view.lat) < 1e-7) { view.lat = home().lat; view.lon = home().lon; }
+    var d = shortestLongitudeDelta(view.lon, home().lon);
+    view.lon = normalizeLongitude(view.lon + d * kk);
+    if (Math.abs(home().lat - view.lat) < 1e-7 && Math.abs(d) < 1e-7) { view.lat = home().lat; view.lon = home().lon; }
   }
 }
 
 /* ---------------------------------------------------------------- weather layers data */
+function weatherSourceMs(value, utcDefault) {
+  var stamp = 0;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    stamp = value >= 1e12 ? value : value >= 1e9 ? value * 1000 : 0;
+  } else if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})?$/.test(value)) {
+    var hasZone = /(?:Z|[+-]\d{2}:\d{2})$/.test(value);
+    if (hasZone || utcDefault) stamp = Date.parse(value + (hasZone ? '' : 'Z'));
+  }
+  return Number.isFinite(stamp) && stamp > 0 && stamp <= Date.now() + 120000 ? stamp : 0;
+}
+function weatherFresh(stamp, maxAge) {
+  return stamp > 0 && Date.now() - stamp <= maxAge;
+}
+function weatherUTC(stamp) { return (new Date(stamp)).toISOString().slice(11, 16) + 'Z'; }
+/* weather-clock helpers end */
 function viewKey() { return view.lat.toFixed(1) + ',' + view.lon.toFixed(1) + ',' + S.range; }
+function weatherCanFetch() {
+  return document.visibilityState === 'visible' && navigator.onLine !== false;
+}
+var wxPointClock = new Map(), wxOlder = false, wxEmptyAt = null;
+function wrapWeatherLon(lon) { return ((lon + 180) % 360 + 360) % 360 - 180; }
 function fetchWxGrid() {
-  if (panWeatherPending || mapGestureInProgress()) return;
+  if (!weatherCanFetch() || panWeatherPending || mapGestureInProgress()) return;
   var key = viewKey(), generation = panWeatherGeneration;
-  if (key === wxGridKey && Date.now() - wxGridAt < 600000) return;
+  if (key === wxGridKey && Date.now() - wxGridAt < 300000) return;
   wxGridKey = key; wxGridAt = Date.now();
+  var requestId = ++wxRequestId;
   var cols = 7, rows = 5, lats = [], lons = [], pts = [];
   var halfNm = S.range / 10 * Math.max(W, H) / Math.min(W, H) * 0.75;
   for (var r = 0; r < rows; r++) for (var c = 0; c < cols; c++) {
     var fx = cols > 1 ? c / (cols - 1) * 2 - 1 : 0, fy = rows > 1 ? 1 - r / (rows - 1) * 2 : 0;
-    var lat = view.lat + fy * halfNm / 60;
-    var lon = view.lon + fx * halfNm / (60 * Math.max(0.1, Math.cos(view.lat * D2R)));
+    var lat = clamp(view.lat + fy * halfNm / 60, -90, 90);
+    var lon = wrapWeatherLon(view.lon + fx * halfNm / (60 * Math.max(0.1, Math.cos(view.lat * D2R))));
     lats.push(lat.toFixed(3)); lons.push(lon.toFixed(3)); pts.push({ lat: lat, lon: lon });
   }
-  var q = demo() ? null : '/api/weather?latitude=' + lats.join(',') + '&longitude=' + lons.join(',') +
+  var q = '/api/weather?latitude=' + lats.join(',') + '&longitude=' + lons.join(',') +
     '&current=temperature_2m,wind_speed_10m,wind_direction_10m,cloud_cover,precipitation&temperature_unit=fahrenheit&wind_speed_unit=kn';
   var done = function (arr) {
-    if (generation !== panWeatherGeneration || key !== wxGridKey) return;
-    wxGrid = pts.map(function (p, i) {
+    if (generation !== panWeatherGeneration || key !== wxGridKey || requestId !== wxRequestId) return;
+    wxOlder = false;
+    wxEmptyAt = Array.isArray(arr) && arr.length === 0 ? Date.now() : null;
+    if (wxEmptyAt !== null) {
+      wxGrid = []; wxSourceAt = 0; wxSourceKey = key; wxGridFailed = false;
+      return;
+    }
+    var next = pts.map(function (p, i) {
       var cur = arr && arr[i] && arr[i].current ? arr[i].current : {};
-      return { lat: p.lat, lon: p.lon, temp: cur.temperature_2m, wind: cur.wind_speed_10m, dir: cur.wind_direction_10m,
+      var hasSample = Number.isFinite(cur.temperature_2m) || Number.isFinite(cur.cloud_cover) ||
+        Number.isFinite(cur.precipitation) || (Number.isFinite(cur.wind_speed_10m) && Number.isFinite(cur.wind_direction_10m));
+      var at = hasSample ? weatherSourceMs(cur.time, true) : 0;
+      if (at) {
+        var pointKey = lats[i] + ',' + lons[i], previous = wxPointClock.get(pointKey);
+        if (previous && at < previous) { wxOlder = true; at = 0; }
+        else {
+          wxPointClock.delete(pointKey); wxPointClock.set(pointKey, at);
+          if (wxPointClock.size > 4096) wxPointClock.delete(wxPointClock.keys().next().value);
+        }
+      }
+      return { lat: p.lat, lon: p.lon, sourceAt: at, temp: cur.temperature_2m, wind: cur.wind_speed_10m, dir: cur.wind_direction_10m,
                cloud: cur.cloud_cover, precip: cur.precipitation };
     });
+    var sourceAt = next.reduce(function (m, p) { return p.sourceAt ? Math.max(m, p.sourceAt) : m; }, 0);
+    wxGrid = next; wxSourceAt = sourceAt; wxSourceKey = key;
     wxGridFailed = false;
   };
-  if (demo()) {
-    done(pts.map(function (p, i) { return { current: { temperature_2m: 68 + (i % 5) * 2, wind_speed_10m: 6 + (i % 4) * 3,
-      wind_direction_10m: (220 + i * 7) % 360, cloud_cover: (i * 13) % 90, precipitation: i % 9 === 0 ? 1.2 : 0 } }; }));
-    return;
-  }
-  apiJson(q).then(function (d) { done(Array.isArray(d) ? d : [d]); }).catch(function () { if (generation === panWeatherGeneration && key === wxGridKey) wxGridFailed = true; });
+  apiOperation(q, function (r) { return r.status === 204 ? [] : r.json(); }).then(function (d) {
+    done(Array.isArray(d) ? d : [d]);
+  }).catch(function () {
+    if (generation === panWeatherGeneration && key === wxGridKey && requestId === wxRequestId) wxGridFailed = true;
+  });
+}
+var metarGroup = null, metarQueued = false, metarPartial = false, metarOlder = false;
+var metarStationClock = new Map();
+function metarBounds(lat, lon, dLat, dLon) {
+  var south = clamp(lat - dLat, -90, 90).toFixed(3), north = clamp(lat + dLat, -90, 90).toFixed(3);
+  var west = +(wrapWeatherLon(lon) - dLon).toFixed(3), east = +(wrapWeatherLon(lon) + dLon).toFixed(3);
+  var spans = west < -180 ? [[west + 360, 180], [-180, east]] :
+    east > 180 ? [[west, 180], [-180, east - 360]] : [[west, east]];
+  return spans.filter(function (span) { return span[0] < span[1] && +south < +north; }).map(function (span) {
+    return '/api/metar?bbox=' + [south, span[0].toFixed(3), north, span[1].toFixed(3)].join(',');
+  });
 }
 function fetchMetars() {
-  if (panWeatherPending || mapGestureInProgress()) return;
+  if (!weatherCanFetch() || panWeatherPending || mapGestureInProgress()) return;
   var key = viewKey(), generation = panWeatherGeneration;
   if (key === metarKey && Date.now() - metarAt < 300000) return;
+  if (metarGroup) { metarQueued = true; return; }
   metarKey = key; metarAt = Date.now();
+  var requestId = ++metarRequestId;
   var halfNm = S.range / 10 * 1.8;
   var dLat = halfNm / 60, dLon = halfNm / (60 * Math.max(0.1, Math.cos(view.lat * D2R)));
-  if (demo()) {
-    metars = [
-      { icaoId: 'KTUS', lat: 32.1161, lon: -110.9410, fltCat: 'VFR' }, { icaoId: 'KRYN', lat: 32.1422, lon: -111.1746, fltCat: 'VFR' },
-      { icaoId: 'KDMA', lat: 32.1665, lon: -110.8831, fltCat: 'MVFR' }, { icaoId: 'KAVQ', lat: 32.4096, lon: -111.2184, fltCat: 'VFR' }];
-    return;
+  var paths = metarBounds(view.lat, view.lon, dLat, dLon);
+  var halves = new Array(paths.length);
+  function publish() {
+    if (generation !== panWeatherGeneration || key !== metarKey || key !== viewKey() ||
+        requestId !== metarRequestId) return;
+    var results = halves.filter(function (rows) { return Array.isArray(rows); });
+    metarFailed = results.length === 0;
+    metarPartial = results.length > 0 && results.length < paths.length;
+    metarOlder = false;
+    if (metarFailed) return;
+    var stations = new Map(), rawRows = 0;
+    results.forEach(function (rows) {
+      rawRows += rows.length;
+      rows.forEach(function (r) {
+        if (!r || typeof r.icaoId !== 'string' || !/^[A-Z0-9]{4}$/i.test(r.icaoId) ||
+            !Number.isFinite(r.lat) || Math.abs(r.lat) > 90 || !Number.isFinite(r.lon) || Math.abs(r.lon) > 180) return;
+        var id = r.icaoId.toUpperCase(), at = weatherSourceMs(r.obsTime), previous = stations.get(id);
+        if (!previous || at > previous.at) stations.set(id, { at: at, row: Object.assign({}, r, { icaoId: id }) });
+      });
+    });
+    var next = [], stamp = 0;
+    stations.forEach(function (hit, id) {
+      var highWater = metarStationClock.get(id);
+      if (highWater && hit.at > 0 && hit.at < highWater) { metarOlder = true; return; }
+      if (hit.at) {
+        metarStationClock.delete(id); metarStationClock.set(id, hit.at);
+        if (metarStationClock.size > 1024) metarStationClock.delete(metarStationClock.keys().next().value);
+      }
+      next.push(hit.row); stamp = Math.max(stamp, hit.at);
+    });
+    metars = next; metarSourceAt = stamp; metarSourceKey = key; metarEmptyAt = rawRows === 0 && !metarPartial ? Date.now() : null;
   }
-  apiJson('/api/metar?bbox=' + (view.lat - dLat).toFixed(3) + ',' + (view.lon - dLon).toFixed(3) + ',' + (view.lat + dLat).toFixed(3) + ',' + (view.lon + dLon).toFixed(3))
-    .then(function (d) { if (generation !== panWeatherGeneration || key !== metarKey) return; metars = Array.isArray(d) ? d : []; metarFailed = false; })
-    .catch(function () { if (generation === panWeatherGeneration && key === metarKey) metarFailed = true; });
+  metarGroup = boundedApi(function (signal) {
+    return Promise.all(paths.map(function (path, i) {
+      return api(path, signal ? { signal: signal } : {}).then(function (r) { return r.status === 204 ? [] : r.json(); })
+        .then(function (rows) { if (Array.isArray(rows)) halves[i] = rows; }, function () {});
+    }));
+  }).then(publish, publish).finally(function () {
+    metarGroup = null;
+    if (metarQueued) { metarQueued = false; if (S.layers & 16) fetchMetars(); }
+  });
 }
 function fetchRain() {
-  if (Date.now() - rainFetched < 300000 && rainInfo) return;
+  if (!weatherCanFetch()) return;
+  if (rainInfo && (rainInfo.state === 'loading' || Date.now() - rainFetched < 300000)) return;
   rainFetched = Date.now();
+  radarCoverage = 0;
+  rainInfo = { frame: null, state: 'loading' };
   apiJson('/api/rainviewer').then(function (d) {
     var past = d && d.radar && d.radar.past;
-    if (past && past.length) rainInfo = { host: d.host || 'https://tilecache.rainviewer.com', frame: past[past.length - 1], failed: false };
-  }).catch(function () { if (rainInfo) rainInfo.failed = true; else rainInfo = { failed: true }; });
+    if (!Array.isArray(past) || !past.length) {
+      rainInfo = { frame: null, state: Array.isArray(past) ? 'empty' : 'failed' };
+      return;
+    }
+    var best = null, time = 0;
+    past.forEach(function (frame) {
+      var stamp = frame && weatherSourceMs(frame.time);
+      if (stamp > time && /^\/v2\/radar\/[a-f0-9]{6,32}$/.test(frame.path || '')) { best = frame; time = stamp; }
+    });
+    if (!best) { rainInfo = { frame: null, state: 'failed' }; return; }
+    if (time < rainLatestTime) {
+      rainInfo = { frame: null, state: 'stale' }; return;
+    }
+    rainLatestTime = time;
+    rainInfo = { frame: best, state: 'ready' };
+  }).catch(function () { rainInfo = { frame: null, state: 'failed' }; });
 }
+
+var rainLatestTime = 0;
 
 /* ---------------------------------------------------------------- rendering */
 function drawMapGrid() {
@@ -885,19 +1115,9 @@ function drawSectional() {
 
 function drawRain() {
   if (!S.rain) return;
-  if (demo()) {
-    /* simulated precipitation cell */
-    var p = project(home().lat + 0.25, home().lon - 0.35);
-    var r = pxPerNm() * 9;
-    var g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r);
-    g.addColorStop(0, 'rgba(220,40,40,0.9)'); g.addColorStop(0.35, 'rgba(250,200,40,0.8)'); g.addColorStop(0.7, 'rgba(40,180,80,0.7)'); g.addColorStop(1, 'rgba(40,120,220,0)');
-    ctx.save(); ctx.globalAlpha = S.rain === 1 ? 0.45 : 0.75; ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 2 * Math.PI); ctx.fill(); ctx.restore();
-    return;
-  }
-  if (!rainInfo || !rainInfo.frame) return;
+  if (!rainInfo || !rainInfo.frame || !weatherFresh(weatherSourceMs(rainInfo.frame.time), 1200000)) { radarCoverage = 0; return; }
   var path = rainInfo.frame.path;
-  drawTileLayer('rain', function (z, x, y) { return API + '/tiles/rain' + path + '/256/' + Math.min(z, 7) + '/' + x + '/' + y + '/2/1_1.png'; }, 1, 7, S.rain === 1 ? 0.45 : 0.75, null);
+  radarCoverage = drawTileLayer('rain', function (z, x, y) { return API + '/tiles/rain' + path + '/256/' + Math.min(z, 7) + '/' + x + '/' + y + '/2/1_1.png'; }, 1, 7, S.rain === 1 ? 0.45 : 0.75, null);
 }
 
 var radarAnchor = null;
@@ -1019,7 +1239,7 @@ function roundRect(c, x, y, w, h, r) {
   c.quadraticCurveTo(x, y + h, x, y + h - r); c.lineTo(x, y + r); c.quadraticCurveTo(x, y, x + r, y); c.closePath();
 }
 
-var hitBoxes = [];
+var hitBoxes = [], labelHitBoxes = [];
 function labelRank(a, x, y) {
   var rank = 0;
   if (a.hex === selected) rank += 400000;
@@ -1037,8 +1257,11 @@ function labelsOverlap(box, placed) {
   }
   return false;
 }
+function onAircraftCanvas(point, margin) {
+  return point.x >= -margin && point.y >= -margin && point.x <= W + margin && point.y <= H + margin;
+}
 function drawAircraft() {
-  hitBoxes = [];
+  hitBoxes = []; labelHitBoxes = [];
   var span = clamp(Math.min(W, H) / 26, 20, 30);
   ctx.font = '600 12px -apple-system, Helvetica, Arial, sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -1047,14 +1270,17 @@ function drawAircraft() {
     var a = aircraft[order[i]];
     if (!a || !altPasses(a)) continue;
     var p = project(a.dLat, a.dLon);
-    if (p.x < -40 || p.y < -40 || p.x > W + 40 || p.y > H + 40) continue;
+    if (!onAircraftCanvas(p, 40)) continue;
     var followed = a.hex === followHex;
     var drawSpan = followed ? span * 1.15 : span;
-    var col = followed ? '#ff2ed1' : (a.emergency ? '#ff3b30' : ringColor());
-    if (!followed) drawSymbol(ctx, symbolFor(a.category), p.x, p.y, drawSpan, a.track, col, a.hex === selected);
-    var cap = (a.callsign || a.hex.toUpperCase()) + (a.track === null ? ' ?' : '') + (followed && positionStale(a, Date.now()) ? ' · STALE' : '');
+    var stale = liveAircraftStale(a, Date.now());
+    var col = followed ? '#ff2ed1' : stale ? '#94a3b8' : (a.emergency ? '#ff3b30' : ringColor());
+    if (!followed) {
+      drawSymbol(ctx, symbolFor(a.category), p.x, p.y, drawSpan, a.track, col, a.hex === selected);
+      hitBoxes.push({ hex: a.hex, x: p.x, y: p.y, r: Math.max(22, drawSpan) });
+    }
+    var cap = (a.detailRestricted ? 'Identity withheld' : a.callsign || a.hex.toUpperCase()) + (a.track === null ? ' ?' : '') + (stale ? ' · STALE' : '');
     items.push({ a: a, p: p, cap: cap, tw: ctx.measureText(cap).width + 8, ly: p.y + drawSpan / 2 + 11, rank: labelRank(a, p.x, p.y), span: drawSpan, followed: followed });
-    hitBoxes.push({ hex: a.hex, x: p.x, y: p.y, r: Math.max(22, drawSpan) });
   }
   for (var f = 0; f < items.length; f++) {
     if (!items[f].followed) continue;
@@ -1063,6 +1289,7 @@ function drawAircraft() {
     ctx.beginPath(); ctx.arc(fp.p.x, fp.p.y, fp.span * 0.95, 0, 2 * Math.PI);
     ctx.strokeStyle = 'rgba(255,46,209,' + pulse.toFixed(3) + ')'; ctx.lineWidth = 3; ctx.stroke();
     drawSymbol(ctx, symbolFor(fp.a.category), fp.p.x, fp.p.y, fp.span, fp.a.track, '#ff2ed1', true, true);
+    hitBoxes.push({ hex: fp.a.hex, x: fp.p.x, y: fp.p.y, r: Math.max(22, fp.span) });
   }
   items.sort(function (u, v) { return v.rank - u.rank; });
   var placed = [];
@@ -1077,6 +1304,7 @@ function drawAircraft() {
     ctx.fillStyle = 'rgba(4, 14, 24, 0.78)'; ctx.fill();
     ctx.fillStyle = it.a.emergency ? '#ff6b61' : '#e8f7ff';
     ctx.fillText(it.cap, it.p.x, it.ly);
+    labelHitBoxes.push({ hex: it.a.hex, x: it.p.x - it.tw / 2, y: it.ly - 8, w: it.tw, h: 16 });
   }
   for (var m = 0; m < items.length; m++) {
     if (!items[m].followed) continue;
@@ -1086,6 +1314,7 @@ function drawAircraft() {
     ctx.strokeStyle = '#ff2ed1'; ctx.lineWidth = 2; ctx.stroke();
     ctx.fillStyle = '#ff2ed1';
     ctx.fillText(fl.cap, fl.p.x, fl.ly);
+    labelHitBoxes.push({ hex: fl.a.hex, x: fl.p.x - fl.tw / 2 - 1, y: fl.ly - 9, w: fl.tw + 2, h: 18 });
   }
 }
 
@@ -1095,9 +1324,11 @@ function drawWx() {
   ctx.save();
   ctx.font = '600 12px -apple-system, Helvetica, Arial, sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  if (wxGrid && (on & 15)) {
+  if (wxGrid && (on & 15) && !wxGridFailed && wxSourceKey === viewKey()) {
     for (var i = 0; i < wxGrid.length; i++) {
-      var c = wxGrid[i], p = project(c.lat, c.lon);
+      var c = wxGrid[i];
+      if (!weatherFresh(c.sourceAt, 1800000)) continue;
+      var p = project(c.lat, c.lon);
       if (p.x < -40 || p.y < -40 || p.x > W + 40 || p.y > H + 40) continue;
       if ((on & 2) && typeof c.cloud === 'number' && c.cloud >= 10) {
         ctx.beginPath(); ctx.arc(p.x, p.y, 16 + c.cloud * 0.14, 0, 2 * Math.PI);
@@ -1128,10 +1359,10 @@ function drawWx() {
       }
     }
   }
-  if ((on & 16) && metars) {
+  if ((on & 16) && metars && !metarFailed && metarSourceKey === viewKey()) {
     for (var m = 0; m < metars.length; m++) {
       var s = metars[m];
-      if (typeof s.lat !== 'number') continue;
+      if (!Number.isFinite(s.lat) || !Number.isFinite(s.lon) || !weatherFresh(weatherSourceMs(s.obsTime), 5400000)) continue;
       var q = project(s.lat, s.lon);
       if (q.x < -30 || q.y < -30 || q.x > W + 30 || q.y > H + 30) continue;
       var col = s.fltCat === 'VFR' ? '#22c55e' : s.fltCat === 'MVFR' ? '#3b82f6' : s.fltCat === 'IFR' ? '#ef4444' : s.fltCat === 'LIFR' ? '#d946ef' : '#9ca3af';
@@ -1176,10 +1407,13 @@ function updateDynamicText() {
   var now = Date.now();
   if (now - lastTextTick < 500) return;
   lastTextTick = now;
+  expireLiveAircraft(now);
+  scanAlerts(now / 1000);
+  updateTrafficText();
   updateCoverageReadout();
   if (lastUpdate) {
     var age = Math.round((now - lastUpdate) / 1000);
-    var feedStale = !demo() && (!feedOk || now - lastUpdate + lastSourceLagMs > 60000);
+    var feedStale = !feedOk || now - lastUpdate + lastSourceLagMs > 60000;
     $('btm-age').textContent = 'Updated ' + age + ' s ago' + (feedStale ? ' (stale)' : '');
   }
   var d = new Date();
@@ -1192,18 +1426,22 @@ function updateDynamicText() {
   document.body.classList.toggle('has-banner', !!banner);
   if (selected && aircraft[selected]) renderDetail();
   updateFollowChip();
-  show($('demo-badge'), demo());
 }
 
-function visibleCount() {
+function visibleCount(now) {
   var n = 0;
-  for (var i = 0; i < order.length; i++) { var a = aircraft[order[i]]; if (a && altPasses(a)) n++; }
+  for (var i = 0; i < order.length; i++) {
+    var a = aircraft[order[i]];
+    // Count current marker centers on the canvas; the renderer retains
+    // its edge buffer for partially clipped symbols and their labels.
+    if (a && !liveAircraftStale(a, now) && altPasses(a) && onAircraftCanvas(project(a.dLat, a.dLon), 0)) n++;
+  }
   return n;
 }
 function updateFollowChip() {
   var chip = $('follow-chip'), target = aircraft[followHex];
   if (followHex) {
-    chip.textContent = 'FOLLOWING  ' + ((target && target.callsign) || followHex.toUpperCase()) +
+    chip.textContent = 'FOLLOWING  ' + ((target && target.detailRestricted) ? 'Identity withheld' : (target && target.callsign) || followHex.toUpperCase()) +
       (positionStale(target, Date.now()) ? ' · STALE' : '') + '  ×';
     chip.setAttribute('aria-label', 'Stop following' + (positionStale(target, Date.now()) ? ', position stale' : ''));
     show(chip, true);
@@ -1219,6 +1457,18 @@ function updateRangeReadouts() {
   $('btn-range-cycle').textContent = r + ' NM radius';
   $('btm-range').textContent = 'RANGE ' + r + ' NM' + (S.alt ? '  |  ALT ' + ALT_LABELS[S.alt] : '');
 }
+function updateTrafficText() {
+  var now = Date.now(), count = visibleCount(now);
+  var status = 'Traffic unavailable';
+  if (!feedOk && feedFails > 0 || lastUpdate && now - lastUpdate + lastSourceLagMs > 60000)
+    status = 'Traffic stale · latest search unavailable';
+  else if (count) status = count + (controlsOpen ? ' aircraft in map area' : ' aircraft shown');
+  else if (feedOk && lastAircraftScanEmpty && !trafficCoverageNotice())
+    status = 'No aircraft detected in this search';
+  else if (order.length) status = 'No current aircraft shown';
+  else if (trafficCoverageNotice()) status = 'Aircraft coverage not confirmed';
+  if ($('traffic').textContent !== status) $('traffic').textContent = status;
+}
 function updateChrome() {
   updateRangeReadouts();
   $('btn-home').textContent = S.home ? 'Home' : 'Set home location';
@@ -1228,13 +1478,12 @@ function updateChrome() {
   $('btn-wx').classList.toggle('on', !!S.rain);
   $('btn-rain').innerHTML = !S.rain ? 'Weather radar<br>Off' : S.rain === 1 ? 'Weather radar<br>On (45%)' : 'Weather radar<br>On (75%)';
   $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
-  $('btn-demo').textContent = 'Demo simulation: ' + (S.demo ? 'On' : 'Off');
   var online = navigator.onLine !== false;
-  $('btm-wifi').textContent = demo() ? 'Demo mode' : !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)');
+  $('btm-wifi').textContent = !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)');
   var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
   $('home-current').textContent = 'Current home: ' + homeLine;
   $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
-  $('traffic').textContent = order.length ? visibleCount() + ' aircraft shown' : 'Traffic unavailable';
+  updateTrafficText();
   var lbs = document.querySelectorAll('.layer');
   for (var i = 0; i < lbs.length; i++) lbs[i].classList.toggle('on', !!(S.layers & (1 << i)));
   updateFollowChip();
@@ -1286,7 +1535,8 @@ function detailLabel(v, max) {
   return typeof v === 'string' && v.length <= max && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/u.test(v) ? v.trim() : '';
 }
 function detailPublicCall(a) {
-  if (replay || !a || a.detailRestricted || !a.detailPublic || demo() || provider !== 'adsb.lol' || positionStale(a, Date.now())) return '';
+  if (replay || !a || a.detailRestricted || !a.detailPublic || (a.positionSource !== 'adsb.lol' && a.positionSource !== 'airplanes.live') ||
+      (provider !== 'adsb.lol' && provider !== 'airplanes.live') || liveAircraftStale(a, Date.now())) return '';
   var c = a.callsign.toUpperCase();
   return /^[A-Z]{3}[0-9][A-Z0-9]{0,4}$/.test(c) ? c : '';
 }
@@ -1299,12 +1549,17 @@ function detailAirport(row, expected) {
 function detailRouteData(data, call) {
   if (!data || Array.isArray(data) || data.callsign !== call || data.airline_code !== call.slice(0, 3)) return null;
   var codes = typeof data.airport_codes === 'string' ? data.airport_codes.split('-') : [];
-  if (codes.length !== 2 || codes[0] === codes[1] || !codes.every(function (v) { return /^[A-Z][A-Z0-9]{3}$/.test(v); }) ||
-      !Array.isArray(data._airports) || data._airports.length !== 2) return null;
-  var from = detailAirport(data._airports[0], codes[0]), to = detailAirport(data._airports[1], codes[1]);
-  if (!from || !to) return null;
-  var carrier = DETAIL_CARRIERS[data.airline_code];
-  return { route: from + ' → ' + to, airline: carrier ? carrier + ' (' + data.airline_code + ')' : data.airline_code };
+  if (codes.length < 2 || codes.length > 5 || new Set(codes).size !== codes.length ||
+      !codes.every(function (v) { return /^[A-Z][A-Z0-9]{3}$/.test(v); }) ||
+      !Array.isArray(data._airports) || data._airports.length !== codes.length) return null;
+  var airports = new Map();
+  for (var row of data._airports) {
+    if (!row || !codes.includes(row.icao) || airports.has(row.icao)) return null;
+    airports.set(row.icao, row);
+  }
+  var stops = codes.map(function (icao) { return detailAirport(airports.get(icao), icao); });
+  if (!stops.every(Boolean)) return null;
+  return { route: stops.join(' → '), hasStops: stops.length > 2 };
 }
 function detailBoundedJson(response) {
   if (!response.ok) return Promise.resolve(null);
@@ -1411,12 +1666,17 @@ function detailEnrichmentLines(a) {
   var cached = key && key === detailLookup && detailRoutes.get(call);
   var entry = cached && cached.until > Date.now() ? cached.value : null;
   var pending = key && ((detailRequest && detailRequest.key === key) || (detailQueued && detailQueued.key === key));
+  // Standing airline designators are independent of a route entry and do
+  // not establish who operates this particular flight (e.g. codeshares).
+  var code = call.slice(0, 3), airline =
+    code && Object.prototype.hasOwnProperty.call(DETAIL_CARRIERS, code) ?
+      DETAIL_CARRIERS[code] + ' (' + code + ')' : '';
   var model = a.detailRestricted ? '' : a.detailModel || DETAIL_MODELS[a.type];
   return [
     'Make and model: ' + (model || 'Unavailable'),
-    'Airline: ' + (entry ? entry.airline : pending ? 'Checking callsign…' : 'Not listed'),
+    airline ? 'Airline · callsign match: ' + airline : 'Airline: Not listed',
     'Route: ' + (entry ? entry.route : pending ? 'Checking callsign…' : 'Unavailable')
-  ].concat(entry ? ['Likely route · callsign match (VRS standing data)'] : []);
+  ].concat(entry ? [entry.hasStops ? 'Listed itinerary (stops included) · current leg unverified' : 'Likely route · callsign match (VRS standing data)'] : []);
 }
 
 /* ---------------------------------------------------------------- details (flight_aircraft_detail parity) */
@@ -1425,11 +1685,11 @@ function renderDetail() {
   if (!a) return;
   var name = a.detailRestricted ? 'Identity withheld' : a.callsign || a.hex.toUpperCase();
   $('detail-title').textContent = 'AIRCRAFT  /  ' + name;
-  var stale = positionStale(a, Date.now());
+  var stale = liveAircraftStale(a, Date.now());
   var dist = haversineNm(home().lat, home().lon, a.lat, a.lon);
-  var emg = squawkEmergency(a.squawk) || (a.emergFlag ? 'declared' : null);
+  var emg = a.emergency ? squawkEmergency(a.squawk) || 'declared' : null;
   var lines = [
-    (stale ? 'STALE  ' : '') + (provider || 'Aircraft feed'),
+    (stale ? 'STALE  ' : '') + (a.positionSource || 'Aircraft feed (provider unverified)'),
     a.detailRestricted ? 'Aircraft identity withheld' : (a.callsign || 'No callsign') + '  |  ICAO ' + a.hex,
     ...detailEnrichmentLines(a),
     'Position age ' + (a.seenAt === null ? 'Unknown' : Math.max(0, (Date.now() - a.seenAt) / 1000).toFixed(1) + ' s'),
@@ -1517,83 +1777,162 @@ function doFind(q) {
 /* ---------------------------------------------------------------- weather reports */
 function lookupStation(code, fromSettings) {
   code = String(code || '').toUpperCase().replace(/[^A-Z]/g, '');
-  if (code.length !== 4) { $('weather-report').textContent = 'Enter four ICAO letters'; return; }
+  if (fromSettings) { controlsOpen = true; $('station').value = code; }
+  if (code.length !== 4) {
+    ++reportGeneration; station = ''; reportInvalid = true; shownReport = null;
+    $('weather-report').textContent = 'Enter four ICAO letters';
+    if (fromSettings) updateChrome();
+    return;
+  }
   station = code;
+  reportInvalid = false;
+  $('station').value = code;
   var fav = S.favorites.filter(function (f) { return f !== code; });
   fav.unshift(code); S.favorites = fav.slice(0, 3); persist();
-  if (fromSettings) { controlsOpen = true; }
   showReport();
   updateChrome();
 }
-function showReport() {
+var reportRecords = new Map(), shownReport = null, reportInvalid = false;
+function updateReportAge() {
+  if (!shownReport) return;
+  var entry = shownReport, freshness = 'Source time unverified';
+  if (entry.stamp) freshness = (entry.tab === 'metar' ? 'Observation ' : 'Issue ') + weatherUTC(entry.stamp) +
+    (entry.tab === 'metar' && !weatherFresh(entry.stamp, 5400000) ? ' · stale' : '');
+  if (entry.retained) freshness += ' · older response ignored';
   var out = $('weather-report');
+  var label = entry.station + '  ' + entry.tab.toUpperCase() + '\n' + REPORT_SOURCE[entry.tab] + '\n' + freshness +
+    (entry.tab === 'atis' ? '\nNOT FOR OPERATIONAL USE' : '') + '\n\n' + entry.text;
+  if (out.textContent !== label) out.textContent = label;
+}
+function showReport() {
+  if (reportInvalid) return; // Tabs and timed refresh cannot revive an invalid submission.
+  var out = $('weather-report'), generation = ++reportGeneration;
+  reportRequestedAt = Date.now();
+  shownReport = null;
   if (!station) { out.textContent = 'Weather unavailable'; return; }
   out.textContent = station + ' ' + wxTab.toUpperCase() + ' loading...';
-  var want = station, tab = wxTab;
-  var done = function (text) {
-    if (want !== station || tab !== wxTab) return;
-    out.textContent = text;
+  var want = station, tab = wxTab, key = want + ':' + tab;
+  var current = function () {
+    return generation === reportGeneration && want === station && tab === wxTab;
   };
-  if (demo()) { done(want + ' DEMO ' + tab.toUpperCase() + '\nSimulated report for preview.'); return; }
-  api('/api/weather-report?type=' + tab + '&ids=' + want).then(function (r) { return r.text(); }).then(function (body) {
-    var text = body;
+  apiOperation('/api/weather-report?type=' + tab + '&ids=' + want, function (r) { return r.text(); }).then(function (body) {
+    if (!current()) return;
+    var text = body, stamp = 0;
     if (tab === 'metar' || tab === 'taf') {
-      try { var arr = JSON.parse(body); text = Array.isArray(arr) ? arr.map(function (x) { return x.rawOb || x.rawTAF || JSON.stringify(x); }).join('\n\n') : body; } catch (e) { /* raw text */ }
+      try {
+        var arr = JSON.parse(body);
+        if (Array.isArray(arr)) {
+          var rows = arr.filter(function (x) { return x && (x.rawOb || x.rawTAF); }).map(function (x) {
+            return { text: x.rawOb || x.rawTAF, stamp: weatherSourceMs(tab === 'metar' ? x.obsTime : x.issueTime) };
+          }).sort(function (a, b) { return b.stamp - a.stamp; });
+          stamp = rows[0] ? rows[0].stamp : 0;
+          // Show only the timestamped newest reports together; never attach
+          // the newest observation clock to older or unknown reports.
+          text = rows.filter(function (r) { return r.stamp === stamp; }).map(function (r) { return r.text; }).join('\n\n');
+        }
+      } catch (e) { /* raw text retains unverified age */ }
     }
-    if (!text || !text.trim()) text = want + ' ' + tab.toUpperCase() + ' unavailable';
-    done(want + '  ' + tab.toUpperCase() + '\n' + REPORT_SOURCE[tab] + (tab === 'atis' ? '\nNOT FOR OPERATIONAL USE' : '') + '\n\n' + text.trim());
-  }).catch(function () { done(want + ' ' + tab.toUpperCase() + ' unavailable'); });
+    if (!text || !text.trim()) { out.textContent = want + ' ' + tab.toUpperCase() + ' · no report returned'; return; }
+    var previous = reportRecords.get(key);
+    if (previous && stamp && stamp < previous.stamp) {
+      shownReport = Object.assign({}, previous, { retained: true });
+    } else {
+      shownReport = { station: want, tab: tab, stamp: stamp, text: text.trim() };
+      if (stamp) {
+        reportRecords.delete(key); reportRecords.set(key, shownReport);
+        if (reportRecords.size > 12) reportRecords.delete(reportRecords.keys().next().value);
+      }
+    }
+    updateReportAge();
+  }).catch(function () { if (current()) out.textContent = want + ' ' + tab.toUpperCase() + ' unavailable'; });
 }
 function cycleFavorite() {
   var fav = S.favorites;
   if (!fav.length) { $('weather-report').textContent = 'No saved airports yet'; return; }
   var idx = fav.indexOf(station);
   var next = idx < 0 ? fav[0] : fav[idx + 1];
-  if (!next) { station = ''; $('station').value = ''; $('weather-report').textContent = 'Weather unavailable'; return; }
-  station = next; $('station').value = next; showReport();
+  if (!next) { ++reportGeneration; reportInvalid = false; shownReport = null; station = ''; $('station').value = ''; $('weather-report').textContent = 'Weather unavailable'; return; }
+  station = next; reportInvalid = false; $('station').value = next; showReport();
 }
 
 /* ---------------------------------------------------------------- home location */
+var HOME_COORD_PAIR = /^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/;
+var homeChoice = null;
+function validHomeCoordinates(lat, lon) {
+  return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+}
 function parseLatLon(s) {
-  var m = /^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/.exec(s);
+  var m = HOME_COORD_PAIR.exec(s);
   if (!m) return null;
-  var lat = parseFloat(m[1]), lon = parseFloat(m[2]);
-  if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
-  return { lat: lat, lon: lon };
+  var lat = Number(m[1]), lon = Number(m[2]);
+  return validHomeCoordinates(lat, lon) ? { lat: lat, lon: lon } : null;
+}
+function beginHomeChoice(origin) { return homeChoice = { origin: origin }; }
+function cancelHomeChoice(origin) {
+  if (!homeChoice || homeChoice.origin !== origin) return;
+  homeChoice = null;
+  setHomeStatus('');
+}
+function finishHomeChoice(choice, msg) {
+  if (choice !== homeChoice) return false;
+  homeChoice = null;
+  if (msg) setHomeStatus(msg);
+  return true;
 }
 function setHomeStatus(msg) { $('home-status').textContent = msg; $('setup-status').textContent = msg; }
 function applyHome(lat, lon, label) {
+  endMapGestureForModeChange();
   radarAnchor = null;
   S.home = { lat: lat, lon: lon }; S.homeLabel = label || (lat.toFixed(4) + ', ' + lon.toFixed(4));
   persist();
-  stopFollow();
+  stopFollow(true);
   freeMap = false;
   view.lat = lat; view.lon = lon;
-  aircraft = {}; order = []; demoSeed = null; alertState.primed = false;
-  wxGridKey = ''; metarKey = '';
+  aircraft = {}; order = []; alertState.primed = false;
+  invalidateGestureRequests();
+  panWeatherPending = true;
   setHomeStatus('Home set: ' + S.homeLabel);
   notice = '';
   schedule(50);
   updateChrome();
 }
-function resolveHome(text) {
+function resolveHome(text, origin) {
   text = String(text || '').trim();
-  if (!text) { setHomeStatus('Enter an address, ZIP, or lat, lon.'); return; }
+  // The latest submission owns the intent even if it fails validation.
+  var choice = beginHomeChoice(origin);
+  if (!text || text.length > 95) { finishHomeChoice(choice, 'Enter an address, ZIP, or lat, lon.'); return; }
   var ll = parseLatLon(text);
-  if (ll) { applyHome(ll.lat, ll.lon, ll.lat.toFixed(4) + ', ' + ll.lon.toFixed(4)); return; }
+  if (!ll && HOME_COORD_PAIR.test(text)) { finishHomeChoice(choice, 'Coordinates are out of range.'); return; }
+  if (ll) {
+    finishHomeChoice(choice);
+    applyHome(ll.lat, ll.lon);
+    return;
+  }
   setHomeStatus('Looking up "' + text + '"...');
   apiJson('/api/geocode?q=' + encodeURIComponent(text)).then(function (d) {
-    if (!d || typeof d.lat !== 'number') throw new Error('not found');
-    applyHome(d.lat, d.lon, d.label || text);
-  }).catch(function () { setHomeStatus('Address not found. Try a street address, city/state, ZIP, or lat, lon.'); });
+    if (choice !== homeChoice) return;
+    if (!d || !validHomeCoordinates(d.lat, d.lon)) throw new Error('Invalid geocode response');
+    if (finishHomeChoice(choice)) applyHome(d.lat, d.lon, d.label || text);
+  }).catch(function (error) {
+    finishHomeChoice(choice, error && error.status === 404 ?
+      'Address not found. Try a street address, city/state, ZIP, or lat, lon.' :
+      'Address lookup temporarily unavailable. Try again or enter lat, lon.');
+  });
 }
-function useGps() {
-  if (!navigator.geolocation) { setHomeStatus('GPS is not available in this browser.'); return; }
+function useGps(origin) {
+  var choice = beginHomeChoice(origin);
+  if (!navigator.geolocation) { finishHomeChoice(choice, 'GPS is not available in this browser.'); return; }
   setHomeStatus('Getting GPS location...');
   navigator.geolocation.getCurrentPosition(function (pos) {
-    applyHome(pos.coords.latitude, pos.coords.longitude, 'GPS ' + pos.coords.latitude.toFixed(4) + ', ' + pos.coords.longitude.toFixed(4));
+    if (choice !== homeChoice) return;
+    var c = pos && pos.coords;
+    if (!c || !validHomeCoordinates(c.latitude, c.longitude)) {
+      finishHomeChoice(choice, 'GPS returned an invalid location.');
+      return;
+    }
+    if (finishHomeChoice(choice)) applyHome(c.latitude, c.longitude, 'GPS ' + c.latitude.toFixed(4) + ', ' + c.longitude.toFixed(4));
   }, function (err) {
-    setHomeStatus('GPS unavailable (' + (err && err.message ? err.message : 'denied') + '). Safari allows GPS only over HTTPS or localhost.');
+    finishHomeChoice(choice, 'GPS unavailable (' + (err && err.message ? err.message : 'denied') + '). Safari allows GPS only over HTTPS or localhost.');
   }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 });
 }
 
@@ -1642,13 +1981,15 @@ function buildLegend() {
   });
 }
 function resetRangeLayers() {
-  demoSeed = null;
-  rainFetched = 0; wxGridKey = ''; metarKey = '';
+  /* Zoom changes spatial weather keys, not the global radar catalog. */
+  wxGridKey = ''; metarKey = '';
 }
 function setRange(r) {
   cancelMapHold();
   S.range = validRange(r);
+  invalidateGestureRequests();
   resetRangeLayers();
+  panWeatherPending = true;
   persist(); schedule(100);
   updateChrome();
 }
@@ -1682,11 +2023,40 @@ $('legend-close').addEventListener('click', closeLegend);
 $('legend').addEventListener('keydown', function (e) {
   if (e.key === 'Escape') { e.preventDefault(); closeLegend(); }
 });
-function toggleSettings() { var o = $('settings').classList.contains('hidden'); closeOverlays(); show($('settings'), o); syncPanels(); }
-$('btn-settings').addEventListener('click', toggleSettings);
-$('btn-settings2').addEventListener('click', toggleSettings);
-$('settings-close').addEventListener('click', function () { show($('settings'), false); syncPanels(); });
-$('btn-controls').addEventListener('click', function () { controlsOpen = !controlsOpen; updateChrome(); });
+function openSettings(trigger, focus) {
+  if (setupFocusState) return;
+  closeOverlays();
+  settingsOpening = { trigger: trigger, focus: focus };
+  try { show($('settings'), true); } finally { settingsOpening = null; }
+  syncPanels();
+}
+function closeSettings() { show($('settings'), false); syncPanels(); }
+$('btn-settings').addEventListener('click', function () { openSettings($('btn-settings')); });
+$('btn-settings2').addEventListener('click', function () { openSettings($('btn-settings2')); });
+$('settings-close').addEventListener('click', closeSettings);
+$('settings').addEventListener('keydown', function (e) {
+  if (!settingsFocusState || e.defaultPrevented) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeSettings(); return; }
+  if (e.key !== 'Tab' || e.altKey || e.ctrlKey || e.metaKey) return;
+  var stops = Array.prototype.filter.call(
+    this.querySelectorAll('a[href], button, input, select, textarea, [tabindex]'),
+    function (node) { return node.tabIndex >= 0 && canFocusSettingsNode(node); }
+  );
+  var at = stops.indexOf(document.activeElement);
+  if (!stops.length || at < 0 || (e.shiftKey ? at === 0 : at === stops.length - 1)) {
+    e.preventDefault();
+    (stops[e.shiftKey ? stops.length - 1 : 0] || $('settings-title')).focus();
+  }
+});
+document.addEventListener('focusin', function (e) {
+  // Keep older browsers without native inert from moving keyboard focus
+  // to obscured map controls or a link that became visible asynchronously.
+  if (settingsFocusState && !$('settings').contains(e.target)) $('settings-title').focus({ preventScroll: true });
+});
+
+$('btn-controls').addEventListener('click', function () {
+  controlsOpen = !controlsOpen; updateChrome();
+});
 $('btn-range-cycle').addEventListener('click', function () {
   var next = RANGES.find(function (r) { return r > S.range + 1e-6; });
   setRange(next === undefined ? RANGES[0] : next);
@@ -1694,14 +2064,19 @@ $('btn-range-cycle').addEventListener('click', function () {
 $('btn-mode').addEventListener('click', function () { S.photo = !S.photo; persist(); updateChrome(); });
 $('btn-theme').addEventListener('click', function () { S.theme ^= 1; persist(); updateChrome(); });
 $('btn-wifi').addEventListener('click', function () {
-  $('notice-text').textContent = 'Connection\n\n' + $('btm-wifi').textContent + '\nAircraft feed: ' + (demo() ? 'demo simulation' : feedOk ? 'adsb.lol via proxy' : 'unavailable') +
+  var aircraftStatus;
+  if (navigator.onLine === false || !feedOk || !lastUpdate) aircraftStatus = 'unavailable';
+  else if (Date.now() - lastUpdate + lastSourceLagMs > 60000) aircraftStatus = 'stale';
+  else if (provider === 'adsb.lol' || provider === 'airplanes.live') aircraftStatus = provider + ' via proxy';
+  else aircraftStatus = 'responding (provider unverified)';
+  $('notice-text').textContent = 'Connection\n\n' + $('btm-wifi').textContent + '\nAircraft feed: ' + aircraftStatus +
     '\n\nOn the 7B this button opens Wi-Fi setup. On iPhone and iPad, Wi-Fi is managed in iOS Settings.';
   show($('notice'), true);
 });
 $('notice-close').addEventListener('click', function () { show($('notice'), false); });
 $('btn-home').addEventListener('click', function () { if (S.home) returnHome(); else show($('confirm'), true); });
 $('confirm-cancel').addEventListener('click', function () { show($('confirm'), false); });
-$('confirm-ok').addEventListener('click', function () { show($('confirm'), false); closeOverlays(); show($('settings'), true); $('home-text').focus(); syncPanels(); });
+$('confirm-ok').addEventListener('click', function () { show($('confirm'), false); openSettings($('btn-home'), $('home-text')); });
 $('detail-close').addEventListener('click', function () { selectAircraft(''); });
 $('follow-chip').addEventListener('click', function () { if (followHex) stopFollow(); else if (freeMap) returnHome(); });
 $('btn-follow').addEventListener('click', function () {
@@ -1734,24 +2109,28 @@ document.querySelectorAll('[data-mode]').forEach(function (b) { b.addEventListen
 document.querySelectorAll('[data-theme]').forEach(function (b) { b.addEventListener('click', function () { S.theme = +b.getAttribute('data-theme'); persist(); updateChrome(); }); });
 ['pick-h', 'pick-s', 'pick-v'].forEach(function (id) { $(id).addEventListener('input', updatePreview); });
 $('pick-apply').addEventListener('click', function () { S.ringRgb = hsvToHex(+$('pick-h').value, +$('pick-s').value, +$('pick-v').value); persist(); updateChrome(); });
-$('home-form').addEventListener('submit', function (e) { e.preventDefault(); resolveHome($('home-text').value); $('home-text').blur(); });
-$('setup-form').addEventListener('submit', function (e) { e.preventDefault(); resolveHome($('setup-text').value); $('setup-text').blur(); });
-$('btn-gps').addEventListener('click', useGps);
-$('setup-gps').addEventListener('click', useGps);
-$('settings-station-form').addEventListener('submit', function (e) { e.preventDefault(); lookupStation($('settings-station').value, true); show($('settings'), false); $('settings-station').blur(); });
-$('btn-demo').addEventListener('click', function () { S.demo = !S.demo; persist(); returnHome(); aircraft = {}; order = []; demoSeed = null; feedFails = 0; schedule(50); updateChrome(); });
+$('home-form').addEventListener('submit', function (e) { e.preventDefault(); resolveHome($('home-text').value, 'settings'); $('home-text').blur(); });
+$('setup-form').addEventListener('submit', function (e) { e.preventDefault(); resolveHome($('setup-text').value, 'setup'); $('setup-text').blur(); });
+$('btn-gps').addEventListener('click', function () { useGps('settings'); });
+$('setup-gps').addEventListener('click', function () { useGps('setup'); });
+$('settings-station-form').addEventListener('submit', function (e) { e.preventDefault(); lookupStation($('settings-station').value, true); closeSettings(); });
 function wakeLive() {
+  if (document.visibilityState === 'hidden') return;
   resetTileRetries();
-  if (!demo()) schedule(0);
+  if (gestureRefreshOnResume || (pollTimer == null &&
+      !(viewportAircraftRequest && viewportAircraftRequest.ticket === pollGeneration)))
+    schedule(Math.max(0, aircraftRetryAt - Date.now()));
+  refreshVisibleWeather();
 }
 window.addEventListener('online', wakeLive);
 document.addEventListener('visibilitychange', function () {
   if (document.visibilityState === 'visible') {
     wakeLive();
-    // Demo has no live wake request; rearm only a poll interrupted by a gesture.
-    if (gestureRefreshOnResume && demo()) schedule(1000);
     gestureRefreshOnResume = false;
-  } else if (document.visibilityState === 'hidden' && downAt) finishMapGesture();
+  } else if (document.visibilityState === 'hidden') {
+    replayPointer = null;
+    if (downAt) finishMapGesture();
+  }
 });
 
 /* Keep a finger-drag inside a panel on that panel. The map canvas uses touch-action: none. */
@@ -1918,9 +2297,18 @@ canvas.addEventListener('pointerup', function (e) {
   dragMap(e);
   if (finishMapGesture()) return;
   var best = null, bd = 1e9;
-  for (var i = 0; i < hitBoxes.length; i++) {
+  // Marker circles win over labels; reverse paint order breaks exact ties.
+  for (var i = hitBoxes.length - 1; i >= 0; i--) {
     var h = hitBoxes[i], d = Math.hypot(e.clientX - h.x, e.clientY - h.y);
-    if (d < h.r + 8 && d < bd) { bd = d; best = h.hex; }
+    if (aircraft[h.hex] && d < h.r + 8 && d < bd) { bd = d; best = h.hex; }
+  }
+  if (!best) {
+    // Only painted live labels are interactive, with the topmost label first.
+    for (var j = labelHitBoxes.length - 1; j >= 0; j--) {
+      var box = labelHitBoxes[j];
+      if (aircraft[box.hex] && e.clientX >= box.x && e.clientX <= box.x + box.w &&
+          e.clientY >= box.y && e.clientY <= box.y + box.h) { best = box.hex; break; }
+    }
   }
   if (best) { notice = ''; selectAircraft(best); return; }  /* a plane tap shows ONLY the details panel */
   /* Keith's rule: tapping empty map closes the aircraft panel. */
@@ -1931,13 +2319,69 @@ canvas.addEventListener('contextmenu', function (e) {
 });
 document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
 
-/* layer refresh timers */
-setInterval(function () {
+function updateWeatherDataStatus() {
+  var status = $('weather-data-status'), msg = [];
+  var showCredit = !!S.rain && !replay;
+  show($('weather-radar-credit'), showCredit);
+  if (!replay) {
+    if (S.rain) {
+      var radarTime = rainInfo && rainInfo.frame && weatherSourceMs(rainInfo.frame.time);
+      var state = rainInfo && rainInfo.state;
+      if (state === 'loading') msg.push('Radar loading');
+      else if (state === 'empty') msg.push('Radar: no frames');
+      else if (state === 'stale' || radarTime && !weatherFresh(radarTime, 1200000)) msg.push('Radar stale' + (radarTime ? ' · ' + weatherUTC(radarTime) : ''));
+      else if (!radarTime) msg.push('Radar unavailable');
+      else msg.push('Radar frame ' + weatherUTC(radarTime) + (radarCoverage === 0 ? ' · coverage unconfirmed' : radarCoverage < 1 ? ' · partial tiles' : ' · coverage varies'));
+    }
+    if (S.layers & 15) {
+      var currentGrid = wxSourceKey === viewKey() && wxGrid;
+      var total = currentGrid ? wxGrid.length : 0;
+      var valid = 0, complete = 0, newestValid = 0, wanted = S.layers & 15;
+      if (total) wxGrid.forEach(function (sample) {
+        if (!weatherFresh(sample.sourceAt, 1800000)) return;
+        var present = (Number.isFinite(sample.wind) && Number.isFinite(sample.dir) ? 1 : 0) |
+          (Number.isFinite(sample.cloud) ? 2 : 0) | (Number.isFinite(sample.precip) ? 4 : 0) |
+          (Number.isFinite(sample.temp) ? 8 : 0);
+        if (present & wanted) { valid++; newestValid = Math.max(newestValid, sample.sourceAt); }
+        if ((present & wanted) === wanted) complete++;
+      });
+      if (wxGridFailed || !currentGrid || wxEmptyAt !== null && Date.now() - wxEmptyAt > 360000) msg.push('Forecast unavailable');
+      else if (wxEmptyAt !== null) msg.push('Forecast: no samples');
+      else if (!valid) msg.push(wxOlder ? 'Forecast unavailable · older samples ignored' :
+        wxSourceAt && !weatherFresh(wxSourceAt, 1800000) ? 'Forecast stale' : 'Forecast unavailable');
+      else if (complete === total) msg.push('Forecast valid ' + weatherUTC(newestValid));
+      else msg.push('Forecast partial · ' + valid + '/' + total + ' sites' +
+        (valid !== complete ? ' · incomplete layers' : ''));
+    }
+    if (S.layers & 16) {
+      if (metarFailed || metarSourceKey !== viewKey() || metarEmptyAt !== null && Date.now() - metarEmptyAt > 360000) msg.push('METAR unavailable');
+      else if (metarPartial) msg.push('METAR partial · ' +
+        (weatherFresh(metarSourceAt, 5400000) ? 'observed ' + weatherUTC(metarSourceAt) : 'no current reports from available area'));
+      else if (metarEmptyAt !== null) msg.push('METAR: no reports');
+      else if (metarOlder && !metarSourceAt) msg.push('METAR unavailable · older reports ignored');
+      else if (metarOlder && weatherFresh(metarSourceAt, 5400000)) msg.push('METAR partial · older reports ignored');
+      else if (!metarSourceAt) msg.push('METAR: source time unverified');
+      else if (!weatherFresh(metarSourceAt, 5400000)) msg.push('METAR stale · ' + weatherUTC(metarSourceAt));
+      else msg.push('METAR observed ' + weatherUTC(metarSourceAt));
+    }
+  }
+  var message = msg.join(' · ');
+  if (status.textContent !== message) status.textContent = message;
+  show($('weather-data-pill'), !!message || showCredit);
+}
+function refreshVisibleWeather() {
+  if (!weatherCanFetch()) return;
   if (S.rain) fetchRain();
   if (S.layers & 15) fetchWxGrid();
   if (S.layers & 16) fetchMetars();
-}, 60000);
-setInterval(function () { if (S.layers & 15) { wxGridKey = ''; fetchWxGrid(); } }, 300000);
+  if (station && !reportInvalid && controlsOpen && !$('weather-panel').classList.contains('hidden') &&
+      Date.now() - reportRequestedAt >= 120000) showReport();
+}
+setInterval(function () { updateWeatherDataStatus(); updateReportAge(); }, 1700);
+
+/* layer refresh timers */
+setInterval(refreshVisibleWeather, 60000);
+
 
 /* ---------------------------------------------------------------- private tab replay */
 function createReplayHistory(options) {
@@ -2021,30 +2465,53 @@ function createReplayHistory(options) {
     }
     return points.slice(-60);
   }
-  return { record: record, exclude: exclude, range: range, at: at, trail: trail };
+  function identityHeld(id, now) {
+    return now < privacyHold || (restricted.has(id) && restricted.get(id) >= now - span);
+  }
+  return { record: record, exclude: exclude, identityHeld: identityHeld, range: range, at: at, trail: trail };
 }
 /* replay-history end */
 
 var replayHistory = createReplayHistory();
 var replay = null, replayHits = [], replayPointer = null;
-function recordLiveReplay(payload, received) {
-  if (demo()) return;
+function recordLiveReplay(payload, received, privacyOnly, trustedLate) {
   var excluded = new Set();
   for (var j = 0; j < payload.ac.length; j++) {
     var raw = payload.ac[j];
+    if (trustedLate && (!raw || (raw.dbFlags !== undefined &&
+        (!Number.isInteger(raw.dbFlags) || raw.dbFlags < 0 || raw.dbFlags > 255)))) continue;
     if (raw && typeof raw.hex === 'string' && /^~?[0-9a-f]{6}$/i.test(raw.hex) && aircraftPrivacyRestricted(raw)) {
       excluded.add(raw.hex.toLowerCase());
     }
   }
   if (excluded.size) {
     replayHistory.exclude(excluded, received);
+    excluded.forEach(function (id) {
+      var live = aircraft[id];
+      if (!live) return;
+      live.detailRestricted = true;
+      live.detailPublic = false;
+      live.callsign = live.reg = live.type = live.detailModel = '';
+    });
+    if (typeof alertState !== 'undefined' && excluded.has(alertState.hex)) {
+      alertState.hex = ''; alertState.text = ''; alertState.until = 0;
+    }
+    if (typeof banner !== 'undefined' && banner && excluded.has(banner.hex)) {
+      banner = null;
+      $('banner').textContent = '';
+      show($('banner'), false);
+    }
+    if (typeof selected !== 'undefined' && excluded.has(selected)) {
+      detailCancel(); detailLookup = '';
+      if (!replay && aircraft[selected]) renderDetail();
+    }
     if (replay) {
       replayHits = [];
       if (replay.pick && excluded.has(replay.pick.hex)) replay.pick = replay.pickTrail = null;
       refreshReplay();
     }
   }
-  if (typeof payload.now !== 'number' || !Number.isFinite(payload.now)) return;
+  if (privacyOnly || typeof payload.now !== 'number' || !Number.isFinite(payload.now)) return;
   var stamp = payload.now >= 1e12 ? payload.now : payload.now >= 1e9 ? payload.now * 1000 : 0;
   if (!stamp || received - stamp > 8000) return;
   var rows = [];
@@ -2055,7 +2522,7 @@ function recordLiveReplay(payload, received) {
     var id = row.hex.toLowerCase(), live = aircraft[id];
     if (!live || live.missing || live.lat !== row.lat || live.lon !== row.lon || !Number.isFinite(live.seenAt)) continue;
     var observed = stamp - row.seen_pos * 1000;
-    if (Math.abs(live.seenAt - observed) > 1000) continue;
+    if (Math.abs(live.seenAt - observed) > 0.01) continue;
     rows.push({ hex: id, at: observed, lat: live.lat, lon: live.lon,
       label: String(live.callsign || id.toUpperCase()).slice(0, 12), track: live.track });
   }
@@ -2066,6 +2533,24 @@ function replayClock(at) {
 }
 function replayText(node, value) {
   if (node.textContent !== value) node.textContent = value;
+}
+function refreshReplayPicker() {
+  var picker = $('replay-aircraft');
+  if (!picker) return;
+  var rows = replay.shown ? replay.shown.points : [];
+  if (picker.frameRows !== rows && (rows.length || picker.frameRows && picker.frameRows.length)) {
+    picker.textContent = '';
+    var blank = document.createElement('option');
+    blank.value = ''; blank.textContent = rows.length ? 'Choose a recorded aircraft' : 'No recorded aircraft in this frame';
+    picker.appendChild(blank);
+    rows.forEach(function (row) {
+      var option = document.createElement('option');
+      option.value = row.hex; option.textContent = row.label + ' (' + row.hex.toUpperCase() + ')';
+      picker.appendChild(option);
+    });
+  }
+  picker.frameRows = rows;
+  picker.value = replay.pick ? replay.pick.hex : '';
 }
 function refreshReplay() {
   if (!replay) return;
@@ -2103,10 +2588,12 @@ function refreshReplay() {
       replay.shown.points.length + ' recorded positions at ' + replayClock(replay.shown.stamp) + '.';
     replayText(note, detail + status + ' Blank areas may not have been seen.');
   }
+  refreshReplayPicker();
 }
 function enterReplay() {
   if (replay || mapGestureInProgress()) return;
   endMapGestureForModeChange();
+  hitBoxes = []; labelHitBoxes = [];
   // Never complete or display a live-only metadata lookup inside Replay.
   detailCancel(); detailLookup = '';
   replay = { when: null, pick: null, shown: null, lat: view.lat, lon: view.lon, radarAnchor: radarAnchor || home() };
@@ -2118,6 +2605,7 @@ function enterReplay() {
 }
 function leaveReplay() {
   if (!replay) return;
+  if (replay) { replay.shown = replay.pick = null; refreshReplayPicker(); }
   replay = null; replayPointer = null; replayHits = [];
   document.body.classList.toggle('replaying', false);
   show($('replay-panel'), false);
@@ -2168,6 +2656,13 @@ $('replay-time').addEventListener('input', function () {
   replay.pick = null; replay.pickTrail = null;
   refreshReplay();
 });
+if ($('replay-aircraft')) $('replay-aircraft').addEventListener('change', function () {
+  var id = this.value;
+  if (!replay) return;
+  var frame = replayHistory.at(replay.when, Date.now());
+  replay.pick = frame ? frame.points.find(function (row) { return row.hex === id; }) || null : null;
+  refreshReplay();
+});
 $('replay-panel').addEventListener('keydown', function (e) {
   if (e.key === 'Escape') { e.preventDefault(); leaveReplay(); }
 });
@@ -2175,7 +2670,14 @@ $('replay-panel').addEventListener('keydown', function (e) {
 // listeners are untouched. Replay never changes the live camera or query.
 ['pointerdown','pointerup','pointermove','pointercancel','lostpointercapture'].forEach(function (type) {
   document.addEventListener(type, function (e) {
-    if (!replay || e.target !== canvas) return;
+    if (!replay) return;
+    if (e.target !== canvas) {
+      // An outside release/cancel ends the map press but belongs to the
+      // actual target; don't swallow controls' events or pick a marker.
+      if (replayPointer && replayPointer.id === e.pointerId &&
+          (type === 'pointerup' || type === 'pointercancel' || type === 'lostpointercapture')) replayPointer = null;
+      return;
+    }
     e.stopImmediatePropagation();
     if (type === 'pointerdown') {
       replayPointer = replayPointer ? null : { id: e.pointerId, x: e.clientX, y: e.clientY };
@@ -2204,12 +2706,10 @@ $('replay-panel').addEventListener('keydown', function (e) {
 layout();
 buildLegend();
 updatePreview();
-view.lat = home().lat; view.lon = home().lon;
 var params = new URLSearchParams(location.search);
-if (params.get('demo') === '1') S.demo = true;
-if (params.get('crowd') === '1') { S.demo = true; crowdN = 160; S.range = 1000; }
 if (params.get('home') && !S.home) { var ph = parseLatLon(params.get('home')); if (ph) { S.home = ph; S.homeLabel = ph.lat.toFixed(4) + ', ' + ph.lon.toFixed(4); } }
 if (params.get('photo') === '1') S.photo = true;
+view.lat = home().lat; view.lon = home().lon;
 updateChrome();
 panWeatherPending = true;
 poll();
@@ -2219,7 +2719,14 @@ setInterval(updateChrome, 2000);
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.getRegistrations().then(function (regs) {
-    for (var i = 0; i < regs.length; i++) regs[i].unregister();
+    var appScope = new URL('./', location.href).href;
+    var ownWorker = new URL('sw.js', appScope).href;
+    regs.forEach(function (reg) {
+      var workers = [reg.active, reg.waiting, reg.installing].filter(Boolean);
+      if (reg.scope === appScope && workers.length && workers.every(function (w) {
+        return w.scriptURL.split('?')[0] === ownWorker;
+      })) reg.unregister();
+    });
   }).catch(function () {});
 }
 if (window.caches && caches.keys) {
@@ -2229,5 +2736,5 @@ if (window.caches && caches.keys) {
     }
   }).catch(function () {});
 }
-window.FlightWeb = { state: function () { return { S: S, selected: selected, followHex: followHex, view: view, count: order.length, demo: demo() }; } };
+window.FlightWeb = { state: function () { return { S: S, selected: selected, followHex: followHex, view: view, count: order.length }; } };
 })();

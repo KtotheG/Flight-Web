@@ -10,11 +10,11 @@
 <meta name="apple-mobile-web-app-title" content="Airspace">
 <meta name="theme-color" content="#04101a">
 <meta name="format-detection" content="telephone=no">
-<meta name="flight-web-release" content="12">
-<link rel="manifest" href="manifest.json?v=14">
+<meta name="flight-web-release" content="21">
+<link rel="manifest" href="manifest.json?v=21">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css?v=14">
+<link rel="stylesheet" href="app.css?v=21">
 </head>
 <body>
 <div id="app">
@@ -29,20 +29,26 @@
       <button id="btn-emrg" class="tb toggle">EMRG</button>
       <button id="btn-wx" class="tb toggle">WX</button>
       <button id="btn-range" class="tb" aria-controls="legend" aria-expanded="false">25 NM &#9776;</button>
-      <button id="btn-settings" class="tb">SETTINGS</button>
+      <button id="btn-settings" class="tb" aria-haspopup="dialog" aria-controls="settings">SETTINGS</button>
     </div>
   </header>
 
-  <button id="follow-chip" class="chip hidden" type="button"></button>
-  <div id="banner" class="banner hidden"></div>
-  <div id="map-coverage" class="status-pill hidden"></div>
-  <div id="demo-badge" class="status-pill demo hidden">DEMO SIMULATION</div>
+  <div id="live-hud">
+    <div id="banner" class="banner hidden"></div>
+    <button id="follow-chip" class="chip hidden" type="button"></button>
+    <div id="map-status-stack">
+      <div id="map-coverage" class="status-pill hidden"></div>
+      <div id="weather-data-pill" class="status-pill hidden"><span id="weather-data-status"></span> <a id="weather-radar-credit" class="hidden" href="https://www.rainviewer.com/" target="_blank" rel="noopener noreferrer">RainViewer</a></div>
+    </div>
+  </div>
 
   <section id="replay-panel" class="chrome hidden" aria-labelledby="replay-heading">
     <div class="replay-head"><h2 id="replay-heading" aria-live="polite">REPLAY</h2>
       <button id="replay-live" type="button" class="btn">Back to Live</button></div>
     <label for="replay-time">Recent observed positions · up to 15 minutes</label>
     <input id="replay-time" type="range" step="1" disabled>
+    <label for="replay-aircraft">Aircraft in this replay frame</label>
+    <select id="replay-aircraft"><option value="">No recorded aircraft in this frame</option></select>
     <p id="replay-note" role="status"></p>
   </section>
 
@@ -52,6 +58,7 @@
       <button id="btn-controls" class="btn corner">Controls</button>
     </div>
     <div id="control-stack">
+      <p id="control-scroll-hint">Scroll for map shortcuts ↓</p>
       <div id="layers-panel" class="chrome card layers hidden">
         <span class="layers-title">LAYERS</span>
         <button class="btn layer" data-layer="0">Wind</button>
@@ -67,7 +74,7 @@
         <button id="btn-theme" class="btn">Theme</button>
         <button id="btn-wifi" class="btn">Wi-Fi</button>
         <button id="btn-home" class="btn">Set home location</button>
-        <button id="btn-settings2" class="btn">Settings</button>
+        <button id="btn-settings2" class="btn" aria-haspopup="dialog" aria-controls="settings">Settings</button>
       </div>
     </div>
     <aside id="weather-panel" class="chrome panel side hidden">
@@ -118,9 +125,9 @@
   </section>
 
   <!-- Settings: ring colors (as on the 7B) plus the paired-phone settings -->
-  <section id="settings" class="modal-back hidden">
+  <section id="settings" class="modal-back hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="chrome modal">
-      <div class="side-head"><span class="detail-title">SETTINGS</span><button id="settings-close" class="btn small">Close</button></div>
+      <div class="side-head"><span id="settings-title" class="detail-title" role="heading" aria-level="2" tabindex="-1">SETTINGS</span><button id="settings-close" class="btn small">Close</button></div>
       <div class="modal-body">
         <h3>RANGE RING COLOR</h3>
         <div id="ring-options" class="btnrow"></div>
@@ -146,9 +153,6 @@
         <p class="source">Street address, city/state, ZIP code, or lat, lon.</p>
         <h3>AIRPORT WEATHER</h3>
         <form id="settings-station-form" class="row"><input id="settings-station" maxlength="4" placeholder="Airport ICAO" autocapitalize="characters" autocomplete="off"><button class="btn" type="submit">Lookup</button></form>
-        <h3>PREVIEW</h3>
-        <div class="btnrow"><button id="btn-demo" class="btn">Demo simulation: Off</button></div>
-        <p class="source">Demo mode shows simulated traffic around home so the display can be previewed without live feeds. It turns on automatically if the aircraft feed cannot be reached.</p>
       </div>
     </div>
   </section>
@@ -165,16 +169,16 @@
     <div class="chrome modal small-modal"><pre id="notice-text" class="report"></pre><div class="row spread"><span></span><button id="notice-close" class="btn">Close</button></div></div>
   </section>
 
-  <section id="setup" class="modal-back hidden">
+  <section id="setup" class="modal-back hidden" role="dialog" aria-modal="true" aria-labelledby="setup-title">
     <div class="chrome modal small-modal">
-      <div class="detail-title">AIRSPACE PERSONAL &middot; SETUP</div>
-      <p>Home location (address, ZIP, or lat, lon)</p>
-      <form id="setup-form"><input id="setup-text" maxlength="95" placeholder="123 Main St, Tucson, AZ" autocomplete="street-address"><div class="row"><button id="setup-gps" class="btn" type="button">Use current GPS</button><button class="btn" type="submit">Save</button></div></form>
-      <p id="setup-status" class="source"></p>
+      <h2 id="setup-title" class="detail-title" tabindex="-1">AIRSPACE PERSONAL &middot; SETUP</h2>
+      <p id="setup-home-label">Home location (address, ZIP, or lat, lon)</p>
+      <form id="setup-form"><input id="setup-text" aria-labelledby="setup-home-label" maxlength="95" placeholder="123 Main St, Tucson, AZ" autocomplete="street-address"><div class="row"><button id="setup-gps" class="btn" type="button">Use current GPS</button><button class="btn" type="submit">Save</button></div></form>
+      <p id="setup-status" class="source" role="status"></p>
     </div>
   </section>
 </div>
-<script src="config.js?v=14"></script>
-<script src="app.js?v=14"></script>
+<script src="config.js?v=21"></script>
+<script src="app.js?v=21"></script>
 </body>
 </html>

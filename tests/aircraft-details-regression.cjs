@@ -71,7 +71,7 @@ const flush = ()=>new Promise(setImmediate);
 const card=()=>elem('detail-body').textContent;
 const live='adsb.lol';
 const aircraft=(hex,flight,more)=>({hex,flight,lat:32.01,lon:-111,seen_pos:1,dbFlags:0,...more});
-const seed=(rows,provider=live)=>api.ingest(rows,provider,now);
+const seed=(rows,provider=live)=>{ now+=1; api.ingest(rows,provider,now); };
 const vrs=(callsign,origin='LIRF',dest='EHAM')=>({callsign,airline_code:callsign.slice(0,3),airport_codes:origin+'-'+dest,
   _airports:[{icao:origin,iata:'FCO',location:'Rome'},{icao:dest,iata:'AMS',location:'Amsterdam'}]});
 const reply=(req,obj)=>req.resolve({ok:true,text:async()=>JSON.stringify(obj)});
@@ -91,7 +91,7 @@ const b=(more)=>aircraft('def456','UAL140',{t:'B78X',...more});
   reply(requests[0],vrs('ITY110'));await flush();
   assert.doesNotMatch(card(),/Rome|ITY110/);
   reply(requests[1],vrs('UAL140','KPHX','KORD'));await flush();
-  assert.match(card(),/Airline: United Airlines \(UAL\)/);
+  assert.match(card(),/Airline · callsign match: United Airlines \(UAL\)/);
   assert.match(card(),/Likely route · callsign match/);
   assert.match(card(),/Make and model: Boeing 787-10 Dreamliner/);
   api.selectAircraft('');api.selectAircraft('def456');assert.equal(requests.length,2,'same callsign cached across close');
@@ -138,6 +138,42 @@ const b=(more)=>aircraft('def456','UAL140',{t:'B78X',...more});
   await flush();
   assert.match(card(),/Route: Unavailable/);
   assert.equal(requests.length,7,'rejected redirect does not cause another lookup');
+  assert.match(card(),/Airline · callsign match: ITA Airways \(ITY\)/);
+  seed([a({flight:'ITY116'})]);api.selectAircraft('abc123');advanceBudget();
+  requests[7].resolve({ok:false,status:404,text:async()=>''});
+  await flush();
+  assert.match(card(),/Airline · callsign match: ITA Airways \(ITY\)/);
+  assert.match(card(),/Route: Unavailable/);
+  assert.equal(requests.length,8);
+  seed([a({flight:'ZZZ117'})]);api.selectAircraft('abc123');advanceBudget();
+  reply(requests[8],vrs('ZZZ117'));await flush();
+  assert.match(card(),/Airline: Not listed/,'a raw designator is not a verified airline name');
+  assert.match(card(),/Route: Rome \(FCO\) → Amsterdam \(AMS\)/);
+  assert.match(card(),/Likely route · callsign match/);
+  const legs = [
+    {icao:'VIJP',iata:'JAI',location:'Jaipur'},
+    {icao:'VABB',iata:'BOM',location:'Mumbai'},
+    {icao:'VOBL',iata:'BLR',location:'Bengaluru'}
+  ];
+  const examples = [
+    ['VIJP-VABB-VOBL',[legs[2],legs[0],legs[1]],true],
+    ['VIJP-VABB-VOBL',[legs[0],legs[2]],false],
+    ['VIJP-VABB-VOBL',[legs[0],legs[0],legs[2]],false],
+    ['VIJP-VABB-VIJP',legs,false],
+    ['VIJP-vabb-VOBL',legs,false]
+  ];
+  for (const [i,[airport_codes,_airports,valid]] of examples.entries()) {
+    const callsign='UAL'+(600+i);seed([a({flight:callsign})]);api.selectAircraft('abc123');advanceBudget();
+    reply(requests[9+i],{callsign,airline_code:'UAL',airport_codes,_airports});await flush();
+    assert.match(card(),/United Airlines/);
+    if (valid) {
+      assert.match(card(),/Jaipur \(JAI\) → Mumbai \(BOM\) → Bengaluru \(BLR\)/);
+      assert.match(card(),/Listed itinerary \(stops included\) · current leg unverified/);
+    } else {
+      assert.match(card(),/Route: Unavailable/);
+      assert.doesNotMatch(card(),/Listed itinerary/);
+    }
+  }
   assert.equal(settingsWrites.length,0);
   console.log('PASS aircraft details: selected-only, CORS URL privacy, cache, A→B, callsign changes, ambiguity/invalid data, timeout, private/protected, replay');
 })().catch(e=>{console.error(e);process.exitCode=1;});

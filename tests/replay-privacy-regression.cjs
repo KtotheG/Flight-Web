@@ -4,7 +4,7 @@ const src=fs.readFileSync(process.argv[2]||require('node:path').join(__dirname,'
 const read=(from,to)=>src.slice(src.indexOf(from),src.indexOf(to,src.indexOf(from)));
 const box={};
 vm.runInNewContext(`
- var aircraft={}, replay=null, replayHits=[], refreshes=0, demo=()=>false;
+ var aircraft={}, replay=null, replayHits=[], refreshes=0;
  var refreshReplay=()=>{ refreshes++; replay.shown=replayHistory.at(replay.when,replay.when); };
  ${src.includes('function aircraftPrivacyRestricted')?read('function aircraftPrivacyRestricted','function ingest('):''}
  ${read('function createReplayHistory','function replayClock')}

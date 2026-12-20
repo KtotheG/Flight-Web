@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests -v
 Network is not required: upstream fetches are stubbed.
 """
+import base64
 import json
 import os
 import shutil
@@ -32,8 +33,8 @@ class ServerTests(unittest.TestCase):
                 return 200, "application/json", b'{"host":"https://tilecache.rainviewer.com","radar":{"past":[]}}'
             if "nominatim" in url:
                 return 200, "application/json", b'[{"lat":"32.22","lon":"-110.97","display_name":"85701"}]'
-            if "/tiles/" in url or "tile/" in url or "wmts" in url:
-                return 200, "application/octet-stream", b"\x89PNG\r\n\x1a\n"
+            if "/tiles/" in url or "tile/" in url or "wmts" in url or "tilecache.rainviewer.com/" in url:
+                return 200, "application/octet-stream", base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
             return 200, "application/json", b'{"ac":[]}'
 
         server.fetch = fake_fetch
@@ -47,12 +48,12 @@ class ServerTests(unittest.TestCase):
         cls.httpd.shutdown()
         server.fetch = cls.orig_fetch
 
-    def get(self, path):
+    def get(self, path, *, all_headers=False):
         try:
             with urllib.request.urlopen("http://127.0.0.1:%d%s" % (self.port, path), timeout=10) as r:
-                return r.status, r.headers.get("Content-Type"), r.read()
+                return r.status, (r.headers if all_headers else r.headers.get("Content-Type")), r.read()
         except urllib.error.HTTPError as e:
-            return e.code, e.headers.get("Content-Type"), e.read()
+            return e.code, (e.headers if all_headers else e.headers.get("Content-Type")), e.read()
 
     def test_static_files(self):
         for path, needle in (("/", b"AIRSPACE PERSONAL"), ("/index.html", b"apple-mobile-web-app-capable"),
@@ -139,7 +140,7 @@ class ServerTests(unittest.TestCase):
             def unavailable(request, **kwargs):
                 calls.append(request.full_url)
                 raise urllib.error.HTTPError(request.full_url, 429, "quota", source_headers, None)
-            with patch.object(server, "fetch", type(self).orig_fetch), patch.object(urllib.request, "urlopen", side_effect=unavailable):
+            with patch.object(server, "fetch", type(self).orig_fetch), patch.object(server, "_open_upstream", side_effect=unavailable):
                 # Use the original opener only for the local test server, and a
                 # fake upstream host to prove the normal proxy branch handles 429.
                 real_opener = urllib.request.build_opener()
@@ -150,6 +151,139 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(json.loads(caught.exception.read()), {"error": "too many requests"})
             caught.exception.close()
             self.assertEqual(calls, ["https://api.adsb.lol/v2/lat/32.1161/lon/-110.9410/dist/17"])
+
+    def test_defensive_source_scope(self):
+        status, headers, _ = self.get("/api/adsb?lat=32&lon=-110&dist=10", all_headers=True)
+        self.assertEqual((status, headers.get("X-Flight-Aircraft-Source")), (200, "adsb.lol"))
+        with patch.object(server, "fetch", side_effect=[
+                server.Bad("unavailable", 502), (200, "application/json", b"{}")]):
+            status, headers, _ = self.get("/api/aircraft?lat=32&lon=-110&dist=10", all_headers=True)
+        self.assertEqual((status, headers.get("X-Flight-Aircraft-Source")), (200, "airplanes.live"))
+        with patch.object(server, "fetch", return_value=(204, "application/json", b"")):
+            status, headers, _ = self.get("/api/adsb?lat=32&lon=-110&dist=10", all_headers=True)
+        self.assertEqual((status, headers.get("X-Flight-Aircraft-Source")), (204, None))
+        self.assertIsNone(self.get("/api/rainviewer", all_headers=True)[1].get("X-Flight-Aircraft-Source"))
+        self.assertIsNone(self.get("/api/adsb?lat=32&lon=-110", all_headers=True)[1].get("X-Flight-Aircraft-Source"))
+
+    def test_defensive_logs_and_peer_only(self):
+        from io import StringIO
+        from types import SimpleNamespace
+        peer = SimpleNamespace(client_address=("192.0.2.40", 100), headers={"X-Forwarded-For": "198.51.100.20"})
+        self.assertEqual(server._client_ip(peer), "192.0.2.40")
+        output = StringIO()
+        with patch.dict(server.os.environ, {"FLIGHT_WEB_QUIET": ""}), patch.object(server.sys, "stderr", output):
+            self.get("/api/geocode?q=synthetic-address")
+            self.get("/api/adsb?lat=32.1234&lon=-110.9876&dist=10")
+            with patch.object(server, "fetch", side_effect=RuntimeError("https://example.invalid/diagnostic")):
+                self.get("/api/rainviewer")
+        logged = output.getvalue()
+        for text in ("synthetic-address", "32.1234", "-110.9876", "127.0.0.1", "example.invalid", "Traceback"):
+            self.assertNotIn(text, logged)
+        self.assertIn("route=geocode status=200", logged)
+        self.assertIn("route=aircraft status=200", logged)
+        self.assertIn("route=rainviewer status=500", logged)
+
+    def test_defensive_cache_expiry_route_budgets_and_lru(self):
+        group = "aircraft"
+        result = (200, "application/json", b"a" * 150)
+        previous = server.CACHE_BUDGET[group]
+        server.CACHE_BUDGET[group] = 950
+        try:
+            with patch.object(server.time, "monotonic", return_value=10):
+                for k in (b"one", b"two"):
+                    server._cache_put(group, k, 15, result)
+                self.assertEqual(server._cache_get(group, b"one", 10), result)
+                server._cache_put(group, b"three", 16, result)
+                self.assertIsNone(server._cache_get(group, b"two", 10))
+                self.assertEqual(server._cache_get(group, b"three", 10), result)
+                self.assertIsNone(server._cache_get("geocode", b"three", 10))
+                server._cache_put(group, b"oversize", 20, (200, "application/json", b"x" * 1000))
+                self.assertLessEqual(server._cache_bytes[group], 950)
+                self.assertIsNone(server._cache_get(group, b"oversize", 10))
+                self.assertIsNone(server._cache_get(group, b"one", 15))
+                self.assertIsNone(server._cache_get(group, b"three", 16))
+                self.assertEqual(server._cache_bytes[group], 0)
+        finally:
+            server.CACHE_BUDGET[group] = previous
+
+    def test_head_metadata_does_not_use_rate_or_provider(self):
+        request = urllib.request.Request("http://127.0.0.1:%d/api/aircraft?lat=32&lon=-110&dist=10" % self.port, method="HEAD")
+        with patch.object(server, "fetch") as fetch, patch.object(server, "_rate_retry") as rate:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 204)
+                self.assertEqual(response.read(), b"")
+                self.assertIsNone(response.headers.get("X-Flight-Aircraft-Source"))
+            fetch.assert_not_called()
+            rate.assert_not_called()
+
+    def test_active_body_budget_and_per_route_cap(self):
+        budget = server.BodyBudget(20)
+        self.assertTrue(budget.reserve(12))
+        self.assertFalse(budget.reserve(9))
+        budget.release(12)
+        self.assertTrue(budget.reserve(20))
+        self.assertLess(server.BODY_CAP["geocode"], server.BODY_CAP["aircraft"])
+
+    def test_deadline_is_shared_across_legs(self):
+        token = server._request_deadline.set(20.0)
+        try:
+            with patch.object(server.time, "monotonic", return_value=19.5):
+                self.assertEqual(server._remaining(100.0), 0.5)
+            with patch.object(server.time, "monotonic", return_value=20.0):
+                with self.assertRaises(TimeoutError):
+                    server._remaining(100.0)
+        finally:
+            server._request_deadline.reset(token)
+
+    def test_active_body_reservation_is_released_after_oversize(self):
+        from io import BytesIO
+        class Upstream(BytesIO):
+            status = 200
+            headers = {"Content-Type": "application/json"}
+        group_token = server._cache_group.set("geocode")
+        try:
+            used = server._body_budget.used
+            with patch.object(server, "_open_upstream", return_value=Upstream(b"12345")):
+                with self.assertRaises(server.Bad) as caught:
+                    type(self).orig_fetch("https://example.invalid/fixture", max_bytes=4)
+            self.assertEqual(caught.exception.status, 502)
+            self.assertEqual(server._body_budget.used, used)
+        finally:
+            server._cache_group.reset(group_token)
+
+    def test_deadline_watchdog_stops_connected_socket(self):
+        import socket
+        left, right = socket.socketpair()
+        token = server._request_deadline.set(server.time.monotonic() + 0.12)
+        timers = []
+        timer_token = server._socket_timers.set(timers)
+        connection = server._DeadlineHTTPSConnection("example.invalid", timeout=3)
+        try:
+            def connected(*args):
+                connection.sock = left
+            with patch.object(server.http.client.HTTPSConnection, "connect", connected):
+                connection.connect()
+            self.assertEqual(len(timers), 1)
+            right.settimeout(1)
+            self.assertEqual(right.recv(1), b"")
+        finally:
+            [timer.cancel() for timer in timers]
+            connection.close()
+            left.close()
+            right.close()
+            server._socket_timers.reset(timer_token)
+            server._request_deadline.reset(token)
+
+    def test_readiness_is_local_and_distinct_from_health(self):
+        from tempfile import TemporaryDirectory
+        with patch.object(server, "fetch") as fetch:
+            status, _, body = self.get("/readyz")
+            self.assertEqual(status, 200)
+            self.assertRegex(json.loads(body)["shell_tag"], r"^[0-9a-f]{16}$")
+            with TemporaryDirectory() as empty, patch.object(server, "WEB_ROOT", empty):
+                self.assertEqual(self.get("/readyz")[0], 503)
+                self.assertEqual(self.get("/healthz")[0], 200)
+            fetch.assert_not_called()
 
     def test_api_validation(self):
         for path in ("/api/adsb?lat=abc&lon=0&dist=10", "/api/adsb?lat=91&lon=0&dist=10",

@@ -22,8 +22,7 @@ Vanilla ES2020 + HTML5 Canvas, no frameworks, no build step, no API keys.
 - Settings: ring colors White / Cyan / Green / Amber + custom Hue/Sat/Bri, plus the paired-phone options
   (range, display, radar background, airport ICAO, home location).
 - Home location by street address, city/state, ZIP, or `lat, lon`, or **Use current GPS**; saved in `localStorage`.
-- **Demo simulation** (Settings → Preview, or `?demo=1`) shows simulated traffic; it also turns on
-  automatically if the live aircraft feed cannot be reached.
+- Live aircraft and weather depend on their respective feeds. When a feed fails, the app reports its status and retries.
 
 Landscape uses the 7B-style right-side panel; portrait uses a compact top HUD and a bottom sheet.
 
@@ -38,7 +37,13 @@ Find the MSI IP with `hostname -I` (WSL) or `ipconfig` (Windows). If Windows Fir
 allow inbound TCP 8080 for Python. Note: iOS only allows GPS on HTTPS or localhost, so over plain
 home-Wi-Fi HTTP use address / ZIP / coordinates instead of **Use current GPS**.
 
-## Anywhere access (optional, $0)
+## Anywhere access
+
+Use the Python server (`Procfile`, Python 3.12) for the audited same-origin runtime. The older
+Cloudflare Worker + GitHub Pages recipe below is optional legacy configuration. It is not equivalent:
+it does not provide verified aircraft-source attribution or the Python readiness and resource controls.
+
+### Legacy static hosting setup
 1. Create a free Cloudflare Worker and paste in `worker.js` (same `/api/*` and `/tiles/*` endpoints).
 2. Host `web/` on GitHub Pages (Settings → Pages → deploy from `main`, folder `/web` via a workflow or `gh-pages` branch).
 3. Edit `web/config.js`: `window.FLIGHT_WEB_CONFIG = { apiBase: "https://<your-worker>.workers.dev" };`
