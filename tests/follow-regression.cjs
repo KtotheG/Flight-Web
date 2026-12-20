@@ -10,6 +10,9 @@ const file = process.argv[2] || path.join(__dirname, '../web/app.js');
 let now = 1797720000000;
 let sequence = 0;
 const requests = [];
+const gps = [];
+const drawn = [];
+const drawContext = new Proxy({fillText(text){drawn.push(text);}}, {get(target,key){return target[key] || (()=>{});}});
 const settingsWrites = [];
 const timeouts = new Map();
 const intervals = new Map();
@@ -22,13 +25,13 @@ function elem(id) {
     const classes = new Set(['hidden']);
     const events = new Map();
     nodes.set(id, {
-      textContent: '', innerHTML: '', value: '', offsetHeight: 10, events,
+      id, textContent: '', innerHTML: '', value: '', offsetHeight: 10, events,
       classList: {
         toggle(k,b) { if(b) classes.add(k); else classes.delete(k); },
         contains(k) { return classes.has(k); }, add(k) { classes.add(k); }, remove(k) { classes.delete(k); },
       },
       style: {setProperty(){}}, addEventListener(k,f) {events.set(k,f);},
-      querySelectorAll() {return [];}, getContext() {return {};}, getAttribute(){return '0';}, setAttribute(){},
+      querySelectorAll() {return [];}, getContext() {return drawContext;}, getAttribute(){return '0';}, setAttribute(){},
       appendChild(){}, removeChild(){}, focus(){}, blur(){}, setPointerCapture(){},
     });
   }
@@ -40,7 +43,7 @@ const doc = {
 };
 const win = { document:doc, addEventListener(k,f){winEvents.set(k,f);}, FLIGHT_WEB_CONFIG:{}, innerWidth:844, innerHeight:390 };
 const sandbox = {
-  window:win, document:doc, navigator:{onLine:true}, Date:Clock, console, Math, URLSearchParams, Image: class { set src(value) { if (value) { this.naturalWidth=128; this.naturalHeight=128; if (this.onload) this.onload(); } } },
+  window:win, document:doc, navigator:{onLine:true,geolocation:{getCurrentPosition(resolve){gps.push(resolve);}}}, Date:Clock, console, Math, URLSearchParams, Image: class { set src(value) { if (value) { this.naturalWidth=128; this.naturalHeight=128; if (this.onload) this.onload(); } } },
   localStorage:{getItem:()=>JSON.stringify({home:{lat:32,lon:-111},range:250}), setItem(key,value){settingsWrites.push({key,value});}},
   setTimeout(fn,ms){const id=++sequence; timeouts.set(id,{fn,ms,due:now+ms});return id;},
   clearTimeout(id){timeouts.delete(id);}, setInterval(fn,ms){const id=++sequence;intervals.set(ms,fn);return id;},
@@ -54,8 +57,8 @@ assert.ok(split >= 0, 'expected script structure');
  * expose internal state to assertions without adding a production test API. */
 vm.runInNewContext(source.slice(0,split) + `
   window.oracle = {
-    ingest, glide, updateCamera, updateChrome, poll, schedule, applyHome, tile, selectAircraft,
-    viewKey, fetchWxGrid, fetchMetars, setRange, enableMapWeather:()=>{S.layers=31;},
+    ingest, drawWx, updateWeatherDataStatus, glide, updateCamera, updateChrome, poll, schedule, applyHome, tile, selectAircraft,
+    viewKey, fetchWxGrid, fetchMetars, setRange, enableMapWeather:()=>{S.layers=FORECAST_LAYERS | 16;},
     state:()=>({view:{...view}, followHex, freeMap, range:S.range, pollTimer, selected, track:aircraft[followHex], count:order.length,
       home:{...home()}, chip: $('follow-chip').classList.contains('hidden') ? null : $('follow-chip').textContent,
       coverage:lastAircraftCoverage, sourceLag:lastSourceLagMs, tileCount:Object.keys(tiles).length, feedOk, banner, wxCount:wxGrid ? wxGrid.length : 0, wxTemp:wxGrid?.[0]?.temp, metarIds:(metars||[]).map(m=>m.icaoId).join(','), trafficIds:order.join(',')})
@@ -128,7 +131,14 @@ async function exerciseStop(control, stale, homeControl) {
   assertCenter(trafficQuery(next.req),savedHome,'next Home poll must use the saved center');
   assertCenter(state().home,savedHome,'saved Home coordinates must be unchanged');
   assert.equal(settingsWrites.length,writes,'explicit Home must not persist changes');
-  function replyAfterStop(){stop(control);return reply(pending,[ac(before.lat+0.01)]);}
+  function replyAfterStop(){
+    event('radar','pointerdown',{pointerId:1,clientX:100,clientY:100});
+    event('radar','pointermove',{pointerId:1,clientX:140,clientY:100});
+    assertCenter(state().view,before,'held drag must not move Follow');
+    stop(control);
+    event('radar','pointerup',{pointerId:1,clientX:140,clientY:100});
+    return reply(pending,[ac(before.lat+0.01)]);
+  }
 }
 function drag(x,y,dx,dy){event('radar','pointerdown',{pointerId:1,clientX:x,clientY:y});event('radar','pointermove',{pointerId:1,clientX:x+dx,clientY:y+dy});event('radar','pointerup',{pointerId:1,clientX:x+dx,clientY:y+dy});}
 function runDue(ms) {
@@ -423,6 +433,83 @@ async function exerciseLatencyAndQuota() {
   assert.equal(state().sourceLag,900,'fractional seconds form preserves actual age');
 }
 
+async function exerciseLateGpsAfterClose() {
+  const saved = state().home, writes = settingsWrites.length;
+  event('btn-settings','click');
+  event('btn-gps','click');
+  assert.equal(gps.length,1,'GPS lookup starts from Settings');
+  event('settings-close','click');
+  const held = {pointerId:95,pointerType:'touch',clientX:260,clientY:150};
+  event('radar','pointerdown',held);
+  event('radar','pointermove',{...held,clientX:330});
+  assert.equal(state().freeMap,true);
+  const center=state().view;
+  gps[0]({coords:{latitude:33,longitude:-112}});
+  await flush();
+  assertCenter(state().home,saved,'closed Settings must ignore obsolete GPS callback');
+  assertCenter(state().view,center,'obsolete GPS must not change the pan center');
+  assert.equal(settingsWrites.length,writes,'obsolete GPS must not persist Home');
+  event('radar','pointercancel',{...held,clientX:330});
+  const started=requests.filter(req=>kind(req)==='/api/adsb').length;
+  const next=await pollReply([]);
+  assertCenter(trafficQuery(next.req),center,'cancel must resume at free-map center');
+  runDue(5100);
+  assert.equal(requests.filter(req=>kind(req)==='/api/adsb').length,started+2,'automatic traffic polling must continue');
+}
+
+async function exerciseRejectedFutureMetar() {
+  api.enableMapWeather();
+  api.applyHome(32,-111,'Future METAR test');
+  const start=requests.length;
+  runDue(51);
+  const frame=routesSince(start);
+  const fix={lat:32,lon:-111,fltCat:'VFR'};
+  frame['/api/metar'].resolve({ok:true,status:200,json:async()=>[
+    {...fix,icaoId:'KFUT',obsTime:(now+180000)/1000},
+    {...fix,icaoId:'KNOW',obsTime:now/1000}
+  ]});
+  frame['/api/weather']?.resolve({ok:true,status:200,json:async()=>[]});
+  reply(frame['/api/adsb'],[]);await flush();
+  drawn.length=0;api.drawWx();
+  assert.ok(drawn.includes('KNOW'),'valid current report must draw');
+  assert.ok(!drawn.includes('KFUT'),'future report must not draw at receipt');
+  tick(61000);
+  drawn.length=0;api.drawWx();
+  assert.ok(drawn.includes('KNOW'),'current report remains in range');
+  assert.ok(!drawn.includes('KFUT'),'clock movement without a new response must not promote the rejected future report');
+}
+
+async function exerciseStopOutsideWeatherCoverage() {
+  api.enableMapWeather();
+  api.setRange(10);
+  api.applyHome(32,-111,'Coverage origin');
+  let start=requests.length;runDue(51);
+  const first=routesSince(start);
+  first['/api/metar'].resolve({ok:true,status:200,json:async()=>[]});
+  first['/api/weather'].resolve({ok:true,status:200,json:async()=>[]});
+  reply(first['/api/adsb'],[ac(32.005)]);await flush();
+  api.updateWeatherDataStatus();
+  assert.match(elem('weather-data-status').textContent,/METAR: no reports/);
+  const coarse=api.viewKey();
+  find();tick(2000);
+  api.ingest([ac(32.04)],'mock',now);tick(2000);
+  assert.equal(api.viewKey(),coarse,'Follow remains in the same rounded weather key');
+  const settled=state().view;
+  assert.ok(settled.lat>32.03,'Follow left the original narrow-range METAR bounds');
+  stop('follow-chip');
+  api.updateWeatherDataStatus();
+  assert.doesNotMatch(elem('weather-data-status').textContent,/no reports|no samples/,
+    'uncovered map center cannot display older area weather status');
+  start=requests.length;runDue(201);
+  const refreshed=routesSince(start);
+  for(const name of ['/api/weather','/api/metar']){
+    assert.ok(refreshed[name],'Stop schedules fresh weather for '+name);
+    assert.ok(distanceNm(routeCenter(refreshed[name]),settled)<0.06,'Stop refresh center for '+name);
+  }
+  weatherReply(refreshed,77,'KNEW');
+  reply(refreshed['/api/adsb'],[]);await flush();
+}
+
 (async ()=>{
   api.ingest([ac(32.1),ac(32.2,'def456')],'mock',now);
   find(); tick(2000);
@@ -506,5 +593,8 @@ async function exerciseLatencyAndQuota() {
   api.tile('newest');assert.equal(state().tileCount,retainedTiles,'visible recent tile must not be evicted');
   // Resume schedules one feed request without changing saved Home.
   docEvents.get('visibilitychange')();assert.equal(state().home.lat,32);
-  console.log('PASS actual app.js: card close, locked drag, immediate/long gap, stale position rejection, failed fetch, same-ID reacquire, both live/stale Stop controls, obsolete reply, Free Map and explicit Home without writes, bounded radius-aware 4 NM reacquisition, free-map repeated settled pans/traffic/weather/debounce, repeated touch drags and two-finger pinch, Home weather handoff, overlapping Follow and pan poll, recent tile retention, resume');
+  await exerciseLateGpsAfterClose();
+  await exerciseRejectedFutureMetar();
+  await exerciseStopOutsideWeatherCoverage();
+  console.log('PASS weather coverage after Stop, future METAR rejection, delayed GPS after Settings close and pointer cancel; card close, locked drag, immediate/long gap, stale position rejection, failed fetch, same-ID reacquire, both live/stale Stop controls, obsolete reply, Free Map and explicit Home without writes, bounded radius-aware 4 NM reacquisition, free-map repeated settled pans/traffic/weather/debounce, repeated touch drags and two-finger pinch, Home weather handoff, overlapping Follow and pan poll, recent tile retention, resume');
 })().catch(e=>{console.error(e);process.exitCode=1;});

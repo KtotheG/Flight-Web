@@ -1,4 +1,4 @@
-/* One-shot Airspace cache cleanup (shell v21). No fetch interception. */
+/* One-shot Airspace cache cleanup (shell v24). No fetch interception. */
 self.addEventListener('install', function () { self.skipWaiting(); });
 self.addEventListener('activate', function (e) {
   e.waitUntil(caches.keys().then(function (keys) {

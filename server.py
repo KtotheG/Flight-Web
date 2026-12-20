@@ -35,6 +35,9 @@ import urllib.parse
 import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+import observed_cloud as cloud
+import observed_precip as precip
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(HERE, "web")
 # App shell. Container builds stamp every file with the same 2018 mtime, so
@@ -60,7 +63,8 @@ BODY_CAP = {"aircraft": 4 * 1024 * KiB, "metar": 2 * 1024 * KiB,
             "weather": 1 * 1024 * KiB, "weather-report": 768 * KiB,
             "rainviewer": 256 * KiB, "geocode": 128 * KiB,
             "eox": 1536 * KiB, "lights": 1024 * KiB,
-            "sectional": 1536 * KiB, "rain": 256 * KiB}
+            "sectional": 1536 * KiB, "rain": 256 * KiB,
+            "observed-cloud": cloud.MAX_OBJECT}
 ACTIVE_BODY_LIMIT = 32 * 1024 * KiB
 _request_deadline = ContextVar("request_deadline", default=None)
 _body_lease = ContextVar("body_lease", default=None)
@@ -225,21 +229,21 @@ def _cache_get(group, key, now):
     with _cache_lock:
         entries = _cache[group]
         if now >= _cache_sweep[group]:
-            for old, (expiry, _, _) in list(entries.items()):
-                if expiry <= now:
+            for old, entry in list(entries.items()):
+                if entry[0] <= now:
                     _cache_remove(group, old)
             _cache_sweep[group] = now + 10
         hit = entries.get(key)
         if hit is None:
             return None
-        if hit[0] <= now:
+        if hit[0] <= now or (hit[3] is not None and not _aircraft_time_current(hit[3])):
             _cache_remove(group, key)
             return None
         entries.move_to_end(key)
         return hit[1]
 
 
-def _cache_put(group, key, expiry, result):
+def _cache_put(group, key, expiry, result, source_time=None):
     weight = len(result[2]) + len(result[1].encode("utf-8")) + len(key) + 256
     budget = CACHE_BUDGET[group]
     if weight > budget or expiry <= time.monotonic():
@@ -250,7 +254,7 @@ def _cache_put(group, key, expiry, result):
             _cache_remove(group, key)
         while entries and (_cache_bytes[group] + weight > budget or len(entries) >= CACHE_ENTRY_LIMIT):
             _cache_remove(group, next(iter(entries)))
-        entries[key] = expiry, result, weight
+        entries[key] = expiry, result, weight, source_time
         _cache_bytes[group] += weight
 
 
@@ -301,12 +305,24 @@ def _reject_json_constant(value):
     raise ValueError("non-JSON constant")
 
 
+def _aircraft_time_current(timestamp):
+    return 0 <= time.time() - timestamp <= 30
+
+
 def _validate_adsb_json(body):
     try:
         doc = json.loads(body.decode("utf-8-sig"), parse_constant=_reject_json_constant)
         if not isinstance(doc, dict) or not isinstance(doc.get("ac"), list) or any(
                 not isinstance(row, dict) for row in doc["ac"]):
             raise ValueError("invalid aircraft schema")
+        timestamp = doc.get("now")
+        if type(timestamp) not in (int, float) or not (1e9 <= timestamp < 1e16):
+            raise ValueError("missing or invalid aircraft source time")
+        if timestamp >= 1e12:
+            timestamp /= 1000
+        if not _aircraft_time_current(timestamp):
+            raise ValueError("aircraft source time is not current")
+        return timestamp
     except (ValueError, RecursionError):
         raise Bad("upstream unavailable", 502, "invalid aircraft response") from None
 
@@ -331,6 +347,7 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
         raise Bad("too many requests", 429, "active body budget", "1")
     lease = _body_lease.get()
     completed_body = False
+    source_time = None
     own_deadline = (_request_deadline.set(now + TIMEOUT) if _request_deadline.get() is None else None)
     timers = []
     timer_token = _socket_timers.set(timers)
@@ -361,7 +378,7 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                 raise Bad("upstream unavailable", 502, "incomplete upstream response")
             result = (resp.status, resp.headers.get("Content-Type", "application/octet-stream"), b"".join(parts))
             if group == "aircraft" and result[0] == 200:
-                _validate_adsb_json(result[2])
+                source_time = _validate_adsb_json(result[2])
                 _remaining(TIMEOUT)
             completed_body = True
     except urllib.error.HTTPError as e:
@@ -394,7 +411,7 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
             _body_budget.release(charge)
         _release()
     if ttl and group is not None and result[0] == 200:
-        _cache_put(group, key, now + ttl, result)
+        _cache_put(group, key, now + ttl, result, source_time)
     return result
 
 
@@ -679,7 +696,51 @@ def api_geocode(p):
     raise Bad("not found", 404)
 
 
+PRECIP = precip.PrecipCache()
+
+def _read_cloud(path, limit):
+    status, _, data = fetch(cloud.BUCKET + path, max_bytes=limit)
+    if status != 200:
+        raise OSError("NOAA cloud data unavailable")
+    return data
+
+CLOUDS = cloud.CloudService(read=_read_cloud)
+
+def api_observed_cloud(p):
+    if p:
+        raise Bad("unexpected parameter")
+    # Leave time for the client to receive and decode metadata. If the
+    # optional same-scan infrared leg is slow, the cloud mask still returns.
+    clock = time.monotonic()
+    prior = _request_deadline.get()
+    token = _request_deadline.set(min(clock + 12, prior) if prior is not None else clock + 12)
+    try:
+        stamp = CLOUDS.frame()
+    finally:
+        _request_deadline.reset(token)
+    if stamp is None:
+        return 503, "application/json", b'{"error":"cloud data unavailable"}'
+    return 200, "application/json", json.dumps({"frame": stamp}).encode()
+
+def api_observed_precip(p):
+    if p:
+        raise Bad("unexpected parameter")
+    def read_mrms():
+        try:
+            status, _, data = fetch(precip.SOURCE, max_bytes=precip.MAX_COMPRESSED)
+        except Bad as exc:
+            raise OSError("NOAA precipitation unavailable") from exc
+        if status != 200:
+            raise OSError("NOAA precipitation unavailable")
+        return data
+    frame = PRECIP.latest(read_mrms)
+    if frame is None:
+        return 503, "application/json", b'{"error":"precipitation unavailable"}'
+    return 200, "application/json", json.dumps({"frame": frame.stamp}).encode()
+
 API_ROUTES = {
+    "/api/observed-precip": api_observed_precip,
+    "/api/observed-cloud": api_observed_cloud,
     "/api/adsb": api_adsb,
     "/api/aircraft": api_adsb,
     "/api/metar": api_metar,
@@ -700,6 +761,12 @@ TILE_PATTERNS = [
      "https://tiles.arcgis.com/tiles/ssFJjBXIUyZDrSYZ/arcgis/rest/services/VFR_Sectional/MapServer/tile/%s/%s/%s", 12),
 ]
 RAIN_RE = re.compile(r"^/tiles/rain/v2/radar/[0-9a-f]{6,32}/256/(\d)/(\d{1,3})/(\d{1,3})/2/1_1\.png$")
+
+
+PRECIP_RE = re.compile(r"^/tiles/precip/([0-9]{10})/([1-9])/([0-9]{1,3})/([0-9]{1,3})\.png$")
+
+
+CLOUD_RE = re.compile(r"^/tiles/cloud/([0-9]{10})/([1-9])/([0-9]{1,3})/([0-9]{1,3})\.png$")
 
 
 def _tile_payload(status, _ctype, body):
@@ -739,7 +806,7 @@ def _route_group(path):
         return "aircraft" if path in {"/api/adsb", "/api/aircraft"} else path[5:]
     if path.startswith("/tiles/"):
         layer = path.split("/", 3)[2]
-        return layer if layer in {"rain", "eox", "lights", "sectional"} else None
+        return layer if layer in {"rain", "eox", "lights", "sectional", "precip", "cloud"} else None
     return None
 
 
@@ -765,7 +832,7 @@ class Handler(SimpleHTTPRequestHandler):
         status = int(code) if isinstance(code, int) else 0
         _log(f"route={route} status={status}")
 
-    def _send(self, status, ctype, body, cache="no-store", retry_after=None, source=None):
+    def _send(self, status, ctype, body, cache="no-store", retry_after=None, source=None, precip_tile=None, cloud_tile=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -775,6 +842,15 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Retry-After", retry_after)
         if status == 200 and source in {"adsb.lol", "airplanes.live"}:
             self.send_header("X-Flight-Aircraft-Source", source)
+        if precip_tile is not None:
+            self.send_header("X-Precip-Coverage", precip_tile.coverage)
+            self.send_header("X-Precip-Wet", "1" if precip_tile.wet else "0")
+            self.send_header("Access-Control-Expose-Headers", "X-Precip-Coverage, X-Precip-Wet")
+        if cloud_tile is not None:
+            _, coverage, present = cloud_tile
+            self.send_header("X-Cloud-Coverage", coverage)
+            self.send_header("X-Cloud-Present", "1" if present else "0")
+            self.send_header("Access-Control-Expose-Headers", "X-Cloud-Coverage, X-Cloud-Present")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -822,7 +898,7 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError:
             return self._send(400, "application/json", b"")
         if path.startswith(("/api/", "/tiles/")):
-            known = path in API_ROUTES or RAIN_RE.fullmatch(path) or any(rx.fullmatch(path) for rx, _, _ in TILE_PATTERNS)
+            known = path in API_ROUTES or RAIN_RE.fullmatch(path) or PRECIP_RE.fullmatch(path) or CLOUD_RE.fullmatch(path) or any(rx.fullmatch(path) for rx, _, _ in TILE_PATTERNS)
             if known:
                 self.send_response(204)
                 self.send_header("Cache-Control", "no-store")
@@ -864,6 +940,38 @@ class Handler(SimpleHTTPRequestHandler):
             if path.startswith("/tiles/"):
                 if parts.query:
                     raise Bad("unexpected parameter")
+                if group == "precip":
+                    match = PRECIP_RE.fullmatch(path)
+                    if not match:
+                        raise Bad("unknown tile", 404)
+                    stamp, z, x, y = map(int, match.groups())
+                    if z > precip.MAX_ZOOM or x >= 2 ** z or y >= 2 ** z:
+                        raise Bad("tile out of range")
+                    frame = PRECIP.current(stamp=stamp)
+                    if frame is None:
+                        if PRECIP.current() is not None:
+                            raise Bad("precipitation frame unavailable", 404)
+                        return self._send(503, "application/json", b'{"error":"precipitation unavailable"}')
+                    result = PRECIP.tile(frame, z, x, y)
+                    if result is None:
+                        raise Bad("too many requests", 429, "precip render limit", "2")
+                    if PRECIP.current(stamp=stamp) is None:
+                        return self._send(503, "application/json", b'{"error":"precipitation unavailable"}')
+                    return self._send(200, "image/png", result.png, precip_tile=result)
+                if group == "cloud":
+                    match = CLOUD_RE.fullmatch(path)
+                    if not match:
+                        raise Bad("unknown tile", 404)
+                    stamp, z, x, y = map(int, match.groups())
+                    if z > cloud.MAX_Z or x >= 2 ** z or y >= 2 ** z:
+                        raise Bad("tile out of range")
+                    try:
+                        raster = CLOUDS.tile(stamp, z, x, y)
+                    except BlockingIOError:
+                        raise Bad("too many requests", 429, "cloud render limit", "2") from None
+                    if raster is None:
+                        raise Bad("cloud frame unavailable", 404)
+                    return self._send(200, "image/png", raster[0], cloud_tile=raster)
                 status, ctype, body = tile_route(path)
                 return self._send(status, ctype, body, cache="public, max-age=3600" if status == 200 else "no-store")
         except Bad as e:

@@ -21,6 +21,9 @@ def _query(dist):
 
 class AdsbFailoverAuditTests(TestCase):
     def setUp(self):
+        clock = patch.object(server.time, "time", return_value=1797465601)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.group = server._cache_group.set("aircraft")
         self.addCleanup(server._cache_group.reset, self.group)
 
@@ -33,7 +36,7 @@ class AdsbFailoverAuditTests(TestCase):
                 now[0] += timeout
                 raise TimeoutError("fixture")
             now[0] += 1
-            return _Response(b'{"ac":[]}')
+            return _Response(b'{"ac":[],"now":1797465600}')
         saved = server._request_deadline.set(120.0)
         try:
             with patch.object(server.time, "monotonic", side_effect=lambda: now[0]), patch.object(server, "_open_upstream", side_effect=provider):
@@ -51,6 +54,9 @@ class AdsbFailoverAuditTests(TestCase):
                   (b'{"ac":"wrong"}', 200, None),
                   (b'{"ac":[null]}', 200, None),
                   (b'{"ac":[],"now":NaN}', 200, None),
+                  (b'{"ac":[]}', 200, None),
+                  (b'{"ac":[],"now":1797465500}', 200, None),
+                  (b'{"ac":[],"now":1797465630}', 200, None),
                   (b'{"ac":[]}', 200, 80)]
         for dist, (body, status, declared) in enumerate(bodies, 222):
             with self.subTest(body=body, status=status):
@@ -67,11 +73,35 @@ class AdsbFailoverAuditTests(TestCase):
                 self.assertEqual(calls, ["api.adsb.lol", "api.airplanes.live", "api.adsb.lol"])
 
     def test_valid_empty_primary_stays_success_and_cacheable(self):
-        with patch.object(server, "_open_upstream", return_value=_Response(b'{"ac":[]}')) as provider:
+        with patch.object(server, "_open_upstream", return_value=_Response(b'{"ac":[],"now":1797465600}')) as provider:
             first, second = _query(229), _query(229)
         self.assertEqual(first, second)
-        self.assertEqual((first[0], first[2], first[3]), (200, b'{"ac":[]}', "adsb.lol"))
+        self.assertEqual((first[0], first[2], first[3]), (200, b'{"ac":[],"now":1797465600}', "adsb.lol"))
         provider.assert_called_once()
+
+    def test_cached_primary_expires_at_source_age_boundary(self):
+        stamp = 1797465600
+        wall = [stamp + 29.5]
+        clock = [100.0]
+        calls = []
+
+        def provider(req, timeout):
+            calls.append(req.host)
+            source_stamp = stamp if req.host == "api.adsb.lol" else stamp + 30
+            return _Response(('{"ac":[],"now":%d}' % source_stamp).encode())
+
+        with patch.object(server.time, "time", side_effect=lambda: wall[0]), \
+                patch.object(server.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(server, "_open_upstream", side_effect=provider):
+            self.assertEqual(_query(232)[3], "adsb.lol")
+            wall[0] += 0.25
+            clock[0] += 0.25
+            self.assertEqual(_query(232)[3], "adsb.lol")
+            self.assertEqual(calls, ["api.adsb.lol"])
+            wall[0] += 0.75
+            clock[0] += 0.75
+            self.assertEqual(_query(232)[3], "airplanes.live")
+        self.assertEqual(calls, ["api.adsb.lol", "api.adsb.lol", "api.airplanes.live"])
 
     def test_invalid_backup_remains_unavailable(self):
         def provider(req, timeout):

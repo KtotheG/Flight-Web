@@ -34,7 +34,7 @@ console.log('PASS mobile shell: tile deadline, retry, in-flight/decoded budgets,
 const root=require('node:path').join(__dirname,'../web');
 const html=fs.readFileSync(require('node:path').join(root,'index.html'),'utf8');
 const worker=fs.readFileSync(require('node:path').join(root,'sw.js'),'utf8');
-a.match(html,/<meta name="flight-web-release" content="21">/);
-for(const asset of ['manifest.json','app.css','config.js','app.js'])a.ok(html.includes(asset+'?v=21'),asset+' cache revision');
-a.match(worker,/shell v21/);
+a.match(html,/<meta name="flight-web-release" content="28">/);
+for(const asset of ['manifest.json','app.css','config.js','app.js'])a.ok(html.includes(asset+'?v=28'),asset+' cache revision');
+a.match(worker,/shell v24/);
 a.doesNotMatch(worker,/addEventListener\(['"]fetch/);

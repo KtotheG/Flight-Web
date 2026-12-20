@@ -1,2 +1,5 @@
-# Flight-Web uses the Python 3 standard library only.
-# This manifest selects the Python web runtime so server.py is the app entrypoint.
+# NOAA MRMS GRIB2 PNG-packed precipitation grids and rendering.
+Pillow==13.0.0
+# NOAA GOES CONUS cloud masks (NetCDF4/HDF5).
+h5py==3.16.0
+numpy==2.3.5

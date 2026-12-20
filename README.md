@@ -28,6 +28,7 @@ Landscape uses the 7B-style right-side panel; portrait uses a compact top HUD an
 
 ## Run on the MSI / home Wi-Fi
 ```bash
+python3 -m pip install -r requirements.txt
 python3 server.py          # serves the app + proxy on 0.0.0.0:8080
 ```
 1. On the iPhone / iPad (same Wi-Fi) open Safari to `http://<msi-ip>:8080`.
@@ -36,6 +37,30 @@ python3 server.py          # serves the app + proxy on 0.0.0.0:8080
 Find the MSI IP with `hostname -I` (WSL) or `ipconfig` (Windows). If Windows Firewall blocks port 8080,
 allow inbound TCP 8080 for Python. Note: iOS only allows GPS on HTTPS or localhost, so over plain
 home-Wi-Fi HTTP use address / ZIP / coordinates instead of **Use current GPS**.
+
+## Observed cloud cover
+
+**Cloud** draws actual NOAA GOES-19 CONUS physical cloud-mask pixels, day and night. Clear sky
+is transparent; low-quality or out-of-coverage pixels are also transparent, but distinguished
+in coverage status. Blue shades come from matching GOES Band 13 infrared brightness temperature
+at any time of day, and appear only inside observed clouds. The legend labels darker blue as
+colder and lighter blue as warmer; faint blue means no usable matching temperature. Color does
+not indicate cloud thickness.
+The display uses the satellite scan timestamp, not a forecast. It hides
+expired frames rather than substituting the old forecast circles. Satellite estimates do not
+establish operational flight conditions.
+
+## Observed precipitation
+
+**Precip** renders the NOAA MRMS surface precipitation rate estimate over the contiguous U.S.,
+using the observation time in the source file. A fresh rendered frame distinguishes dry areas
+from unknown radar coverage; old or missing data is never presented as clear. Rate colors from
+light blue to red indicate increasing intensity (0–0.5, 0.5–2, 2–5, 5–15, 15–35, and ≥35 mm/h;
+exactly zero is transparent). Local conditions can differ from the grid and small cells can be
+missed when zoomed out. This display is not for operational aviation weather decisions.
+
+**Weather radar** (RainViewer) and **Cloud** remain separate layers. The Python server
+provides the NOAA layer; legacy static-only hosting does not include that endpoint.
 
 ## Anywhere access
 
@@ -60,8 +85,9 @@ python3 -m unittest discover -s tests -v
 
 ### Aircraft details
 
-The live aircraft inspector shows the readsb long type name when supplied. A deliberately small fallback maps only unambiguous active exact type identifiers from the [Virtual Radar Server model/type table](https://github.com/vradarserver/standing-data/tree/main/model-type/schema-01). Airline names use a small exact ICAO-code subset of its [airline table](https://github.com/vradarserver/standing-data/tree/main/airlines/schema-01). Both tables use [CC0](https://github.com/vradarserver/standing-data/blob/main/LICENSE) and retain [upstream credits](https://www.virtualradarserver.co.uk/Credits.aspx). The aircraft type code remains visible when the make/model is unavailable. The code does not use registered-owner data.
+The live aircraft card shows the received callsign, ADS-B source, age, distance, altitude,
+ground speed, track, coordinates, squawk, and registration when eligible. Identifying details
+are withheld for restricted tracks (including PIA and LADD), and the Follow control remains
+available. Opening a card does not ask another service for aircraft data.
 
-Tapping an eligible fresh live commercial aircraft can fetch one [VRS standing-data entry](https://github.com/adsblol/vrs-standing-data) by broadcast callsign. Only that callsign is sent to the public standing-data host; the request omits cookies, referrer, account information, registration, aircraft ICAO hex, and coordinates. The browser still connects to that host in the ordinary way. The two distinct endpoints must match both airport rows and the callsign must match exactly. A match is a **likely route, not confirmation of the current leg**. Ambiguous, old, missing, unavailable, non-ICAO, private, military, redacted, PIA and LADD entries are not inferred. A missing unambiguous reference leaves the row unavailable. No metadata lookup is attached to traffic polling or replay.
-
-Run the offline regression with `node tests/aircraft-details-regression.cjs` (v12 baseline fails the new tap behavior).
+Run the offline privacy and card regression with `node tests/aircraft-card-live-only-regression.cjs`.

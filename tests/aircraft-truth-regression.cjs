@@ -40,7 +40,7 @@ const doc = {
 };
 const win = { document:doc, addEventListener(k,f){winEvents.set(k,f);}, FLIGHT_WEB_CONFIG:{}, innerWidth:844, innerHeight:390 };
 const sandbox = {
-  window:win, document:doc, navigator:{onLine:true}, Date:Clock, console, Math, URLSearchParams, Image: class {},
+  window:win, document:doc, navigator:{onLine:true}, Date:Clock, console, Math, URLSearchParams, AbortController, Image: class {},
   localStorage:{getItem:()=>JSON.stringify({home:{lat:32,lon:-111},range:250}), setItem(key,value){settingsWrites.push({key,value});}},
   setTimeout(fn,ms){const id=++sequence; timeouts.set(id,{fn,ms,due:now+ms});return id;},
   clearTimeout(id){timeouts.delete(id);}, setInterval(fn,ms){const id=++sequence;intervals.set(ms,fn);return id;},
@@ -54,7 +54,7 @@ assert.ok(split >= 0, 'expected script structure');
  * expose internal state to assertions without adding a production test API. */
 vm.runInNewContext(source.slice(0,split) + `
   window.oracle = {
-    ingest, glide, updateCamera, updateChrome, updateDynamicText, poll, snapshot:(hex)=>aircraft[hex], dataSource:()=>provider, enableEmergency:()=>{S.alerts=3;}, schedule, applyHome, tile, selectAircraft,
+    ingest, glide, updateCamera, updateChrome, updateDynamicText, poll, snapshot:(hex)=>aircraft[hex], dataSource:()=>provider, enableEmergency:()=>{S.alerts=3;}, schedule, applyHome, tile, selectAircraft, renderDetail,
     viewKey, fetchWxGrid, fetchMetars, setRange, enableMapWeather:()=>{S.layers=31;},
     state:()=>({view:{...view}, followHex, freeMap, range:S.range, pollTimer, selected, track:aircraft[followHex], count:order.length,
       home:{...home()}, chip: $('follow-chip').classList.contains('hidden') ? null : $('follow-chip').textContent,
@@ -99,5 +99,21 @@ const flush=()=>new Promise(setImmediate);
   api.enableEmergency();api.updateDynamicText();
   assert.ok(api.state().banner?.emergency);
   now+=60010;api.updateDynamicText();assert.equal(api.state().banner,null);
+  const t = now;
+  const observation = (emergency, squawk) => ({...ac('abc123',32.01,0,emergency), squawk});
+  api.poll();resolve('adsb.lol',[observation('none','7500')],t);await flush();
+  api.selectAircraft('abc123');
+  now=t+30000;
+  api.ingest([observation('general')],'adsb.lol',now);
+  api.updateDynamicText(); api.renderDetail();
+  assert.match(api.state().banner.text,/HIJACK.*7500/,'30 seconds remains eligible');
+  assert.match(elem('detail-body').textContent,/Emergency: HIJACK/);
+  now=t+31000;
+  api.ingest([observation('general')],'adsb.lol',now);
+  api.updateDynamicText(); api.renderDetail();
+  assert.match(api.state().banner.text,/^EMERGENCY/,'fresh declaration must remain visible');
+  assert.doesNotMatch(api.state().banner.text,/HIJACK|7500/,'banner must omit expired squawk');
+  assert.match(elem('detail-body').textContent,/Emergency: declared/);
+  assert.doesNotMatch(elem('detail-body').textContent,/HIJACK|7500/,'card must omit expired squawk');
   console.log('PASS aircraft truth: monotonic non-Follow, stale TTL and banner timer, valid empty scan vs errors, exact provider and older-response coverage');
 })().catch(e=>{console.error(e);process.exitCode=1;});
