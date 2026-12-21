@@ -39,7 +39,7 @@ async function openPage(browser, viewport, opts = {}) {
   await page.route('**/*', async r => {
     const u = new URL(r.request().url());
     if (u.origin !== origin) return r.abort();
-    if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac } });
+    if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: await page.evaluate(() => Date.now()), ac } });
     if (u.pathname === '/api/route') {
       const cs = u.searchParams.get('callsign'); routeReqs.push(cs);
       return r.fulfill({ json: { kind: 'callsign-route', airline: 'United Airlines',
@@ -161,6 +161,165 @@ async function selectAircraftByFind(page, cs) {
   return page.evaluate(() => !document.getElementById('detail-panel').classList.contains('hidden'));
 }
 
+// ---------------------------------------------------------------- v33 additions
+const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e8AAAAAAAAD2F0AQ==', 'base64');
+
+async function zoomAndPan(context, page) {
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1.5 });
+  await page.waitForTimeout(500);
+  await page.mouse.move(200, 420);
+  await page.mouse.wheel(80, 120);
+  await page.waitForTimeout(600);
+  return page.evaluate(() => { const r = document.getElementById('radar').getBoundingClientRect(); const vv = visualViewport;
+    return { left: r.left, top: r.top, width: r.width, height: r.height, scale: vv.scale }; });
+}
+
+// Client (layout viewport) coordinates of a canvas-local CSS point.
+// Playwright's mouse takes visual-viewport coordinates while zoomed; the page receives
+// clientX = mouse x + visualViewport.offsetLeft (verified: mouse 183,361.5 -> client 236,441.5).
+function toClient(rect, W, H, x, y) { return { x: rect.left + x * rect.width / W - rect.left, y: rect.top + y * rect.height / H - rect.top }; }
+
+async function canvasSize(page) {
+  return page.evaluate(() => { const c = document.getElementById('radar'); return { W: c.clientWidth, H: c.clientHeight }; });
+}
+
+async function tapChecks(browser) {
+  // Live: UAL618 sits at home = view centre.
+  {
+    const { context, page, errors } = await openPage(browser, { width: 390, height: 844 });
+    const rect = await zoomAndPan(context, page);
+    assert.ok(rect.scale > 1.01, 'page is pinch-zoomed: ' + JSON.stringify(rect));
+    assert.ok(rect.top >= 70 && rect.left > 0, 'canvas has a nonzero viewport offset >= 70 px: ' + JSON.stringify(rect));
+    const { W, H } = await canvasSize(page);
+    const c = toClient(rect, W, H, W / 2, H / 2);
+    await page.mouse.click(c.x, c.y);
+    await page.waitForTimeout(900);
+    const st = await page.evaluate(() => ({ sel: window.FlightWeb.state().selected, open: !document.getElementById('detail-panel').classList.contains('hidden') }));
+    assert.deepEqual(st, { sel: 'a1b2c3', open: true }, 'live tap on UAL618 marker after zoom+pan selects it: ' + JSON.stringify(st));
+    assert.deepEqual(errors, []);
+    passes.push('live marker tap after zoom+pan (canvas offset ' + rect.left.toFixed(0) + ',' + rect.top.toFixed(0) + ')');
+    await context.close();
+  }
+  // Replay: record live history, enter Replay, tap the recorded marker.
+  {
+    const { context, page, errors } = await openPage(browser, { width: 390, height: 844 });
+    await page.waitForTimeout(11000); // at least two real 5 s live updates
+    await page.click('#btn-replay');
+    await page.waitForTimeout(1200);
+    const heading = await page.evaluate(() => document.getElementById('replay-heading').textContent);
+    assert.doesNotMatch(heading, /waiting/, 'replay has history: ' + heading);
+    const rect = await zoomAndPan(context, page);
+    assert.ok(rect.top >= 70 && rect.left > 0, 'replay canvas offset >= 70 px: ' + JSON.stringify(rect));
+    const { W, H } = await canvasSize(page);
+    // Replay opens centred on the live view, so UAL618 at home is at the canvas centre.
+    const c = toClient(rect, W, H, W / 2, H / 2);
+    await page.mouse.click(c.x, c.y);
+    await page.waitForTimeout(900);
+    const pick = await page.evaluate(() => document.getElementById('replay-aircraft').value);
+    assert.equal(pick, 'a1b2c3', 'replay tap on the UAL618 marker after zoom+pan picks it');
+    assert.deepEqual(errors, []);
+    passes.push('replay marker tap after zoom+pan (canvas offset ' + rect.left.toFixed(0) + ',' + rect.top.toFixed(0) + ')');
+    await context.close();
+  }
+}
+
+async function followChecks(browser, withCallsign) {
+  const origin = 'https://v32.test';
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const page = await context.newPage(), errors = [], routeReqs = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.clock.install();
+  await page.addInitScript(() => localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32.1, lon: -110.9 }, range: 1150, photo: false })));
+  const feed = { phase: 'initial', polls: 0 };
+  await page.route('**/*', async r => {
+    const u = new URL(r.request().url());
+    if (u.origin !== origin) return r.abort();
+    if (u.pathname === '/api/adsb') {
+      let ac = [{ hex: 'a1b2c3', flight: 'UAL618', lat: 32.1, lon: -110.9, seen: 0, seen_pos: 0, r: 'N123UA' }];
+      if (feed.phase === 'lost') ac = [];
+      if (feed.phase === 'back') ac = [Object.assign({ hex: 'a1b2c3', lat: 32.12, lon: -110.9, seen: 0, seen_pos: 0 }, withCallsign ? { flight: 'UAL618' } : {})];
+      return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: await page.evaluate(() => Date.now()), ac } });
+    }
+    if (u.pathname === '/api/route') {
+      routeReqs.push(u.searchParams.get('callsign'));
+      return r.fulfill({ json: { kind: 'callsign-route', airline: 'United Airlines', origin: { icao_code: 'KEWR', iata_code: 'EWR' }, destination: { icao_code: 'KDEN', iata_code: 'DEN' }, source: 'adsbdb.com' } });
+    }
+    if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+    const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+    return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+  await page.clock.runFor(3000);
+  const routeState = () => page.evaluate(() => { const e = document.getElementById('detail-route'); return { text: e.textContent, hidden: e.classList.contains('hidden') }; });
+  try {
+    await page.mouse.click(195, 422);
+    await page.clock.runFor(1500);
+    assert.equal(await page.evaluate(() => window.FlightWeb.state().selected), 'a1b2c3', 'UAL618 selected by tapping its marker');
+    await page.click('#btn-follow');
+    await page.clock.runFor(1500);
+    assert.equal(await page.evaluate(() => window.FlightWeb.state().followHex), 'a1b2c3', 'following UAL618');
+    let st = await routeState();
+    assert.ok(!st.hidden && /United Airlines/.test(st.text), 'route shown while following: ' + JSON.stringify(st));
+    feed.phase = 'lost';
+    await page.clock.runFor(75000); // track lost for > 60 s
+    feed.phase = 'back';
+    await page.clock.runFor(12000);
+    st = await routeState();
+    const sel = await page.evaluate(() => window.FlightWeb.state().selected);
+    if (withCallsign) {
+      assert.ok(!st.hidden && /United Airlines/.test(st.text), 'reacquisition WITH callsign shows the route again: ' + JSON.stringify(st) + ' sel=' + sel);
+    } else {
+      assert.ok(st.hidden && !/United Airlines/.test(st.text), 'reacquisition WITHOUT callsign suppresses the stale route: ' + JSON.stringify(st) + ' sel=' + sel);
+    }
+    assert.deepEqual(errors, []);
+    passes.push('followed UAL618 reacquired ' + (withCallsign ? 'with' : 'without') + ' callsign: route ' + (withCallsign ? 'shown' : 'suppressed'));
+  } finally { await context.close(); }
+}
+
+async function radarRefreshCheck(browser) {
+  const origin = 'https://v32.test';
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const page = await context.newPage(), errors = [], tiles = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.clock.install();
+  await page.addInitScript(() => localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32.1, lon: -110.9 }, range: 1150, photo: false })));
+  await page.route('**/*', async r => {
+    const u = new URL(r.request().url());
+    if (u.origin !== origin) return r.abort();
+    if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+    if (u.pathname === '/api/rainviewer') return r.fulfill({ json: { radar: { past: [{ time: Math.floor(await page.evaluate(() => Date.now()) / 1000) - 120, path: '/v2/radar/abc123' }] } } });
+    if (u.pathname.startsWith('/tiles/rain/')) {
+      tiles.push({ url: u.pathname, at: Date.now() });
+      return r.fulfill({ status: 200, contentType: 'image/png', headers: { 'X-Radar-Fallback': '1', 'X-Radar-Source': 'iem-nexrad', 'Cache-Control': 'max-age=90' }, body: PNG_1PX });
+    }
+    if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+    const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+    return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+  await page.clock.runFor(2000);
+  try {
+    if (!(await page.evaluate(() => document.body.classList.contains('controls-open')))) { await page.click('#btn-controls'); await page.clock.runFor(500); }
+    await page.click('#btn-wx');
+    await page.clock.runFor(4000);
+    assert.ok(tiles.length > 0, 'fallback radar tiles requested');
+    const counts = {};
+    for (const t of tiles) counts[t.url] = (counts[t.url] || 0) + 1;
+    const url = Object.keys(counts)[0];
+    const first = counts[url];
+    await page.clock.runFor(60000);
+    const at60 = tiles.filter(t => t.url === url).length;
+    assert.equal(at60, first, 'no refetch before 90 s');
+    await page.clock.runFor(31000); // 91 s after fallback
+    await page.clock.runFor(3000);
+    const at91 = tiles.filter(t => t.url === url).length;
+    assert.ok(at91 > first, 'active cached fallback radar tile ' + url + ' is requested again 91 s after fallback: ' + first + ' -> ' + at91);
+    assert.deepEqual(errors, []);
+    passes.push('active cached fallback radar tile refreshed after 91 s (' + first + ' -> ' + at91 + ' requests)');
+  } finally { await context.close(); }
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || '/usr/bin/chromium', args: ['--no-sandbox'] });
   try {
@@ -211,6 +370,10 @@ async function selectAircraftByFind(page, cs) {
     await openPanelChecks(browser, { width: 390, height: 844 }, 0, '390x844');
     await openPanelChecks(browser, { width: 768, height: 1024 }, 0, '768x1024 iPad portrait');
     await openPanelChecks(browser, { width: 390, height: 844 }, 1.125, '390x844 pinch-zoomed 1.125x');
+    await tapChecks(browser);
+    await followChecks(browser, true);
+    await followChecks(browser, false);
+    await radarRefreshCheck(browser);
     console.log('PASS v32 browser: ' + passes.join('; '));
   } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });

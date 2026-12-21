@@ -11,6 +11,18 @@ import time
 from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 import xml.etree.ElementTree as ET
+
+
+def _safe_xml_root(xml):
+    """v33 static audit (B314/S314): parse NOAA S3 listing XML only after rejecting
+    any DOCTYPE or ENTITY declaration, so external-entity and entity-expansion
+    payloads are refused before ElementTree sees them. S3 ListBucketResult never
+    carries a DTD."""
+    probe = xml if isinstance(xml, (bytes, bytearray)) else str(xml).encode("utf-8", "replace")
+    upper = bytes(probe).upper().replace(b"\x00", b"")  # also catches UTF-16 encoded declarations
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        raise ValueError("XML document type or entity declarations are not allowed")
+    return ET.fromstring(xml)  # noqa: S314 # nosec B314 - guarded above: DOCTYPE/ENTITY declarations rejected
 import zlib
 
 SOURCE = "NOAA GOES-19 ABI"
@@ -45,7 +57,7 @@ def _hour_prefix(moment):
 
 
 def _objects(xml, prefix, now):
-    root = ET.fromstring(xml)
+    root = _safe_xml_root(xml)
     if root.tag.rsplit("}", 1)[-1] != "ListBucketResult":
         raise ValueError("invalid NOAA list")
     result = []
@@ -246,7 +258,7 @@ def _blur(field, sigma):
     return out
 
 
-def _render_rgba(frame, z, x, y, pad=0):
+def _render_rgba(frame, z, x, y, pad=0, with_mask=False):
     """Render one Web Mercator tile.
 
     v31: the binary 2 km cloud mask is resampled with bilinear interpolation of
@@ -320,6 +332,8 @@ def _render_rgba(frame, z, x, y, pad=0):
     drawn = alpha > 0
     rgba[...,:3] = np.where(drawn[...,None], np.rint(rgb), 0).astype(np.uint8)
     rgba[...,3] = alpha
+    if with_mask:
+        return rgba, coverage, bool(np.any(cloud)), paintable
     return rgba, coverage, bool(np.any(cloud))
 
 
@@ -335,7 +349,7 @@ def render_tile(frame, z, x, y):
     still come from the nearest categorical sample.
     """
     import numpy as np
-    rgba, coverage, present = _render_rgba(frame, z, x, y, BLUR_PAD)
+    rgba, coverage, present, paintable = _render_rgba(frame, z, x, y, BLUR_PAD, with_mask=True)
     a = rgba[...,3].astype(np.float32)/255.0
     prem = rgba[...,:3].astype(np.float32)*a[...,None]
     # Blur radius grows as tiles resolve finer detail than the 2 km source grid.
@@ -349,6 +363,10 @@ def render_tile(frame, z, x, y):
     out[...,:3] = np.clip(np.rint(colour), 0, 255).astype(np.uint8)[p:p+TILE, p:p+TILE]
     out[...,3] = np.clip(np.rint(a_b*255.0), 0, 255).astype(np.uint8)[p:p+TILE, p:p+TILE]
     out[out[...,3] == 0] = 0
+    # v33 follow-up (v31 HOLD): re-apply the validity mask AFTER the blur so
+    # smoothing never bleeds cloud into cells whose measurement is missing.
+    missing = ~paintable[p:p+TILE, p:p+TILE]
+    out[missing] = 0
     lines = np.zeros((TILE,TILE*4+1),dtype=np.uint8)
     lines[:,1:] = out.reshape(TILE,TILE*4)
     png = PNG_SIGNATURE + _chunk(b"IHDR", struct.pack(">IIBBBBB",TILE,TILE,8,6,0,0,0))
@@ -366,7 +384,7 @@ def _matching_ir(read, key, end, now):
     stem = filename.replace("ABI-L2-ACMC", "ABI-L2-CMIPC", 1).replace("_G19_s", "C13_G19_s", 1)
     select = prefix + stem.split("_e", 1)[0] + "_e"
     query = urlencode({"list-type":"2", "prefix":select, "max-keys":4})
-    root = ET.fromstring(read("/?"+query, MAX_LIST))
+    root = _safe_xml_root(read("/?"+query, MAX_LIST))
     matches = []
     for node in root.findall("{*}Contents"):
         path = node.findtext("{*}Key", "")
@@ -446,7 +464,7 @@ def _satellite_read(read, bucket):
 
 
 def _goes18_objects(xml, prefix, now):
-    root = ET.fromstring(xml)
+    root = _safe_xml_root(xml)
     if root.tag.rsplit('}', 1)[-1] != 'ListBucketResult':
         raise ValueError('invalid NOAA list')
     result = []
@@ -484,7 +502,7 @@ def _matching_cod(read, key, end, now, satellite='19'):
         prefix = 'ABI-L2-CODC/' + moment.strftime('%Y/%j/%H') + '/'
         query = urlencode({'list-type': '2', 'prefix': prefix, 'max-keys': 16})
         try:
-            root = ET.fromstring(read('/?' + query, MAX_LIST))
+            root = _safe_xml_root(read('/?' + query, MAX_LIST))
         except Exception:
             continue
         for node in root.findall('{*}Contents'):
@@ -679,7 +697,7 @@ class CloudService:
                 for key in tuple(self.tiles):
                     if key[0] not in self.frames:
                         self.tiles.pop(key,None)
-                return self._latest(now)
+        return self._latest(now)
 
     def _latest(self, now):
         return max((s for s in self.frames if 0<=now-s<=MAX_AGE),default=None)

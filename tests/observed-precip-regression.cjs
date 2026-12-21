@@ -1,3 +1,4 @@
+/* eslint-disable no-new-func -- test harness loads app.js functions via new Function in unit tests */
 'use strict';
 const assert = require('node:assert/strict'), fs = require('node:fs');
 const js = fs.readFileSync('web/app.js', 'utf8');

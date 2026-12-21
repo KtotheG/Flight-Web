@@ -628,6 +628,30 @@ def _adsbfi_as_ac(result):
     return (status, ctype, body)
 
 
+def _retry_after_seconds(value):
+    """Seconds of a Retry-After value (delta-seconds or HTTP-date); None if unparseable."""
+    text = str(value or "").strip()
+    if re.fullmatch(r"[0-9]{1,9}", text):
+        return int(text)
+    try:
+        from email.utils import parsedate_to_datetime
+        moment = parsedate_to_datetime(text)
+        return max(0, int(moment.timestamp() - time.time()))
+    except Exception:
+        return None
+
+
+def _longer_retry_after(a, b):
+    """v33 follow-up: the Retry-After with the later deadline; an unparseable
+    value never shortens a known one."""
+    sa, sb = _retry_after_seconds(a), _retry_after_seconds(b)
+    if sa is None:
+        return b if sb is not None else (a or b)
+    if sb is None:
+        return a
+    return a if sa >= sb else b
+
+
 def api_adsb(p):
     _only(p, {"lat", "lon", "dist"})
     lat, lon = _num(p, "lat", -90, 90), _num(p, "lon", -180, 180)
@@ -687,6 +711,10 @@ def api_adsb(p):
                 notices = _merge_privacy_notices(notices, getattr(e, "privacy_notices", None) or [])
                 if getattr(backup_error, "status", None) == 429 and e.status != 429:
                     e = backup_error
+                elif getattr(backup_error, "status", None) == 429 and e.status == 429:
+                    # v33 follow-up: both backups are quota-limited; keep the longer
+                    # hold (300 s then 10 s stays 300 s), never shorten a backoff.
+                    e.retry_after = _longer_retry_after(backup_error.retry_after, e.retry_after)
             else:
                 delivered = _with_privacy_notices(third, notices)
                 if getattr(backup_error, "status", None) == 429:
@@ -709,6 +737,8 @@ def api_adsb(p):
                     # restriction notices. Deliver them without a source time so
                     # the browser revokes privacy-restricted identities.
                     return (200, "application/json", body, source)
+            if getattr(backup_error, "status", None) == 429 and e.status == 429:
+                e.retry_after = _longer_retry_after(backup_error.retry_after, e.retry_after)
             # v31 HOLD: a bare raise here re-raised the secondary's error; report
             # the chosen final error (a tertiary 429 keeps its Retry-After).
             raise e
@@ -894,11 +924,49 @@ def _atis_normalize(part):
         if isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})", stamp.strip()):
             stamps.append(stamp.strip() if re.search(r"(?:Z|[+-]\d{2}:\d{2})$", stamp.strip()) else stamp.strip() + "Z")
     body = "\n\n".join(blocks)
-    if stamps:
+    newest = _atis_newest_stamp(stamps)
+    if newest:
         # Machine-readable issue time on its own first line; the web client reads it
         # for the freshness label and does not display it.
-        body = "ATIS-OBSERVED " + max(stamps) + "\n" + body
+        body = "ATIS-OBSERVED " + newest + "\n" + body
     return body
+
+
+def _atis_instant(stamp):
+    """v33 HOLD: parsed UTC instant of an ISO observation time (offsets honoured), or None."""
+    from datetime import datetime, timezone
+    try:
+        text = stamp.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        moment = datetime.fromisoformat(text)
+    except (ValueError, AttributeError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _atis_newest_stamp(stamps):
+    """v33 HOLD: compare parsed UTC instants, never the raw strings, so
+    2026-12-20T23:50:00Z beats 2026-12-21T00:30:00+01:00 (= 23:30Z)."""
+    best, best_at = "", None
+    for stamp in stamps:
+        moment = _atis_instant(stamp)
+        if moment is None:
+            continue
+        if best_at is None or moment > best_at:
+            best, best_at = stamp, moment
+    return best
+
+
+_ATIS_HEADER_LINE = re.compile(r"^[ \t]*ATIS-OBSERVED[ \t]+(\S+)[ \t]*$", re.M)
+
+
+def _atis_split_header(text):
+    """Return (header stamps, body without any ATIS-OBSERVED header lines)."""
+    found = _ATIS_HEADER_LINE.findall(text)
+    return found, _ATIS_HEADER_LINE.sub("", text).strip()
 
 
 def _atis_payload(status, ctype, body):
@@ -932,9 +1000,37 @@ def _atis_payload(status, ctype, body):
         if parts:
             normalized = [_atis_normalize(p) for p in parts]
             if all(n is not None for n in normalized):
-                joined = "\n\n".join(n for n in normalized if n)
+                # v33 HOLD: a normalized part may itself be plain text that already
+                # carries an ATIS-OBSERVED header. Strip every per-part header and
+                # emit exactly one header for the joined report (newest instant).
+                headers, bodies = [], []
+                for n in normalized:
+                    if not n:
+                        continue
+                    found, rest = _atis_split_header(n)
+                    headers.extend(found)
+                    if rest:
+                        bodies.append(rest)
+                joined = "\n\n".join(bodies)
                 if not joined:
                     return (204, "text/plain; charset=utf-8", b"")
+                newest = _atis_newest_stamp(headers)
+                if newest and not joined.startswith("ATIS-OBSERVED "):
+                    joined = "ATIS-OBSERVED " + newest + "\n" + joined
+                return (200, "text/plain; charset=utf-8", joined.encode("utf-8"))
+            if len(parts) > 1 and any(_ATIS_HEADER_LINE.search(x) for x in parts):
+                # v33 HOLD: plain-text parts that already carry ATIS-OBSERVED headers
+                # are joined with exactly one header (newest instant).
+                headers, bodies = [], []
+                for part in parts:
+                    found, rest = _atis_split_header(part)
+                    headers.extend(found)
+                    if rest:
+                        bodies.append(rest)
+                joined = "\n\n".join(bodies)
+                newest = _atis_newest_stamp(headers)
+                if newest and joined:
+                    joined = "ATIS-OBSERVED " + newest + "\n" + joined
                 return (200, "text/plain; charset=utf-8", joined.encode("utf-8"))
             return (200, "text/plain; charset=utf-8", "\n".join(parts).encode("utf-8"))
         if any(not isinstance(c, dict) or c.get("type", "text") == "text" and
@@ -1154,7 +1250,6 @@ def api_report(p):
             # Keep the clean "no report returned" answer instead of extra fallback calls.
             return 200, "application/json", b"[]"
         station = ids.split(",")[0].strip().upper()
-        folder = "metar" if kind == "metar" else "taf"
         try:
             with _leg_deadline(LEG_TIMEOUT):
                 status, _, body = fetch("https://tgftp.nws.noaa.gov/data/observations/metar/stations/%s.TXT" % station
@@ -1429,6 +1524,13 @@ def api_observed_precip(p):
                 with _leg_deadline(BULK_LEG_TIMEOUT):
                     status, _, data = fetch(url, max_bytes=precip.MAX_COMPRESSED)
                 if status == 200 and data:
+                    # v33 follow-up: only a fresh, decodable GRIB ends the cascade;
+                    # a stale or undecodable HTTP 200 continues to the next source.
+                    try:
+                        precip.decode_grib(data, time.time())
+                    except Exception as exc:
+                        errors.append("undecodable or stale GRIB: %r" % (exc,))
+                        continue
                     return data
                 errors.append(status)
             except Bad as exc:
@@ -1939,13 +2041,13 @@ class Handler(SimpleHTTPRequestHandler):
         return super().guess_type(path)
 
 
-def make_server(host="0.0.0.0", port=8080):
+def make_server(host="0.0.0.0", port=8080):  # nosec B104  intentional LAN bind so iPhone/iPad on the same network can open the app
     return FlightHTTPServer((host, port), Handler)
 
 
 def main():
     port = int(os.environ.get("PORT", sys.argv[1] if len(sys.argv) > 1 else 8080))
-    httpd = make_server("0.0.0.0", port)
+    httpd = make_server("0.0.0.0", port)  # nosec B104  intentional LAN bind so iPhone/iPad on the same network can open the app
     print("Airspace Personal web on http://0.0.0.0:%d  (open http://<this-computer-ip>:%d on iPhone/iPad)" % (port, port),
           flush=True)
     try:

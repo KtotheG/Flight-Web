@@ -4,6 +4,7 @@ import io
 import math
 import struct
 import unittest
+import numpy as np
 from PIL import Image
 import observed_precip as p
 
@@ -35,6 +36,27 @@ class ObservedPrecipTests(unittest.TestCase):
             self.assertEqual((result.coverage,result.wet),(coverage,wet))
             with Image.open(io.BytesIO(result.png)) as im:
                 self.assertEqual((im.mode,im.size,im.getchannel('A').getbbox() is not None),('RGBA',(256,256),wet))
+
+        # v33 follow-up (v31 HOLD): wet cells beside negative-rate (missing) cells; after the
+        # blur the missing side stays fully transparent while measured rain stays visible.
+        from dataclasses import replace as _replace
+        z,x,y=addr(45.59,-122.59)
+        span=2**z*256; pad=p.PRECIP_BLUR_PAD
+        idx=np.arange(-pad,256+pad)+0.5
+        cols=np.rint(((((x*256+idx)/span*360+180)%360)-230.005)*100).astype(int)
+        rows=np.rint((54.995-np.degrees(np.arctan(np.sinh(np.pi*(1-2*(y*256+idx)/span)))))*100).astype(int)
+        cut=(cols.min()+cols.max())//2
+        img=np.array(f.image)
+        img[rows.min():rows.max()+1,:cut+1]=0          # negative rate -> missing
+        img[rows.min():rows.max()+1,cut+1:cols.max()+1]=54  # wet
+        mixed=p.render_tile(_replace(f,image=Image.fromarray(img)),z,x,y)
+        self.assertEqual(mixed.coverage,'partial')
+        with Image.open(io.BytesIO(mixed.png)) as im:
+            alpha=np.asarray(im.getchannel('A')).astype(int)
+        missing=cols[pad:pad+256]<=cut
+        self.assertTrue(missing.any() and (~missing).any())
+        self.assertEqual(int(alpha[:,missing].max()),0,'blur must not bleed precip into missing cells')
+        self.assertGreater(int(alpha[:,~missing].max()),0,'measured precipitation stays visible')
     def test_reject(self):
         wrong=bytearray(gzip.decompress(self.raw)); wrong[16+21+72+10]=0
         for body,now in [(self.raw,T+601),(self.raw,T-61),(self.raw[:-2],T),(gzip.compress(wrong),T)]:

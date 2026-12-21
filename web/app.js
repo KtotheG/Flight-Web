@@ -225,7 +225,16 @@ var TILE_LIMIT = 12, TILE_TIMEOUT_MS = 8000, TILE_DECODED_LIMIT = 64 * 1024 * 10
 function tile(url) {
   var now = Date.now(), t = tiles[url];
   if (t) t.usedAt = now;
-  if (t && t.ok) return t.img;
+  if (t && t.ok) {
+    /* v33 follow-up: a fallback radar tile (HTTP max-age=90) that stays on screen
+       must be requested again once it is older than 90 s; the old bitmap stays
+       visible until the refreshed one decodes. */
+    if (t.radarFallback && !t.loading && now - (t.loadedAt || 0) > RADAR_FALLBACK_REFRESH_MS &&
+        now >= (t.refreshAt || 0) && tileInFlight < TILE_LIMIT && radarTileUrl(url) && radarHeaderFetchSupported()) {
+      refreshRadarFallbackTile(url, t);
+    }
+    return t.img;
+  }
   if (t && (t.loading || (t.failed && (t.tries >= 5 || now < t.retryAt)))) return null;
   if (tileInFlight >= TILE_LIMIT) return null;
   t = t || (tiles[url] = { tries: 0, usedAt: now });
@@ -242,7 +251,7 @@ function tile(url) {
     t.loading = false;
     var bytes = img.naturalWidth * img.naturalHeight * 4;
     if (loaded && Number.isFinite(bytes) && bytes > 0 && bytes <= TILE_DECODED_LIMIT) {
-      t.ok = true; t.tries = 0; t.bytes = bytes; tileDecodedBytes += bytes;
+      t.ok = true; t.tries = 0; t.bytes = bytes; tileDecodedBytes += bytes; t.loadedAt = Date.now();
       releaseTileObjectUrl(t); /* decoded bitmap no longer needs the blob: URL */
       pruneTiles();
       return;
@@ -313,6 +322,52 @@ function loadRadarTileViaFetch(url, t, img, finish) {
   }).catch(function () {
     if (current()) finish(false, false);
   });
+}
+var RADAR_FALLBACK_REFRESH_MS = 90000;
+function refreshRadarFallbackTile(url, t) {
+  var img = new Image(), oldBytes = t.bytes || 0;
+  t.loading = true; t.refreshing = true; t.refreshAt = Date.now() + RADAR_FALLBACK_REFRESH_MS;
+  tileInFlight++;
+  img.crossOrigin = 'anonymous';
+  function done(loaded) {
+    if (!t.loading || t.refreshImg !== img) return;
+    clearTimeout(timer);
+    img.onload = img.onerror = null;
+    tileInFlight--;
+    t.loading = false; t.refreshing = false; t.refreshImg = null;
+    var bytes = img.naturalWidth * img.naturalHeight * 4;
+    if (loaded && Number.isFinite(bytes) && bytes > 0 && bytes <= TILE_DECODED_LIMIT) {
+      t.img = img; tileDecodedBytes += bytes - oldBytes; t.bytes = bytes; t.loadedAt = Date.now();
+      if (t.refreshFallback !== null && t.refreshFallback !== undefined) t.radarFallback = t.refreshFallback;
+    }
+    t.abort = null;
+    releaseTileObjectUrl(t);
+    pruneTiles();
+  }
+  var timer = setTimeout(function () { if (t.abort) { try { t.abort.abort(); } catch (e) { /* ignore */ } } done(false); }, TILE_TIMEOUT_MS);
+  img.onload = function () { done(true); };
+  img.onerror = function () { done(false); };
+  t.refreshImg = img;
+  t.refreshFallback = null;
+  var controller = typeof AbortController === 'function' ? new AbortController() : null;
+  t.abort = controller;
+  var opts = { credentials: 'same-origin' };
+  if (controller) opts.signal = controller.signal;
+  var pending;
+  try { pending = fetch(url, opts); } catch (e) { pending = Promise.reject(e); }
+  Promise.resolve(pending).then(function (r) {
+    if (!t.loading || t.refreshImg !== img) return null;
+    if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status));
+    var fallback = radarResponseIsFallback(r.headers);
+    return r.blob().then(function (blob) {
+      if (!t.loading || t.refreshImg !== img) return;
+      if (!blob || !blob.size) throw new Error('Empty radar tile');
+      t.refreshFallback = fallback;
+      var objectUrl = URL.createObjectURL(blob);
+      t.objectUrl = objectUrl;
+      img.src = objectUrl;
+    });
+  }).catch(function () { done(false); });
 }
 function resetTileRetries() {
   Object.keys(tiles).forEach(function (url) {
@@ -669,10 +724,22 @@ function expireLiveAircraft(now) {
   for (var h in aircraft) {
     if (h !== followHex && now - aircraft[h].seenAt > 60000) { delete aircraft[h]; changed = true; }
   }
+  markFollowedIdentityStale(now);
   if (changed) {
     order = Object.keys(aircraft);
     if (selected && !aircraft[selected]) selectAircraft('');
   }
+}
+/* v33 HOLD: a followed aircraft is retained after it drops from the feed. If its
+   track has been lost for more than 60 s, its callsign identity is no longer
+   current: clear it and mark it stale so a later position for the same hex that
+   carries no flight/callsign cannot revive the old commercial route. */
+function markFollowedIdentityStale(now) {
+  var a = followHex ? aircraft[followHex] : null;
+  if (!a || !Number.isFinite(a.seenAt) || now - a.seenAt <= 60000) return;
+  a.callsignStale = true;
+  a.callsign = '';
+  if (a.messageTimes) a.messageTimes.call = undefined;
 }
 function applyAircraftMessage(a, r, at) {
   if (!Number.isFinite(at)) return;
@@ -736,7 +803,12 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
       a = aircraft[hex] = { hex: hex, dLat: r.lat, dLon: r.lon, trail: [], first: now, callsign: '', squawk: '' };
     }
     var changed = a.lat !== r.lat || a.lon !== r.lon;
+    if (hex === followHex && Number.isFinite(a.seenAt) && posAt - a.seenAt > 60000) {
+      a.callsignStale = true; a.callsign = '';
+      if (a.messageTimes) a.messageTimes.call = undefined;
+    }
     applyAircraftMessage(a, r, msgAt === null && r.seen === undefined ? posAt : msgAt);
+    if (a.callsignStale && typeof r.flight === 'string' && r.flight.trim()) a.callsignStale = false;
     a.detailRestricted = restricted.has(hex) || aircraftPrivacyRestricted(r) ||
       replayHistory.identityHeld(hex, now);
     a.reg = a.detailRestricted ? '' : registrationLabel(r.r);
@@ -1004,7 +1076,7 @@ function weatherSourceMs(value, utcDefault) {
   var stamp = 0;
   if (typeof value === 'number' && Number.isFinite(value)) {
     stamp = value >= 1e12 ? value : value >= 1e9 ? value * 1000 : 0;
-  } else if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})?$/.test(value)) {
+  } else if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?$/.test(value)) {
     var hasZone = /(?:Z|[+-]\d{2}:\d{2})$/.test(value);
     if (hasZone || utcDefault) stamp = Date.parse(value + (hasZone ? '' : 'Z'));
   }
@@ -1850,7 +1922,7 @@ function registrationLabel(v) {
    flight. Never queried for private, restricted, or withheld identities. */
 var routeCache = Object.create(null), routePending = Object.create(null), routeOrder = [], routeRetryAt = Object.create(null);
 function routeLookupCallsign(a) {
-  if (!a || a.detailRestricted || replayHistory.identityHeld(a.hex, Date.now())) return '';
+  if (!a || a.detailRestricted || a.callsignStale || replayHistory.identityHeld(a.hex, Date.now())) return '';
   if (typeof a.hex !== 'string' || !/^[a-f0-9]{6}$/i.test(a.hex)) return '';
   var cs = typeof a.callsign === 'string' ? a.callsign.trim().toUpperCase() : '';
   if (!/^[A-Z]{3}[0-9][A-Z0-9]{0,4}$/.test(cs)) return '';
@@ -2069,6 +2141,20 @@ function atisTextTime(text, now) {
   var d = new Date(now), day = m[1] ? +m[1] : d.getUTCDate(), hh = m[1] ? +m[2] : +m[3], mm = +m[4];
   if (hh > 23 || mm > 59 || day < 1 || day > 31) return 0;
   var best = 0;
+  if (!m[1]) {
+    /* v33 HOLD: a plain HHMMZ has no day. Resolve it on the previous, current and
+       next UTC day (real day arithmetic, so month/year boundaries are handled) and
+       pick the candidate closest to now that is not in the distant future. */
+    var midnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    var bestDist = Infinity;
+    for (var dayOff = -1; dayOff <= 1; dayOff++) {
+      var c = midnight + dayOff * 86400000 + (hh * 60 + mm) * 60000;
+      if (c > now + 3600000) continue;
+      var dist = Math.abs(now - c);
+      if (dist < bestDist) { bestDist = dist; best = c; }
+    }
+    return best;
+  }
   for (var off = -1; off <= 1; off++) {
     var t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + off, day, hh, mm);
     if (t <= now + 3600000 && t > best) best = t;
@@ -2077,8 +2163,13 @@ function atisTextTime(text, now) {
 }
 function parseAtisReport(body, want, now) {
   var text = String(body || ''), stamp = 0, none = false, trimmed = text.trim();
-  var m = /^ATIS-OBSERVED\s+(\S+)\s*\n?/.exec(trimmed);
-  if (m) { stamp = weatherSourceMs(m[1], true); trimmed = trimmed.slice(m[0].length).trim(); }
+  /* v33 HOLD: remove every ATIS-OBSERVED header line (multi-part reports could carry
+     more than one); the displayed issue time is the newest header instant. */
+  trimmed = trimmed.replace(/^[ \t]*ATIS-OBSERVED\s+(\S+)\s*$\n?/gm, function (line, iso) {
+    var h = weatherSourceMs(iso, true);
+    if (h > stamp) stamp = h;
+    return '';
+  }).trim();
   if (/^[\{\[]/.test(trimmed) || /^"[\{\[]/.test(trimmed)) {
     try {
       var doc = JSON.parse(trimmed);
@@ -2504,6 +2595,16 @@ document.addEventListener('pointercancel', function (e) {
 
 /* Taps select; a one-finger drag pans only outside Follow. Two touch
  * pointers change the map range, not Safari's page magnification. */
+/* v33 HOLD: pointer clientX/clientY are layout-viewport coordinates, while marker
+   hit boxes are canvas-local CSS pixels. While the page is pinch-zoomed and panned,
+   #app (and the radar canvas) is moved to the visual viewport offset, so convert
+   every pointer through the canvas bounding rectangle before hit-testing. */
+function canvasPointer(e) {
+  var rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: W, height: H };
+  var sx = rect.width > 0 && W > 0 ? W / rect.width : 1, sy = rect.height > 0 && H > 0 ? H / rect.height : 1;
+  var cx = typeof e.clientX === 'number' ? e.clientX : e.x, cy = typeof e.clientY === 'number' ? e.clientY : e.y;
+  return { x: (cx - rect.left) * sx, y: (cy - rect.top) * sy };
+}
 var downAt = null, pinch = null, gestureRefreshOnResume = false, mapHoldTimer = null;
 var suppressMapClick = false;
 function cancelMapHold() {
@@ -2516,7 +2617,8 @@ function mapHoldBlocked() {
 }
 function armMapHold(contact) {
   if (mapHoldBlocked()) return;
-  var p = unproject(contact.x, contact.y);
+  var hp = canvasPointer(contact);
+  var p = unproject(hp.x, hp.y);
   mapHoldTimer = setTimeout(function () {
     mapHoldTimer = null;
     if (downAt !== contact || contact.moved || pinch || mapHoldBlocked()) return;
@@ -2663,18 +2765,19 @@ canvas.addEventListener('pointerup', function (e) {
   if (e.pointerId !== downAt.id) return;
   dragMap(e);
   if (finishMapGesture()) return;
+  var pt = canvasPointer(e);
   var best = null, bd = 1e9;
   // Marker circles win over labels; reverse paint order breaks exact ties.
   for (var i = hitBoxes.length - 1; i >= 0; i--) {
-    var h = hitBoxes[i], d = Math.hypot(e.clientX - h.x, e.clientY - h.y);
+    var h = hitBoxes[i], d = Math.hypot(pt.x - h.x, pt.y - h.y);
     if (aircraft[h.hex] && d < h.r + 8 && d < bd) { bd = d; best = h.hex; }
   }
   if (!best) {
     // Only painted live labels are interactive, with the topmost label first.
     for (var j = labelHitBoxes.length - 1; j >= 0; j--) {
       var box = labelHitBoxes[j];
-      if (aircraft[box.hex] && e.clientX >= box.x && e.clientX <= box.x + box.w &&
-          e.clientY >= box.y && e.clientY <= box.y + box.h) { best = box.hex; break; }
+      if (aircraft[box.hex] && pt.x >= box.x && pt.x <= box.x + box.w &&
+          pt.y >= box.y && pt.y <= box.y + box.h) { best = box.hex; break; }
     }
   }
   if (best) { notice = ''; selectAircraft(best); return; }  /* a plane tap shows ONLY the details panel */
@@ -3147,9 +3250,9 @@ $('replay-panel').addEventListener('keydown', function (e) {
     }
     replayPointer = null;
     if (type !== 'pointerup' || Math.hypot(e.clientX - p.x, e.clientY - p.y) > 12) return;
-    var best = null, distance = 25;
+    var best = null, distance = 25, rp = canvasPointer(e);
     for (var i = 0; i < replayHits.length; i++) {
-      var hit = replayHits[i], d = Math.hypot(e.clientX - hit.x, e.clientY - hit.y);
+      var hit = replayHits[i], d = Math.hypot(rp.x - hit.x, rp.y - hit.y);
       if (d < distance) { best = hit.row; distance = d; }
     }
     replay.pick = best;

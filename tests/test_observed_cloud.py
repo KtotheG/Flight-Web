@@ -104,6 +104,27 @@ class CloudTests(unittest.TestCase):
         row=alpha[alpha.shape[0]//2]
         self.assertLessEqual(int(np.abs(np.diff(row)).max()),c.BASE_CLOUD_ALPHA//2)
 
+        # v33 follow-up (v31 HOLD): the missing/unknown (255) half beside cloud must stay
+        # transparent AFTER the blur; smoothing never paints weather where data is missing.
+        values=frame.values.copy()
+        values[:,140:]=255
+        values.setflags(write=False)
+        data, coverage, present=c.render_tile(replace(frame,values=values),9,145,256)
+        self.assertEqual(coverage,'partial')
+        with Image.open(io.BytesIO(data)) as tile:
+            masked=np.asarray(tile.getchannel('A')).astype(int)
+        pre=c._render_rgba(replace(frame,values=values),9,145,256,c.BLUR_PAD)[0][c.BLUR_PAD:c.BLUR_PAD+c.TILE,c.BLUR_PAD:c.BLUR_PAD+c.TILE,3]
+        self.assertGreater(np.count_nonzero(pre),0,'fixture has observed cloud')
+        self.assertEqual(int(masked[pre==0].max()),0,'blur must not bleed into missing cloud cells')
+        self.assertGreater(int(masked.max()),0,'observed cloud stays visible')
+
+        # v33 static audit: S3 listing XML with DOCTYPE/ENTITY declarations is rejected.
+        for bad in (b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><ListBucketResult/>',
+                    '<!DOCTYPE ListBucketResult><ListBucketResult/>'):
+            with self.assertRaises(ValueError):
+                c._safe_xml_root(bad)
+        self.assertEqual(c._safe_xml_root(b'<ListBucketResult/>').tag,'ListBucketResult')
+
     def test_fixed_public_key_age_and_no_older_fallback(self):
         now=NOW+30
         key=object_key(NOW)
