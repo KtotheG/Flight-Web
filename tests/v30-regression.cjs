@@ -45,7 +45,7 @@ vm.runInNewContext(src.slice(0, split) + [
   '  pill: function () { const c = $("weather-data-pill").classList; return { hidden: c.contains("hidden"), faded: c.contains("weather-pill-faded") }; },',
   '  setRain: function (v) { S.rain = v; }, setLayers: function (m) { S.layers = m; },',
   '  traffic: function () { updateChrome(); return $("traffic").textContent; },',
-  '  select: function (h) { selectAircraft(h); }, unusedState: function () { return JSON.stringify({selected: selected, replay: !!replay, ids: Object.keys(aircraft).map(function (k) { return [k, aircraft[k].callsign, aircraft[k].detailRestricted]; }) }); }, detail: function () { return $("detail-source").textContent; },',
+  '  select: function (h) { selectAircraft(h); }, unusedState: function () { return JSON.stringify({selected: selected, replay: !!replay, ids: Object.keys(aircraft).map(function (k) { return [k, aircraft[k].callsign, aircraft[k].detailRestricted]; }) }); }, detail: function () { return $("detail-source").textContent + String.fromCharCode(10) + ($("detail-route") ? $("detail-route").textContent : ""); },',
   '  routeGuard: function (a) { return routeLookupCallsign(a); } };',
   'view.lat = 32; view.lon = -111; layout();',
   '})();'].join('\n'), sandbox);
@@ -172,7 +172,7 @@ const results = [];
   routeReqs()[0].resolve({ ok: true, status: 200, json: async () => ({ kind: 'callsign-route', airline: 'Alaska Airlines',
     origin: { icao_code: 'KTUS' }, destination: { icao_code: 'KSEA' }, source: 'adsbdb.com' }) });
   await flush(); await flush();
-  assert.ok(api.detail().includes('Alaska Airlines · KTUS → KSEA (callsign route)'), 'route shown in detail: ' + api.detail());
+  assert.ok(api.detail().includes('Airline: Alaska Airlines\nDeparture: KTUS\nArrival: KSEA\n(callsign route)'), 'route shown prominently in detail: ' + api.detail());
   for (const hex of ['a1b2c4', 'a1b2c5', 'a1b2c6']) { api.select(hex); await flush(); }
   assert.equal(routeReqs().length, 1, 'PRIVATE, restricted and tail-number aircraft never trigger a route lookup');
   assert.equal(api.routeGuard({ hex: 'a1b2c7', callsign: 'Identity withheld' }), '');

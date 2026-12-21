@@ -831,6 +831,76 @@ def _fetch_validated(url, normalize, ttl, data=None, headers=None):
     return result
 
 
+def _atis_clean(text):
+    return re.sub(r"^[\s\-]+", "", text).strip()
+
+
+def _atis_records(doc, out, depth=0):
+    """Collect D-ATIS records from an object, an array, or arrival/departure wrappers."""
+    if depth > 4:
+        return
+    if isinstance(doc, list):
+        for item in doc:
+            _atis_records(item, out, depth + 1)
+    elif isinstance(doc, dict):
+        if isinstance(doc.get("text"), str) and doc["text"].strip():
+            out.append(doc)
+            return
+        for key in ("arrival", "departure", "combined", "atis", "data", "datis"):
+            if key in doc:
+                _atis_records(doc[key], out, depth + 1)
+        for key, value in doc.items():
+            if key not in ("arrival", "departure", "combined", "atis", "data", "datis") and isinstance(value, (dict, list)):
+                _atis_records(value, out, depth + 1)
+
+
+def _atis_normalize(part):
+    """v32: ATIS Relay returns D-ATIS as a JSON object (or arrival+departure object /
+    array) encoded as text, and {} for airports without FAA Digital ATIS. Convert to
+    clean readable text; return "" for a valid but empty JSON payload, None when the
+    part is not JSON (plain ATIS text passes through unchanged)."""
+    stripped = part.strip()
+    if not stripped.startswith(("{", "[", '"')):
+        return None
+    try:
+        doc = json.loads(stripped)
+    except ValueError:
+        return None
+    if isinstance(doc, str):
+        inner = doc.strip()
+        if inner.startswith(("{", "[")):
+            nested = _atis_normalize(inner)
+            return nested
+        return _atis_clean(doc) if doc.strip() else ""
+    if not isinstance(doc, (dict, list)):
+        return None
+    records = []
+    _atis_records(doc, records)
+    if not records:
+        return ""
+    blocks, stamps = [], []
+    multi = len(records) > 1
+    for rec in records:
+        text = _atis_clean(rec["text"])
+        kind = str(rec.get("display_type") or "").strip().lower()
+        if multi or kind in ("arrival", "departure"):
+            label = {"arrival": "ARRIVAL ATIS", "departure": "DEPARTURE ATIS"}.get(kind, "ATIS")
+            letter = rec.get("letter") or rec.get("atis_code")
+            if isinstance(letter, str) and re.fullmatch(r"[A-Za-z]", letter.strip()) and ("INFO " + letter.strip().upper()) not in text.upper():
+                label += " INFO " + letter.strip().upper()
+            text = label + "\n" + text
+        blocks.append(text)
+        stamp = rec.get("observed_at")
+        if isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})", stamp.strip()):
+            stamps.append(stamp.strip() if re.search(r"(?:Z|[+-]\d{2}:\d{2})$", stamp.strip()) else stamp.strip() + "Z")
+    body = "\n\n".join(blocks)
+    if stamps:
+        # Machine-readable issue time on its own first line; the web client reads it
+        # for the freshness label and does not display it.
+        body = "ATIS-OBSERVED " + max(stamps) + "\n" + body
+    return body
+
+
 def _atis_payload(status, ctype, body):
     if status == 204:
         return (204, "text/plain; charset=utf-8", b"")
@@ -860,6 +930,12 @@ def _atis_payload(status, ctype, body):
                  and c.get("type", "text") == "text" and isinstance(c.get("text"), str)
                  and c["text"].strip()]
         if parts:
+            normalized = [_atis_normalize(p) for p in parts]
+            if all(n is not None for n in normalized):
+                joined = "\n\n".join(n for n in normalized if n)
+                if not joined:
+                    return (204, "text/plain; charset=utf-8", b"")
+                return (200, "text/plain; charset=utf-8", joined.encode("utf-8"))
             return (200, "text/plain; charset=utf-8", "\n".join(parts).encode("utf-8"))
         if any(not isinstance(c, dict) or c.get("type", "text") == "text" and
                not isinstance(c.get("text"), str) for c in content):

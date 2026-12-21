@@ -169,6 +169,11 @@ function destPoint(lat, lon, bearingDeg, nm) {
 function layout() {
   var oldW = W, oldH = H;
   W = window.innerWidth; H = window.innerHeight;
+  /* v32: while pinch-zoomed, #app is fitted to the visual viewport. */
+  var shell = document && typeof document.getElementById === 'function' ? document.getElementById('app') : null;
+  if (shell && shell.style && shell.style.width && shell.clientWidth > 0 && shell.clientHeight > 0) {
+    W = shell.clientWidth; H = shell.clientHeight;
+  }
   DPR = Math.min(window.devicePixelRatio || 1, 3);
   canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
   canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
@@ -1859,6 +1864,37 @@ function routeAirportCode(ap) {
   var code = typeof ap.icao_code === 'string' && ap.icao_code ? ap.icao_code : ap.iata_code;
   return typeof code === 'string' ? code.replace(/[^A-Z0-9]/gi, '').toUpperCase().slice(0, 4) : '';
 }
+/* v32: prominent Airline / Departure / Arrival block at the top of the card. */
+function routeAirportLabel(ap) {
+  if (!ap || typeof ap !== 'object') return '';
+  function code(v) { return typeof v === 'string' ? v.replace(/[^A-Z0-9]/gi, '').toUpperCase().slice(0, 4) : ''; }
+  var icao = code(ap.icao_code), iata = code(ap.iata_code);
+  var city = typeof ap.municipality === 'string' ?
+    ap.municipality.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+  var codes = iata && icao && iata !== icao ? iata + ' / ' + icao : (icao || iata);
+  if (city && codes) return city + ' (' + codes + ')';
+  return city || codes;
+}
+function routeBlockText(cs) {
+  var r = routeCache[cs];
+  if (!r) return '';
+  var from = routeAirportLabel(r.origin), to = routeAirportLabel(r.destination);
+  if (!from || !to) return '';
+  var airline = typeof r.airline === 'string' ?
+    r.airline.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+  var lines = [];
+  if (airline) lines.push('Airline: ' + airline);
+  lines.push('Departure: ' + from);
+  lines.push('Arrival: ' + to);
+  lines.push('(callsign route)');
+  return lines.join('\n');
+}
+function renderRouteBlock(text) {
+  var el = $('detail-route');
+  if (!el) return;
+  if (el.textContent !== text) el.textContent = text;
+  show(el, !!text);
+}
 function routeLine(cs) {
   var r = routeCache[cs];
   if (!r) return '';
@@ -1906,11 +1942,14 @@ function renderDetail() {
   var info = [];
   if (!a.detailRestricted && a.reg) info.push('Registration ' + a.reg);
   var routeCs = replay ? '' : routeLookupCallsign(a);
+  var routeBlock = '';
   if (routeCs) {
     requestRoute(routeCs);
-    var routeText = routeLine(routeCs);
-    if (routeText) info.push(routeText);
+    routeBlock = routeBlockText(routeCs);
   }
+  /* Re-check the privacy guards at render time before showing the route. */
+  if (routeBlock && (replay || routeLookupCallsign(a) !== routeCs || a.detailRestricted)) routeBlock = '';
+  renderRouteBlock(routeBlock);
   if (following) info.push('Following: path shows last ' + followTrail.length + ' positions');
   var source = $('detail-source'), footer = info.join('\n');
   if (source.textContent !== footer) source.textContent = footer;
@@ -2009,11 +2048,73 @@ function lookupStation(code, fromSettings) {
   updateChrome();
 }
 var reportRecords = new Map(), shownReport = null, reportInvalid = false;
+/* v32: D-ATIS text. ATIS Relay JSON (single object, arrival/departure object, or
+   array) becomes clean readable text; {} / no text means no FAA Digital ATIS. */
+function atisClean(t) { return String(t).replace(/^[\s\-]+/, '').trim(); }
+function atisRecords(doc, out, depth) {
+  depth = depth || 0;
+  if (depth > 4 || !doc || typeof doc !== 'object') return;
+  if (Array.isArray(doc)) { for (var i = 0; i < doc.length; i++) atisRecords(doc[i], out, depth + 1); return; }
+  if (typeof doc.text === 'string' && doc.text.trim()) { out.push(doc); return; }
+  var keys = Object.keys(doc), order = ['arrival', 'departure', 'combined', 'atis', 'data', 'datis'];
+  for (var k = 0; k < order.length; k++) if (order[k] in doc) atisRecords(doc[order[k]], out, depth + 1);
+  for (var j = 0; j < keys.length; j++) {
+    if (order.indexOf(keys[j]) < 0 && doc[keys[j]] && typeof doc[keys[j]] === 'object') atisRecords(doc[keys[j]], out, depth + 1);
+  }
+}
+function atisTextTime(text, now) {
+  /* DDHHMMZ or HHMMZ in the ATIS text, resolved to the most recent matching UTC time. */
+  var m = /\b(?:(\d{2})(\d{2})|(\d{2}))(\d{2})Z\b/.exec(text);
+  if (!m) return 0;
+  var d = new Date(now), day = m[1] ? +m[1] : d.getUTCDate(), hh = m[1] ? +m[2] : +m[3], mm = +m[4];
+  if (hh > 23 || mm > 59 || day < 1 || day > 31) return 0;
+  var best = 0;
+  for (var off = -1; off <= 1; off++) {
+    var t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + off, day, hh, mm);
+    if (t <= now + 3600000 && t > best) best = t;
+  }
+  return best;
+}
+function parseAtisReport(body, want, now) {
+  var text = String(body || ''), stamp = 0, none = false, trimmed = text.trim();
+  var m = /^ATIS-OBSERVED\s+(\S+)\s*\n?/.exec(trimmed);
+  if (m) { stamp = weatherSourceMs(m[1], true); trimmed = trimmed.slice(m[0].length).trim(); }
+  if (/^[\{\[]/.test(trimmed) || /^"[\{\[]/.test(trimmed)) {
+    try {
+      var doc = JSON.parse(trimmed);
+      if (typeof doc === 'string' && /^\s*[\{\[]/.test(doc)) doc = JSON.parse(doc);
+      if (doc && typeof doc === 'object') {
+        var recs = [];
+        atisRecords(doc, recs, 0);
+        if (!recs.length) return { text: '', stamp: 0, none: true };
+        var blocks = [], newest = 0;
+        for (var i = 0; i < recs.length; i++) {
+          var t = atisClean(recs[i].text), kind = String(recs[i].display_type || '').toLowerCase();
+          if (recs.length > 1 || kind === 'arrival' || kind === 'departure') {
+            t = (kind === 'arrival' ? 'ARRIVAL ATIS' : kind === 'departure' ? 'DEPARTURE ATIS' : 'ATIS') + '\n' + t;
+          }
+          blocks.push(t);
+          var o = typeof recs[i].observed_at === 'string' ? weatherSourceMs(recs[i].observed_at, true) : 0;
+          if (o > newest) newest = o;
+        }
+        trimmed = blocks.join('\n\n');
+        if (!stamp) stamp = newest;
+      } else if (typeof doc === 'string') trimmed = atisClean(doc);
+    } catch (e) { /* not JSON: keep text */ }
+  }
+  if (!trimmed || trimmed === '{}' || trimmed === '[]') return { text: '', stamp: 0, none: true };
+  if (!stamp) stamp = atisTextTime(trimmed, now);
+  return { text: trimmed, stamp: stamp, none: none };
+}
+function noDatisMessage(want) {
+  return want + ' does not publish FAA Digital ATIS (D-ATIS).\nUse METAR or ASOS for this airport, or look up a D-ATIS airport such as KPHX.';
+}
 function updateReportAge() {
   if (!shownReport) return;
   var entry = shownReport, freshness = 'Source time unverified';
   var reportSource = entry.source || REPORT_SOURCE[entry.tab];
-  if (entry.stamp) freshness = (entry.tab === 'metar' ? 'Observation ' : 'Issue ') + weatherUTC(entry.stamp) +
+  if (entry.noDatis) freshness = 'No Digital ATIS published';
+  else if (entry.stamp) freshness = (entry.tab === 'metar' ? 'Observation ' : 'Issue ') + weatherUTC(entry.stamp) +
     (entry.tab === 'metar' && !weatherFresh(entry.stamp, 5400000) ? ' · stale' : '');
   if (entry.retained) freshness += ' · older response ignored';
   var out = $('weather-report');
@@ -2052,7 +2153,23 @@ function showReport() {
         }
       } catch (e) { /* raw text retains unverified age */ }
     }
-    if (!text || !text.trim()) { out.textContent = want + ' ' + tab.toUpperCase() + ' · no report returned'; return; }
+    if (tab === 'atis') {
+      var atis = parseAtisReport(text, want, Date.now());
+      if (atis.none) {
+        shownReport = { station: want, tab: tab, stamp: 0, text: noDatisMessage(want), source: '', noDatis: true };
+        updateReportAge();
+        return;
+      }
+      text = atis.text; stamp = atis.stamp;
+    }
+    if (!text || !text.trim()) {
+      if (tab === 'atis') {
+        shownReport = { station: want, tab: tab, stamp: 0, text: noDatisMessage(want), source: '', noDatis: true };
+        updateReportAge();
+        return;
+      }
+      out.textContent = want + ' ' + tab.toUpperCase() + ' · no report returned'; return;
+    }
     var previous = reportRecords.get(key);
     if (previous && stamp && stamp < previous.stamp) {
       shownReport = Object.assign({}, previous, { retained: true });
@@ -2816,6 +2933,7 @@ function recordLiveReplay(payload, received, privacyOnly, trustedLate) {
         /* A card left over from an aircraft that is no longer tracked must not keep its identity text. */
         selected = '';
         $('detail-title').textContent = ''; $('detail-body').textContent = ''; $('detail-source').textContent = '';
+        if ($('detail-route')) { $('detail-route').textContent = ''; show($('detail-route'), false); }
       }
     }
     if (typeof followHex !== 'undefined' && followHex && !replay) updateFollowChip();
@@ -3056,6 +3174,38 @@ if (S.layers & CLOUD_LAYER) observedCloud.refresh();
 if (S.layers & PRECIP_LAYER) observedPrecip.refresh();
 requestAnimationFrame(frame);
 setInterval(updateChrome, 2000);
+
+/* v32: iPhone page zoom (pinch / double-tap, which stays available for accessibility)
+   shrinks the visible visual viewport while the layout viewport keeps its width, so
+   fixed chrome on the right (SETTINGS, weather panel buttons/tabs, RANGE) was clipped.
+   While zoomed, fit #app to the visible visual viewport and mark narrow visible widths
+   so the compact portrait rules apply. Unzoomed layout is unchanged. */
+(function fitZoomedViewport() {
+  var vv = window.visualViewport, app = $('app');
+  if (!vv || !app || !document.body || !document.body.classList) return;
+  var pending = false;
+  function apply() {
+    pending = false;
+    var zoomed = vv.scale > 1.01 && vv.width > 0 && vv.width < window.innerWidth - 1;
+    var st = app.style;
+    if (!zoomed) {
+      if (st.width) { st.left = st.top = st.right = st.bottom = st.width = st.height = ''; }
+    } else {
+      st.right = 'auto'; st.bottom = 'auto';
+      st.left = vv.offsetLeft + 'px'; st.top = vv.offsetTop + 'px';
+      st.width = vv.width + 'px'; st.height = vv.height + 'px';
+    }
+    document.body.classList.toggle('vv-zoomed', zoomed);
+    document.body.classList.toggle('vv-narrow', zoomed && vv.width <= 430);
+    if (typeof layout === 'function') layout();
+  }
+  function scheduleFit() { if (!pending) { pending = true; requestAnimationFrame(apply); } }
+  vv.addEventListener('resize', scheduleFit);
+  vv.addEventListener('scroll', scheduleFit);
+  window.addEventListener('resize', scheduleFit);
+  window.addEventListener('orientationchange', scheduleFit);
+  apply();
+})();
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.getRegistrations().then(function (regs) {
