@@ -13,7 +13,7 @@ symbols.updateCamera(.05,2500);assert.equal(symbols.view.lon,-179.9,'lock ends a
 symbols.followHex='';symbols.view.lon=179.9;symbols.updateCamera(.08,2550);assert.ok(symbols.view.lon>179.9);
 symbols.layout();assert.equal(symbols.ended,0,'duplicate size event leaves touch intact');
 symbols.window.innerWidth=844;symbols.window.innerHeight=390;symbols.layout();assert.equal(symbols.ended,1,'geometry change cancels contact');
-const html=fs.readFileSync(path.join(root,'index.html'),'utf8');assert.match(html,/<meta name="flight-web-release" content="31">/);
-for(const x of ['app.css','app.js','config.js','manifest.json'])assert.ok(html.includes(x+'?v=31'));
+const html=fs.readFileSync(path.join(root,'index.html'),'utf8');assert.match(html,/<meta name="flight-web-release" content="32">/);
+for(const x of ['app.css','app.js','config.js','manifest.json'])assert.ok(html.includes(x+'?v=32'));
 assert.match(html,/<section id="setup"[^>]*role="dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="setup-title"/);
 console.log('PASS mobile geo: shortest Follow/Home paths, canonical signed end, viewport contact invalidation only after dimensions change, setup modal and v24 markers');

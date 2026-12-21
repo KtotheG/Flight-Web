@@ -325,3 +325,32 @@ body.portrait .topbtns { padding-right: calc(16px + var(--sar)); }
 body.portrait #bottom span { padding: 0 4px; font-size: 11px; }
 body.portrait #btm-wifi { flex: 0.8 1 0; }
 body.portrait #btm-range { flex: 1.1 1 0; }
+
+/* v32: prominent Airline / Departure / Arrival block at the top of the aircraft card. */
+.detail-route { margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--cyan); border-radius: 5px;
+  background: #0b2236; color: #fff; font-size: 15px; line-height: 1.55; white-space: pre-line; overflow-wrap: anywhere; }
+.detail-route.hidden { display: none !important; }
+body.landscape #detail-panel > #detail-route { flex: none; }
+
+/* v32: narrow portrait (iPhone 375/390, and a pinch-zoomed page whose visible
+   visual viewport is narrow): every top-bar button, weather-panel control and
+   bottom status label stays inside the visible width. */
+body.portrait .topbtns, body.portrait .tb, body.portrait #weather-panel,
+body.portrait #weather-panel .side-head, body.portrait #weather-panel .row, body.portrait #weather-panel .tabs,
+body.portrait.controls-open #sheet, body.portrait.controls-open #control-stack { min-width: 0; }
+body.portrait #weather-panel, body.portrait.controls-open #control-stack, body.portrait.controls-open #layers-panel,
+body.portrait.controls-open #toolbar { max-width: 100%; }
+body.portrait #weather-panel input, body.portrait #weather-panel .btn, body.portrait #weather-panel .tab { min-width: 0; max-width: 100%; }
+body.portrait #weather-panel input { width: 0; flex: 1 1 0; }
+@media (min-width: 360px) and (max-width: 430px) and (orientation: portrait) {
+  body.portrait .topbtns { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.35fr) minmax(0, 1.45fr);
+    gap: 2px; padding-left: calc(3px + var(--sal)); padding-right: calc(3px + var(--sar)); }
+  body.portrait .tb { min-width: 0; padding: 0 1px; font-size: 12px; }
+  body.portrait #bottom span { min-width: 0; padding: 0 3px; font-size: 11px; }
+  body.portrait #weather-panel .btn.small, body.portrait #weather-panel .btn { padding-left: 8px; padding-right: 8px; }
+}
+body.vv-narrow.portrait .topbtns { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.35fr) minmax(0, 1.45fr);
+  gap: 2px; padding-left: calc(3px + var(--sal)); padding-right: calc(3px + var(--sar)); }
+body.vv-narrow.portrait .tb { min-width: 0; padding: 0; font-size: 12px; letter-spacing: -0.2px; }
+body.vv-narrow.portrait #bottom span { min-width: 0; padding: 0 3px; font-size: 11px; }
+body.vv-narrow.portrait #weather-panel .btn.small, body.vv-narrow.portrait #weather-panel .btn { padding-left: 8px; padding-right: 8px; }
