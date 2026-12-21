@@ -17,7 +17,7 @@
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), zlib = require('node:zlib');
 const root = path.resolve(process.argv[2] || path.join(__dirname, '../web'));
-const passes = [];
+const passes = [], viewportResults = [];
 const HOME = { lat: 32.12, lon: -110.94 };
 const VIEWPORTS = [
   { width: 375, height: 812, dpr: 3 }, { width: 390, height: 844, dpr: 3 },
@@ -285,13 +285,28 @@ async function panels(browser, vp) {
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || undefined, args: ['--no-sandbox'] });
   try {
-    for (const vp of VIEWPORTS) {
-      await layoutAndStates(browser, vp);
-      await tileSharpness(browser, vp);
-      await freeMapRescan(browser, vp);
-      await panels(browser, vp);
-    }
+    // Each viewport runs in its own isolated browser contexts, so the five viewports run concurrently.
+    // Running them one after another took ~356 s on the box and >300 s on MSI-control, where the
+    // baseline's per-suite "timeout 300" killed Chromium mid-run (run 50860214702, "Target page,
+    // context or browser has been closed"). Every check, wait and assertion is unchanged.
+    const results = await Promise.allSettled(VIEWPORTS.map(async vp => {
+      const label = vp.width + 'x' + vp.height, started = Date.now();
+      const secs = () => ((Date.now() - started) / 1000).toFixed(1);
+      try {
+        await layoutAndStates(browser, vp);
+        await tileSharpness(browser, vp);
+        await freeMapRescan(browser, vp);
+        await panels(browser, vp);
+      } catch (e) {
+        viewportResults.push('VIEWPORT ' + label + ' FAIL elapsed=' + secs() + 's: ' + String(e && e.message || e).split('\n')[0]);
+        throw e;
+      }
+      viewportResults.push('VIEWPORT ' + label + ' PASS elapsed=' + secs() + 's (' + passes.filter(p => p.startsWith(label + ' ')).length + ' check groups)');
+    }));
+    for (const line of viewportResults) console.log(line);
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed) throw failed.reason;
   } finally { await browser.close(); }
   for (const p of passes) console.log('PASS ' + p);
-  console.log('PASS v35 comprehensive audit: ' + passes.length + ' checks groups across ' + VIEWPORTS.length + ' viewports');
+  console.log('PASS v35 comprehensive audit: ' + passes.length + ' checks groups across ' + VIEWPORTS.length + ' viewports | ' + viewportResults.join(' | '));
 })().catch(e => { for (const p of passes) console.log('PASS ' + p); console.error('FAIL ' + (e && e.stack || e)); process.exit(1); });
