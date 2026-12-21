@@ -13,7 +13,7 @@
  *     "Outside last ADS-B search: not scanned" pill clears once data arrives.
  *  6. Panels: FIND, Replay, ALERT, EMRG, WX, RANGE, SETTINGS, Controls open without horizontal overflow
  *     and with their controls inside the viewport.
- * Run: node tests/v35-iphone-comprehensive-audit.cjs [web dir] */
+ * Run: node tests/v35-iphone-comprehensive-audit-browser.cjs [web dir] */
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), zlib = require('node:zlib');
 const root = path.resolve(process.argv[2] || path.join(__dirname, '../web'));
