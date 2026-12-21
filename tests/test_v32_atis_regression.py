@@ -29,7 +29,7 @@ class V32Atis(unittest.TestCase):
         doc = {"arrival": {"text": "-  DFW ARR INFO W 2353Z.", "display_type": "arrival", "letter": "W", "observed_at": "2026-12-21T00:42:01Z"},
                "departure": {"text": "-  DFW DEP INFO X 2353Z.", "display_type": "departure", "letter": "X", "observed_at": "2026-12-21T00:42:03Z"}}
         body = self.norm(json.dumps(doc))[2].decode()
-        self.assertEqual(body, "ATIS-OBSERVED 2026-12-21T00:42:03Z\nARRIVAL ATIS\nDFW ARR INFO W 2353Z.\n\nDEPARTURE ATIS\nDFW DEP INFO X 2353Z.")
+        self.assertEqual(body, "ATIS-OBSERVED 2026-12-21T00:42:03Z\nATIS-PART ARRIVAL 2026-12-21T00:42:01Z\nATIS-PART DEPARTURE 2026-12-21T00:42:03Z\nARRIVAL ATIS\nDFW ARR INFO W 2353Z.\n\nDEPARTURE ATIS\nDFW DEP INFO X 2353Z.")
         body = self.norm(json.dumps([{"text": "-  LAX ATIS INFO H 2353Z.", "observed_at": "2026-12-21T00:42:06+00:00"}]))[2].decode()
         self.assertEqual(body, "ATIS-OBSERVED 2026-12-21T00:42:06+00:00\nLAX ATIS INFO H 2353Z.")
 

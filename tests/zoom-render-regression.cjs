@@ -79,8 +79,10 @@ function photo(){
  assert.ok(retained[3]<=size/4+1&&retained[4]<=size/4+1,'cached higher detail is not stretched into missing areas');
  z.resetTiles();z.paint();assert.match(z.pill(),/Satellite coverage incomplete/);
  z.coverage({lat:32,lon:-111,radius:250,receivedAt:1700000000000});
- z.range(2500);assert.match(z.coverageNotice(),/Outside last ADS-B search: not scanned/);
- z.range(10);assert.equal(z.coverageNotice(),'');
+ z.range(2500);assert.equal(z.coverageNotice(),'','v34: centre of the view is inside the last 250 NM scan');
+ z.coverage({lat:20,lon:-111,radius:250,receivedAt:1700000000000});assert.match(z.coverageNotice(),/Outside last ADS-B search: not scanned/,'centre genuinely outside the last scan');
+ z.range(10);assert.match(z.coverageNotice(),/not scanned/,'v34: centre still outside the last scan at any zoom');
+ z.coverage({lat:32,lon:-111,radius:250,receivedAt:1700000000000});assert.equal(z.coverageNotice(),'','fresh scan centred on the view clears the notice');
  console.log('PASS actual app.js: partial-width fixture, registered ancestor covers viewport, explicit lower-detail/missing state, honest ADS-B footprint');
 }
 if(mode==='pinch'||mode==='all')continuous();

@@ -171,7 +171,8 @@ function layout() {
   W = window.innerWidth; H = window.innerHeight;
   /* v32: while pinch-zoomed, #app is fitted to the visual viewport. */
   var shell = document && typeof document.getElementById === 'function' ? document.getElementById('app') : null;
-  if (shell && shell.style && shell.style.width && shell.clientWidth > 0 && shell.clientHeight > 0) {
+  /* v34 PR #11 HOLD: a height-only #app override (landscape visible-bottom fit) sizes the canvas too. */
+  if (shell && shell.style && (shell.style.width || shell.style.height) && shell.clientWidth > 0 && shell.clientHeight > 0) {
     W = shell.clientWidth; H = shell.clientHeight;
   }
   DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -547,10 +548,13 @@ function trafficCoverageNotice() {
   var searched = lastAircraftCoverage;
   var confirmed = searched && Number.isFinite(searched.lat) && Number.isFinite(searched.lon) &&
       Number.isFinite(searched.radius) && searched.radius > 0;
-  if (confirmed && viewportRadiusNm(searched.lat, searched.lon) <= searched.radius) return '';
+  /* v34: judge coverage by the map centre, not the farthest viewport corner. On wide
+     landscape screens the corner radius exceeds the 250 NM API cap, so a corner test
+     showed "not scanned" while the centre and dozens of live aircraft were scanned. */
+  if (confirmed && haversineNm(view.lat, view.lon, searched.lat, searched.lon) <= searched.radius) return '';
   var pending = viewportAircraftRequest;
   if (pending && pending.ticket === pollGeneration && !mapGestureInProgress() &&
-      viewportRadiusNm(pending.lat, pending.lon) <= pending.radius) return 'Updating aircraft here…';
+      haversineNm(view.lat, view.lon, pending.lat, pending.lon) <= pending.radius) return 'Updating aircraft here…';
   return confirmed ? 'Outside last ADS-B search: not scanned' : 'ADS-B coverage not confirmed';
 }
 function updateCoverageReadout() {
@@ -790,6 +794,18 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
     if (a) {
       applyAircraftMessage(a, r, msgAt);
       if (restricted.has(hex) || replayHistory.identityHeld(hex, now)) a.callsign = '';
+      /* v34 Codex HOLD: a followed hex reacquired without a callsign is marked stale.
+         When a later row carries a fresh permitted callsign that was accepted, clear
+         the stale flag even if its position is unchanged (seen_pos older than the
+         stored position), so the route lookup re-enables. */
+      /* v34 PR #11 HOLD: independent of follow mode (Follow may have been stopped
+         after the callsign-less reacquisition). */
+      if (a.callsignStale && msgAt !== null &&
+          typeof r.flight === 'string' && r.flight.trim() && a.callsign === r.flight.trim() &&
+          a.messageTimes && a.messageTimes.call === msgAt &&
+          !restricted.has(hex) && !replayHistory.identityHeld(hex, now) && !aircraftPrivacyRestricted(r)) {
+        a.callsignStale = false;
+      }
     }
     if (!Number.isFinite(r.lat) || !Number.isFinite(r.lon) || Math.abs(r.lat) > 90 || Math.abs(r.lon) > 180) continue;
     seen[hex] = true;
@@ -1462,7 +1478,10 @@ function drawBasemap() {
   ctx.fillStyle = cool;
   ctx.fillRect(0, 0, W, H);
   drawMapGrid();
-  if (!S.photo) { photoViewport = null; return; }
+  /* v34: FAA Sectional tiles are transparent outside US chart coverage (south of the
+     border, ocean). Always draw the satellite base map underneath the Sectional layer,
+     even in Map: Radar mode, so there is never a dark rectangular void there. */
+  if (!S.photo && !(S.layers & 32)) { photoViewport = null; return; }
   var L = lighting();
   photoViewport = drawPhotoLayer();
   var darkness = 1 - L.day; /* 0 .. 0.93 */
@@ -1643,26 +1662,65 @@ function labelsOverlap(box, placed) {
 function onAircraftCanvas(point, margin) {
   return point.x >= -margin && point.y >= -margin && point.x <= W + margin && point.y <= H + margin;
 }
+/* v34: visible map frame between the bottom of #topbar and the top of #bottom (footer),
+   in canvas CSS pixels, with a small margin. Aircraft symbols and callsign pills that
+   would be sliced by (or show through) the translucent bars are not drawn. */
+var MAP_FRAME_MARGIN = 5;
+function mapFrameBounds() {
+  var frame = { top: MAP_FRAME_MARGIN, bottom: H - MAP_FRAME_MARGIN, left: 2, right: W - 2 };
+  try {
+    var cr = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null;
+    var oy = cr ? cr.top : 0, ox = cr ? cr.left : 0;
+    var tb = $('topbar'), bb = $('bottom');
+    if (tb && tb.getBoundingClientRect) {
+      var tr = tb.getBoundingClientRect();
+      if (tr.height > 0) frame.top = Math.max(frame.top, tr.bottom - oy + MAP_FRAME_MARGIN);
+    }
+    if (bb && bb.getBoundingClientRect) {
+      var br = bb.getBoundingClientRect();
+      if (br.height > 0 && br.top - oy < H) frame.bottom = Math.min(frame.bottom, br.top - oy - MAP_FRAME_MARGIN);
+    }
+    if (cr && cr.left) frame.left = Math.max(frame.left, -ox + 2);
+  } catch (e) { /* geometry unavailable (non-DOM test harness) */ }
+  return frame;
+}
+function rectInsideFrame(b, f) {
+  return b.x >= f.left && b.y >= f.top && b.x + b.w <= f.right && b.y + b.h <= f.bottom;
+}
+var placedLabelRects = [];
+/* v34 PR #11 HOLD: one frame-eligibility rule shared by rendering and the
+   "N aircraft shown" status count, so an edge-clipped symbol that is not drawn
+   (e.g. centre (8,195), left edge -3 at 844x390) is never counted as shown. */
+function aircraftSpan() { return clamp(Math.min(W, H) / 26, 20, 30); }
+function aircraftInMapFrame(a, frame, span) {
+  if (!a || !altPasses(a)) return false;
+  var p = project(a.dLat, a.dLon);
+  if (!onAircraftCanvas(p, 40)) return false;
+  var half = (a.hex === followHex ? span * 1.15 : span) * 0.55;
+  return rectInsideFrame({ x: p.x - half, y: p.y - half, w: half * 2, h: half * 2 }, frame);
+}
 function drawAircraft() {
-  hitBoxes = []; labelHitBoxes = [];
-  var span = clamp(Math.min(W, H) / 26, 20, 30);
+  hitBoxes = []; labelHitBoxes = []; placedLabelRects = [];
+  var frame = mapFrameBounds();
+  var span = aircraftSpan();
   ctx.font = '600 12px -apple-system, Helvetica, Arial, sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  var items = [];
+  var items = [], symbolRects = [];
   for (var i = 0; i < order.length; i++) {
     var a = aircraft[order[i]];
-    if (!a || !altPasses(a)) continue;
+    if (!aircraftInMapFrame(a, frame, span)) continue;
     var p = project(a.dLat, a.dLon);
-    if (!onAircraftCanvas(p, 40)) continue;
     var followed = a.hex === followHex;
     var drawSpan = followed ? span * 1.15 : span;
+    var half = drawSpan * 0.55;
     var stale = liveAircraftStale(a, Date.now());
     var col = followed ? '#ff2ed1' : stale ? '#94a3b8' : (a.emergency ? '#ff3b30' : ringColor());
     if (!followed) {
       drawSymbol(ctx, symbolFor(a.category), p.x, p.y, drawSpan, a.track, col, a.hex === selected);
       hitBoxes.push({ hex: a.hex, x: p.x, y: p.y, r: Math.max(22, drawSpan) });
     }
-    var cap = (a.detailRestricted ? 'Identity withheld' : a.callsign || a.hex.toUpperCase()) + (a.track === null ? ' ?' : '') + (stale ? ' · STALE' : '');
+    symbolRects.push({ x: p.x - half, y: p.y - half, w: half * 2, h: half * 2, hex: a.hex });
+    var cap = (a.detailRestricted ? 'Identity withheld' : a.callsign || a.hex.toUpperCase()) + (a.track === null ? ' ?' : '') + (stale ? ' \u00b7 STALE' : '');
     items.push({ a: a, p: p, cap: cap, tw: ctx.measureText(cap).width + 8, ly: p.y + drawSpan / 2 + 11, rank: labelRank(a, p.x, p.y), span: drawSpan, followed: followed });
   }
   for (var f = 0; f < items.length; f++) {
@@ -1676,28 +1734,68 @@ function drawAircraft() {
   }
   items.sort(function (u, v) { return v.rank - u.rank; });
   var placed = [];
-  for (var n = 0; n < items.length; n++) {
-    var it = items[n];
-    var box = { x: it.p.x - it.tw / 2 - 2, y: it.ly - 10, w: it.tw + 4, h: 20 };
-    var must = it.a.hex === selected || it.a.hex === followHex || it.a.emergency;
-    if (!must && labelsOverlap(box, placed)) continue;
-    if (it.followed) continue;
-    placed.push(box);
-    roundRect(ctx, it.p.x - it.tw / 2, it.ly - 8, it.tw, 16, 3);
-    ctx.fillStyle = 'rgba(4, 14, 24, 0.78)'; ctx.fill();
-    ctx.fillStyle = it.a.emergency ? '#ff6b61' : '#e8f7ff';
-    ctx.fillText(it.cap, it.p.x, it.ly);
-    labelHitBoxes.push({ hex: it.a.hex, x: it.p.x - it.tw / 2, y: it.ly - 8, w: it.tw, h: 16 });
+  function otherSymbols(hex) {
+    return symbolRects.filter(function (r) { return r.hex !== hex; });
   }
+  function candidates(it) {
+    var below = it.p.y + it.span / 2 + 11, above = it.p.y - it.span / 2 - 11;
+    var side = it.span / 2 + it.tw / 2 + 5;
+    return [{ x: it.p.x, y: below }, { x: it.p.x, y: above }, { x: it.p.x + side, y: it.p.y }, { x: it.p.x - side, y: it.p.y }];
+  }
+  function choose(it, avoidSymbols) {
+    var cs = candidates(it);
+    for (var k = 0; k < cs.length; k++) {
+      var box = { x: cs[k].x - it.tw / 2 - 2, y: cs[k].y - 10, w: it.tw + 4, h: 20 };
+      if (!rectInsideFrame(box, frame)) continue;
+      if (labelsOverlap(box, placed)) continue;
+      if (avoidSymbols && labelsOverlap(box, otherSymbols(it.a.hex))) continue;
+      return { x: cs[k].x, y: cs[k].y, box: box };
+    }
+    return null;
+  }
+  /* Followed aircraft label is always drawn (priority 1), placed at the first free spot. */
+  var followedSpot = null;
   for (var m = 0; m < items.length; m++) {
     if (!items[m].followed) continue;
     var fl = items[m];
-    roundRect(ctx, fl.p.x - fl.tw / 2, fl.ly - 8, fl.tw, 16, 3);
+    followedSpot = choose(fl, true) || choose(fl, false);
+    if (!followedSpot) {
+      var fb = candidates(fl)[0];
+      var fbox = { x: fb.x - fl.tw / 2 - 2, y: fb.y - 10, w: fl.tw + 4, h: 20 };
+      if (rectInsideFrame(fbox, frame)) followedSpot = { x: fb.x, y: fb.y, box: fbox };
+    }
+    if (followedSpot) placed.push(followedSpot.box);
+  }
+  for (var n = 0; n < items.length; n++) {
+    var it = items[n];
+    if (it.followed) continue;
+    var must = it.a.hex === selected || it.a.emergency;
+    /* greedy: try below, above, right, left; prefer spots that also avoid other aircraft symbols */
+    var spot = choose(it, true) || (must ? choose(it, false) : null);
+    if (!spot && must) {
+      var c0 = candidates(it)[1];
+      var mb = { x: c0.x - it.tw / 2 - 2, y: c0.y - 10, w: it.tw + 4, h: 20 };
+      if (rectInsideFrame(mb, frame) && !labelsOverlap(mb, placed)) spot = { x: c0.x, y: c0.y, box: mb };
+    }
+    if (!spot) continue; /* crowded: suppress the pill; the plane icon stays drawn and tappable */
+    placed.push(spot.box);
+    placedLabelRects.push({ hex: it.a.hex, text: it.cap, x: spot.box.x, y: spot.box.y, w: spot.box.w, h: spot.box.h });
+    roundRect(ctx, spot.x - it.tw / 2, spot.y - 8, it.tw, 16, 3);
+    ctx.fillStyle = 'rgba(4, 14, 24, 0.78)'; ctx.fill();
+    ctx.fillStyle = it.a.emergency ? '#ff6b61' : '#e8f7ff';
+    ctx.fillText(it.cap, spot.x, spot.y);
+    labelHitBoxes.push({ hex: it.a.hex, x: spot.x - it.tw / 2, y: spot.y - 8, w: it.tw, h: 16 });
+  }
+  for (var q = 0; q < items.length; q++) {
+    if (!items[q].followed || !followedSpot) continue;
+    var fq = items[q], fs = followedSpot;
+    placedLabelRects.push({ hex: fq.a.hex, text: fq.cap, x: fs.box.x, y: fs.box.y, w: fs.box.w, h: fs.box.h });
+    roundRect(ctx, fs.x - fq.tw / 2, fs.y - 8, fq.tw, 16, 3);
     ctx.fillStyle = 'rgba(26, 0, 24, 0.92)'; ctx.fill();
     ctx.strokeStyle = '#ff2ed1'; ctx.lineWidth = 2; ctx.stroke();
     ctx.fillStyle = '#ff2ed1';
-    ctx.fillText(fl.cap, fl.p.x, fl.ly);
-    labelHitBoxes.push({ hex: fl.a.hex, x: fl.p.x - fl.tw / 2 - 1, y: fl.ly - 9, w: fl.tw + 2, h: 18 });
+    ctx.fillText(fq.cap, fs.x, fs.y);
+    labelHitBoxes.push({ hex: fq.a.hex, x: fs.x - fq.tw / 2 - 1, y: fs.y - 9, w: fq.tw + 2, h: 18 });
   }
 }
 
@@ -1806,12 +1904,11 @@ function updateDynamicText() {
 }
 
 function visibleCount(now) {
-  var n = 0;
+  var n = 0, frame = mapFrameBounds(), span = aircraftSpan();
   for (var i = 0; i < order.length; i++) {
     var a = aircraft[order[i]];
-    // Count current marker centers on the canvas; the renderer retains
-    // its edge buffer for partially clipped symbols and their labels.
-    if (a && !liveAircraftStale(a, now) && altPasses(a) && onAircraftCanvas(project(a.dLat, a.dLon), 0)) n++;
+    // v34 PR #11 HOLD: count exactly the aircraft the renderer draws in the map frame.
+    if (a && !liveAircraftStale(a, now) && aircraftInMapFrame(a, frame, span)) n++;
   }
   return n;
 }
@@ -1921,6 +2018,15 @@ function registrationLabel(v) {
 /* v31: on-demand airline & callsign-route lookup for a selected commercial
    flight. Never queried for private, restricted, or withheld identities. */
 var routeCache = Object.create(null), routePending = Object.create(null), routeOrder = [], routeRetryAt = Object.create(null);
+/* v34 PR #11 HOLD: partial (airline-only / missing an endpoint) route answers are
+   re-checked after a short TTL so full endpoints appear once an alternate recovers. */
+var routeCacheAt = Object.create(null), ROUTE_PARTIAL_TTL_MS = 60000;
+function routePartial(r) {
+  return !!r && typeof r === 'object' && !(routeAirportLabel(r.origin) && routeAirportLabel(r.destination));
+}
+function routePartialExpired(cs) {
+  return routePartial(routeCache[cs]) && Date.now() - (routeCacheAt[cs] || 0) >= ROUTE_PARTIAL_TTL_MS;
+}
 function routeLookupCallsign(a) {
   if (!a || a.detailRestricted || a.callsignStale || replayHistory.identityHeld(a.hex, Date.now())) return '';
   if (typeof a.hex !== 'string' || !/^[a-f0-9]{6}$/i.test(a.hex)) return '';
@@ -1945,20 +2051,24 @@ function routeAirportLabel(ap) {
     ap.municipality.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) : '';
   var codes = iata && icao && iata !== icao ? iata + ' / ' + icao : (icao || iata);
   if (city && codes) return city + ' (' + codes + ')';
-  return city || codes;
+  if (city || codes) return city || codes;
+  /* v34 Codex HOLD: name-only endpoints (no ICAO/IATA/municipality) still render. */
+  return typeof ap.name === 'string' ?
+    ap.name.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) : '';
 }
 function routeBlockText(cs) {
   var r = routeCache[cs];
   if (!r) return '';
   var from = routeAirportLabel(r.origin), to = routeAirportLabel(r.destination);
-  if (!from || !to) return '';
   var airline = typeof r.airline === 'string' ?
     r.airline.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) : '';
   var lines = [];
   if (airline) lines.push('Airline: ' + airline);
-  lines.push('Departure: ' + from);
-  lines.push('Arrival: ' + to);
-  lines.push('(callsign route)');
+  /* v34 Codex HOLD: an airline-only response still shows the airline instead of nothing. */
+  if (from) lines.push('Departure: ' + from);
+  if (to) lines.push('Arrival: ' + to);
+  if (!lines.length) return '';
+  if (from && to) lines.push('(callsign route)');
   return lines.join('\n');
 }
 function renderRouteBlock(text) {
@@ -1976,15 +2086,19 @@ function routeLine(cs) {
   return (airline ? airline + ' · ' : '') + from + ' → ' + to + ' (callsign route)';
 }
 function requestRoute(cs) {
-  if (!cs || cs in routeCache || routePending[cs] || (routeRetryAt[cs] && Date.now() < routeRetryAt[cs])) return;
+  if (!cs || (cs in routeCache && !routePartialExpired(cs)) || routePending[cs] || (routeRetryAt[cs] && Date.now() < routeRetryAt[cs])) return;
+  var refreshing = cs in routeCache;
   routePending[cs] = true;
   fetch(API + '/api/route?callsign=' + encodeURIComponent(cs), { cache: 'no-store' }).then(function (res) {
     if (res.status === 200) return res.json();
     if (res.status === 404 || res.status === 400) return null;
     throw new Error('route unavailable');
   }).then(function (data) {
-    routeCache[cs] = data && data.kind === 'callsign-route' ? data : null;
-    routeOrder.push(cs);
+    var fresh = data && data.kind === 'callsign-route' ? data : null;
+    /* A refresh that failed or came back empty keeps the cached partial answer. */
+    if (!(refreshing && routeCache[cs] && !fresh)) routeCache[cs] = fresh;
+    routeCacheAt[cs] = Date.now();
+    if (routeOrder.indexOf(cs) < 0) routeOrder.push(cs);
     if (routeOrder.length > 64) delete routeCache[routeOrder.shift()];
   }).catch(function () { routeRetryAt[cs] = Date.now() + 60000; /* unavailable: omit quietly */ })
     .then(function () { delete routePending[cs]; if (selected && aircraft[selected]) renderDetail(); });
@@ -2149,32 +2263,74 @@ function atisTextTime(text, now) {
     var bestDist = Infinity;
     for (var dayOff = -1; dayOff <= 1; dayOff++) {
       var c = midnight + dayOff * 86400000 + (hh * 60 + mm) * 60000;
-      if (c > now + 3600000) continue;
+      /* v34 Codex HOLD: the same 2-minute future tolerance as explicit stamps
+         (weatherSourceMs). At 23:55Z a plain 0030Z must resolve to today's 00:30Z,
+         not tomorrow's, or it would block the genuine 23:56Z bulletin. */
+      if (c > now + 120000) continue;
       var dist = Math.abs(now - c);
       if (dist < bestDist) { bestDist = dist; best = c; }
     }
     return best;
   }
-  for (var off = -1; off <= 1; off++) {
-    var t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + off, day, hh, mm);
-    if (t <= now + 3600000 && t > best) best = t;
+  for (var off2 = -1; off2 <= 1; off2++) {
+    var t2 = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + off2, day, hh, mm);
+    /* v34 PR #11 HOLD: reject impossible calendar days (e.g. Feb 30, day 31 in a
+       30-day month) instead of letting Date.UTC roll them over, and apply the same
+       2-minute future limit as plain HHMMZ: at Dec 20 23:55Z, 210030Z must not beat
+       the genuine 202356Z bulletin a minute later. */
+    if (new Date(t2).getUTCDate() !== day) continue;
+    if (t2 <= now + 120000 && t2 > best) best = t2;
   }
   return best;
 }
+/* v34 Codex HOLD: ATIS-PART ARRIVAL|DEPARTURE <iso> lines carry the relay
+   observation time of each arrival/departure part. */
+var ATIS_PART_LINE = /^[ \t]*ATIS-PART[ \t]+(ARRIVAL|DEPARTURE)[ \t]+(\S+)[ \t]*$/gm;
+function atisSectionKind(text) {
+  var head = String(text).replace(/^\s+/, '').split('\n')[0].toUpperCase();
+  if (/^ARRIVAL ATIS/.test(head)) return 'arrival';
+  if (/^DEPARTURE ATIS/.test(head)) return 'departure';
+  var first = String(text).trim().toUpperCase().slice(0, 80);
+  var arr = /\bARR(?:IVAL)?\b/.test(first), dep = /\bDEP(?:ARTURE)?\b/.test(first);
+  if (arr && !dep) return 'arrival';
+  if (dep && !arr) return 'departure';
+  return 'combined';
+}
+function atisSections(text) {
+  /* Split a joined report into arrival / departure / combined sections. */
+  var lines = String(text).split('\n'), sections = [], cur = [];
+  function flush() { var t = cur.join('\n').trim(); if (t) sections.push(t); cur = []; }
+  for (var i = 0; i < lines.length; i++) {
+    if (/^\s*(?:ARRIVAL|DEPARTURE) ATIS\b/.test(lines[i]) && cur.join('').trim()) flush();
+    cur.push(lines[i]);
+  }
+  flush();
+  return sections;
+}
+function atisHasTextTime(text) { return /\b(?:\d{4}|\d{2})\d{2}Z\b/.test(text); }
 function parseAtisReport(body, want, now) {
   var text = String(body || ''), stamp = 0, none = false, trimmed = text.trim();
+  var observed = 0, partObserved = {};
   /* v33 HOLD: remove every ATIS-OBSERVED header line (multi-part reports could carry
-     more than one); the displayed issue time is the newest header instant. */
+     more than one); the newest header instant is the relay observation time. */
   trimmed = trimmed.replace(/^[ \t]*ATIS-OBSERVED\s+(\S+)\s*$\n?/gm, function (line, iso) {
     var h = weatherSourceMs(iso, true);
-    if (h > stamp) stamp = h;
+    if (h > observed) observed = h;
     return '';
   }).trim();
+  trimmed = trimmed.replace(ATIS_PART_LINE, function (line, kind, iso) {
+    var h = weatherSourceMs(iso, true);
+    var k = kind.toLowerCase();
+    if (h > (partObserved[k] || 0)) partObserved[k] = h;
+    return '';
+  }).replace(/\n{3,}/g, '\n\n').trim();
+  var jsonDoc = false;
   if (/^[\{\[]/.test(trimmed) || /^"[\{\[]/.test(trimmed)) {
     try {
       var doc = JSON.parse(trimmed);
       if (typeof doc === 'string' && /^\s*[\{\[]/.test(doc)) doc = JSON.parse(doc);
       if (doc && typeof doc === 'object') {
+        jsonDoc = true;
         var recs = [];
         atisRecords(doc, recs, 0);
         if (!recs.length) return { text: '', stamp: 0, none: true };
@@ -2187,15 +2343,63 @@ function parseAtisReport(body, want, now) {
           blocks.push(t);
           var o = typeof recs[i].observed_at === 'string' ? weatherSourceMs(recs[i].observed_at, true) : 0;
           if (o > newest) newest = o;
+          var rk = kind === 'arrival' || kind === 'departure' ? kind : atisSectionKind(t);
+          if (o && (rk === 'arrival' || rk === 'departure') && o > (partObserved[rk] || 0)) partObserved[rk] = o;
         }
         trimmed = blocks.join('\n\n');
-        if (!stamp) stamp = newest;
+        if (!observed) observed = newest;
       } else if (typeof doc === 'string') trimmed = atisClean(doc);
     } catch (e) { /* not JSON: keep text */ }
   }
   if (!trimmed || trimmed === '{}' || trimmed === '[]') return { text: '', stamp: 0, none: true };
-  if (!stamp) stamp = atisTextTime(trimmed, now);
-  return { text: trimmed, stamp: stamp, none: none };
+  /* v34 Codex HOLD: keep provenance. A time read from the bulletin itself is an
+     "Issue" time; the relay ATIS-OBSERVED value is only an observation time. */
+  var rawSections = atisSections(trimmed);
+  var splitReport = rawSections.filter(function (sec) { return atisSectionKind(sec) !== 'combined'; }).length > 0 &&
+    rawSections.length > 1;
+  var sections = rawSections.map(function (sec) {
+    var k = atisSectionKind(sec);
+    var issue = atisHasTextTime(sec) ? atisTextTime(sec, now) : 0;
+    /* v34 PR #11 HOLD: in a split arrival/departure report, a section without its own
+       time or its own ATIS-PART observation never inherits the newest global
+       ATIS-OBSERVED time (which may belong to the other section). It stays unverified. */
+    var obs = partObserved[k] || (splitReport ? 0 : observed) || 0;
+    return { kind: k, text: sec, stamp: issue || obs, provenance: issue ? 'issue' : obs ? 'observed' : '' };
+  });
+  var provenance;
+  var issued = sections.filter(function (x) { return x.provenance === 'issue'; });
+  if (issued.length) {
+    stamp = Math.max.apply(null, issued.map(function (x) { return x.stamp; })); provenance = 'issue';
+  } else if (sections.some(function (x) { return x.provenance === 'observed'; })) {
+    var ob = sections.filter(function (x) { return x.provenance === 'observed'; });
+    stamp = Math.max.apply(null, ob.map(function (x) { return x.stamp; })); provenance = 'observed';
+  } else if (observed) { stamp = observed; provenance = 'observed'; }
+  else { stamp = 0; provenance = ''; }
+  return { text: trimmed, stamp: stamp, none: none, provenance: provenance, sections: sections, observed: observed };
+}
+/* v34 Codex HOLD: merge arrival and departure independently by their own times, so an
+   older arrival never replaces a newer cached arrival just because departure advanced. */
+function mergeAtisSections(previous, incoming) {
+  if (!previous || !previous.sections || !incoming.sections) return null;
+  var prevSplit = previous.sections.some(function (x) { return x.kind !== 'combined'; });
+  var newSplit = incoming.sections.some(function (x) { return x.kind !== 'combined'; });
+  if (!prevSplit || !newSplit) return null;
+  var byKind = {}, retained = false;
+  previous.sections.forEach(function (x) { byKind[x.kind] = x; });
+  incoming.sections.forEach(function (x) {
+    var old = byKind[x.kind];
+    if (old && old.stamp && x.stamp && x.stamp < old.stamp) { retained = true; return; }
+    /* v34 PR #11 HOLD: a dated cached section is kept against an undated/unverified
+       replacement of the same kind. */
+    if (old && old.stamp && !x.stamp) { retained = true; return; }
+    byKind[x.kind] = x;
+  });
+  var order = ['arrival', 'departure', 'combined'], out = [];
+  order.forEach(function (k) { if (byKind[k]) out.push(byKind[k]); });
+  var stamp = 0, provenance = '';
+  out.forEach(function (x) { if (x.stamp > stamp) { stamp = x.stamp; provenance = x.provenance; } });
+  return { text: out.map(function (x) { return x.text; }).join('\n\n'), stamp: stamp, provenance: provenance,
+           sections: out, retained: retained };
 }
 function noDatisMessage(want) {
   return want + ' does not publish FAA Digital ATIS (D-ATIS).\nUse METAR or ASOS for this airport, or look up a D-ATIS airport such as KPHX.';
@@ -2205,7 +2409,7 @@ function updateReportAge() {
   var entry = shownReport, freshness = 'Source time unverified';
   var reportSource = entry.source || REPORT_SOURCE[entry.tab];
   if (entry.noDatis) freshness = 'No Digital ATIS published';
-  else if (entry.stamp) freshness = (entry.tab === 'metar' ? 'Observation ' : 'Issue ') + weatherUTC(entry.stamp) +
+  else if (entry.stamp) freshness = (entry.tab === 'metar' ? 'Observation ' : entry.tab === 'atis' && entry.provenance === 'observed' ? 'Observed ' : 'Issue ') + weatherUTC(entry.stamp) +
     (entry.tab === 'metar' && !weatherFresh(entry.stamp, 5400000) ? ' · stale' : '');
   if (entry.retained) freshness += ' · older response ignored';
   var out = $('weather-report');
@@ -2226,7 +2430,7 @@ function showReport() {
   };
   apiOperation('/api/weather-report?type=' + tab + '&ids=' + want, function (r) { return r.text(); }).then(function (body) {
     if (!current()) return;
-    var text = body, stamp = 0, reportFrom = '';
+    var text = body, stamp = 0, reportFrom = '', atisParsed = null;
     if (tab === 'metar' || tab === 'taf') {
       try {
         var arr = JSON.parse(body);
@@ -2251,7 +2455,7 @@ function showReport() {
         updateReportAge();
         return;
       }
-      text = atis.text; stamp = atis.stamp;
+      text = atis.text; stamp = atis.stamp; atisParsed = atis;
     }
     if (!text || !text.trim()) {
       if (tab === 'atis') {
@@ -2262,10 +2466,20 @@ function showReport() {
       out.textContent = want + ' ' + tab.toUpperCase() + ' · no report returned'; return;
     }
     var previous = reportRecords.get(key);
-    if (previous && stamp && stamp < previous.stamp) {
+    var merged = tab === 'atis' && previous ? mergeAtisSections(previous, atisParsed) : null;
+    if (merged) {
+      shownReport = { station: want, tab: tab, stamp: merged.stamp, text: merged.text, source: reportFrom,
+                      provenance: merged.provenance, sections: merged.sections };
+      if (merged.retained) shownReport.retained = true;
+      if (merged.stamp) {
+        reportRecords.delete(key); reportRecords.set(key, shownReport);
+        if (reportRecords.size > 12) reportRecords.delete(reportRecords.keys().next().value);
+      }
+    } else if (previous && stamp && stamp < previous.stamp) {
       shownReport = Object.assign({}, previous, { retained: true });
     } else {
       shownReport = { station: want, tab: tab, stamp: stamp, text: text.trim(), source: reportFrom };
+      if (atisParsed) { shownReport.provenance = atisParsed.provenance; shownReport.sections = atisParsed.sections; }
       if (stamp) {
         reportRecords.delete(key); reportRecords.set(key, shownReport);
         if (reportRecords.size > 12) reportRecords.delete(reportRecords.keys().next().value);
@@ -2676,10 +2890,13 @@ canvas.addEventListener('pointerdown', function (e) {
     cancelMapHold();
     if (downAt.held || pinch || downAt.type !== 'touch' || e.pointerType !== 'touch' || e.pointerId === downAt.id) return;
     var midX = (downAt.px + e.clientX) / 2, midY = (downAt.py + e.clientY) / 2;
+    /* v34 Codex HOLD: projection is canvas-local; convert the pinch midpoint through
+       the canvas bounding rectangle like taps (zoomed/offset canvas). */
+    var midLocal = canvasPointer({ clientX: midX, clientY: midY });
     pinch = {
       id: e.pointerId, x: e.clientX, y: e.clientY,
       span: Math.max(1, Math.hypot(e.clientX - downAt.px, e.clientY - downAt.py)),
-      midX: midX, midY: midY, anchor: freeMap && !followHex ? unproject(midX, midY) : null,
+      midX: midX, midY: midY, anchor: freeMap && !followHex ? unproject(midLocal.x, midLocal.y) : null,
       initialRange: S.range, firstUp: false, secondUp: false, changed: false
     };
     downAt.moved = true; // Two fingers must never select or dismiss an aircraft.
@@ -2690,7 +2907,7 @@ canvas.addEventListener('pointerdown', function (e) {
                cx: e.clientX, cy: e.clientY, px: e.clientX, py: e.clientY, moved: false, panning: false };
     if (e.pointerType === 'touch') armMapHold(downAt);
   }
-  if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
+  if (canvas.setPointerCapture) { try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* synthetic or released pointer */ } }
 });
 function movePinch(e) {
   if (pinch.firstUp || pinch.secondUp) return;
@@ -2707,7 +2924,10 @@ function movePinch(e) {
   if (!pinch.changed && !downAt.panning) invalidateGestureRequests();
   pinch.changed = true;
   S.range = range;
-  if (anchored) anchorMapPoint(pinch.anchor, midX, midY);
+  if (anchored) {
+    var moveLocal = canvasPointer({ clientX: midX, clientY: midY });
+    anchorMapPoint(pinch.anchor, moveLocal.x, moveLocal.y);
+  }
   updateRangeReadouts();
 }
 function dragMap(e) {
@@ -2738,7 +2958,7 @@ function finishMapGesture() {
   if (resized || (gesture.panning && freeMap && !followHex)) {
     panWeatherPending = true;
     if (document.visibilityState === 'hidden') gestureRefreshOnResume = true;
-    else schedule(200);
+    else schedule(200); /* pan/zoom settled: rescan ADS-B centred on the new view (radius covers the viewport, <= 250 NM) */
   }
   return gesture.moved;
 }
@@ -3293,6 +3513,16 @@ setInterval(updateChrome, 2000);
     var st = app.style;
     if (!zoomed) {
       if (st.width) { st.left = st.top = st.right = st.bottom = st.width = st.height = ''; }
+      /* v34: if the layout viewport is shorter than the visible viewport (iOS landscape
+         after rotation / toolbar changes), extend #app to the visible bottom edge. */
+      var visibleBottom = vv.height > 0 && vv.scale <= 1.01 ? vv.height + vv.offsetTop : 0;
+      var layoutH = Math.max(window.innerHeight || 0, document.documentElement ? document.documentElement.clientHeight || 0 : 0);
+      /* v34 PR #11 HOLD: decide from the unadjusted layout height only. app.clientHeight
+         already includes a previous override, so using it cleared the override on the
+         next event and the gap returned. */
+      if (visibleBottom > layoutH + 1) {
+        st.bottom = 'auto'; st.height = Math.round(visibleBottom) + 'px';
+      } else if (st.height && !st.width) { st.height = ''; st.bottom = ''; }
     } else {
       st.right = 'auto'; st.bottom = 'auto';
       st.left = vv.offsetLeft + 'px'; st.top = vv.offsetTop + 'px';
@@ -3329,5 +3559,8 @@ if (window.caches && caches.keys) {
     }
   }).catch(function () {});
 }
-window.FlightWeb = { state: function () { return { S: S, selected: selected, followHex: followHex, view: view, count: order.length }; } };
+window.FlightWeb = { state: function () { return { S: S, selected: selected, followHex: followHex, view: view, count: order.length }; },
+  /* v34 audit hooks: placed callsign pill rects and the visible map frame (canvas CSS px). */
+  labels: function () { return placedLabelRects.map(function (r) { return { hex: r.hex, text: r.text, x: r.x, y: r.y, w: r.w, h: r.h }; }); },
+  mapFrame: function () { return mapFrameBounds(); } };
 })();

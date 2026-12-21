@@ -908,7 +908,7 @@ def _atis_normalize(part):
     _atis_records(doc, records)
     if not records:
         return ""
-    blocks, stamps = [], []
+    blocks, stamps, part_lines = [], [], []
     multi = len(records) > 1
     for rec in records:
         text = _atis_clean(rec["text"])
@@ -922,8 +922,16 @@ def _atis_normalize(part):
         blocks.append(text)
         stamp = rec.get("observed_at")
         if isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})", stamp.strip()):
-            stamps.append(stamp.strip() if re.search(r"(?:Z|[+-]\d{2}:\d{2})$", stamp.strip()) else stamp.strip() + "Z")
+            stamp = stamp.strip() if re.search(r"(?:Z|[+-]\d{2}:\d{2})$", stamp.strip()) else stamp.strip() + "Z"
+            stamps.append(stamp)
+            kind = str(rec.get("display_type") or "").strip().lower()
+            if kind not in ("arrival", "departure"):
+                kind = _atis_part_kind(text)
+            if kind in ("arrival", "departure"):
+                part_lines.append("ATIS-PART %s %s" % (kind.upper(), stamp))
     body = "\n\n".join(blocks)
+    if part_lines and (multi or len(part_lines) > 0) and any(True for _ in part_lines):
+        body = "\n".join(dict.fromkeys(part_lines)) + "\n" + body
     newest = _atis_newest_stamp(stamps)
     if newest:
         # Machine-readable issue time on its own first line; the web client reads it
@@ -969,6 +977,30 @@ def _atis_split_header(text):
     return found, _ATIS_HEADER_LINE.sub("", text).strip()
 
 
+_ATIS_PART_LINE = re.compile(r"^[ \t]*ATIS-PART[ \t]+(ARRIVAL|DEPARTURE)[ \t]+(\S+)[ \t]*$", re.M)
+
+
+def _atis_split_parts(text):
+    """Return (ATIS-PART lines, body without them)."""
+    found = [m.group(0).strip() for m in _ATIS_PART_LINE.finditer(text)]
+    return found, _ATIS_PART_LINE.sub("", text).strip()
+
+
+def _atis_part_kind(text):
+    """v34: 'arrival' / 'departure' when a normalized ATIS part is labelled as such."""
+    head = text.lstrip().split("\n", 1)[0].upper()
+    if head.startswith("ARRIVAL ATIS"):
+        return "arrival"
+    if head.startswith("DEPARTURE ATIS"):
+        return "departure"
+    first = text.strip().upper()[:80]
+    if re.search(r"\bARR(?:IVAL)?\b", first) and not re.search(r"\bDEP(?:ARTURE)?\b", first):
+        return "arrival"
+    if re.search(r"\bDEP(?:ARTURE)?\b", first) and not re.search(r"\bARR(?:IVAL)?\b", first):
+        return "departure"
+    return ""
+
+
 def _atis_payload(status, ctype, body):
     if status == 204:
         return (204, "text/plain; charset=utf-8", b"")
@@ -998,41 +1030,48 @@ def _atis_payload(status, ctype, body):
                  and c.get("type", "text") == "text" and isinstance(c.get("text"), str)
                  and c["text"].strip()]
         if parts:
-            normalized = [_atis_normalize(p) for p in parts]
-            if all(n is not None for n in normalized):
-                # v33 HOLD: a normalized part may itself be plain text that already
-                # carries an ATIS-OBSERVED header. Strip every per-part header and
-                # emit exactly one header for the joined report (newest instant).
-                headers, bodies = [], []
-                for n in normalized:
-                    if not n:
-                        continue
-                    found, rest = _atis_split_header(n)
-                    headers.extend(found)
-                    if rest:
-                        bodies.append(rest)
-                joined = "\n\n".join(bodies)
-                if not joined:
-                    return (204, "text/plain; charset=utf-8", b"")
-                newest = _atis_newest_stamp(headers)
-                if newest and not joined.startswith("ATIS-OBSERVED "):
-                    joined = "ATIS-OBSERVED " + newest + "\n" + joined
-                return (200, "text/plain; charset=utf-8", joined.encode("utf-8"))
-            if len(parts) > 1 and any(_ATIS_HEADER_LINE.search(x) for x in parts):
-                # v33 HOLD: plain-text parts that already carry ATIS-OBSERVED headers
-                # are joined with exactly one header (newest instant).
-                headers, bodies = [], []
-                for part in parts:
-                    found, rest = _atis_split_header(part)
-                    headers.extend(found)
-                    if rest:
-                        bodies.append(rest)
-                joined = "\n\n".join(bodies)
-                newest = _atis_newest_stamp(headers)
-                if newest and joined:
-                    joined = "ATIS-OBSERVED " + newest + "\n" + joined
-                return (200, "text/plain; charset=utf-8", joined.encode("utf-8"))
-            return (200, "text/plain; charset=utf-8", "\n".join(parts).encode("utf-8"))
+            # v34 Codex HOLD: normalize every part separately, so mixed plain-text +
+            # JSON arrival/departure reports never leak raw JSON or drop a part.
+            bodies, kinds, headers = [], [], []
+            for part in parts:
+                n = _atis_normalize(part)
+                piece = part if n is None else n
+                if not piece:
+                    continue
+                found, rest = _atis_split_header(piece)
+                headers.extend(found)
+                own_parts, rest = _atis_split_parts(rest)
+                if not rest:
+                    continue
+                if len(parts) > 1 and not re.match(r"\s*(?:ARRIVAL|DEPARTURE) ATIS\b", rest):
+                    # v34: label an unlabelled arrival/departure part so the client can
+                    # track each report kind separately.
+                    label = {"arrival": "ARRIVAL ATIS", "departure": "DEPARTURE ATIS"}.get(_atis_part_kind(rest))
+                    if label:
+                        rest = label + "\n" + rest
+                bodies.append(rest)
+                kinds.append((found, rest, own_parts))
+            joined = "\n\n".join(bodies)
+            if not joined:
+                return (204, "text/plain; charset=utf-8", b"")
+            newest = _atis_newest_stamp(headers)
+            lines = []
+            # v34: per-kind relay observation lines so arrival and departure keep
+            # their own times (one shared newest stamp conflated them).
+            for found, rest, own_parts in kinds:
+                if own_parts:
+                    lines.extend(own_parts)
+                    continue
+                kind = _atis_part_kind(rest)
+                stamp = _atis_newest_stamp(found)
+                if kind and stamp:
+                    lines.append("ATIS-PART %s %s" % (kind.upper(), stamp))
+            lines = list(dict.fromkeys(lines))
+            if newest:
+                lines.insert(0, "ATIS-OBSERVED " + newest)
+            if lines:
+                joined = "\n".join(lines) + "\n" + joined
+            return (200, "text/plain; charset=utf-8", joined.encode("utf-8"))
         if any(not isinstance(c, dict) or c.get("type", "text") == "text" and
                not isinstance(c.get("text"), str) for c in content):
             break
@@ -1527,10 +1566,17 @@ def api_observed_precip(p):
                     # v33 follow-up: only a fresh, decodable GRIB ends the cascade;
                     # a stale or undecodable HTTP 200 continues to the next source.
                     try:
-                        precip.decode_grib(data, time.time())
+                        frame = precip.decode_grib(data, time.time())
+                        # v34 Codex HOLD: re-check freshness with the current clock
+                        # before leaving the source loop, so a frame that expires
+                        # during decoding continues to the next source.
+                        if not precip.fresh(frame.stamp, time.time()):
+                            raise ValueError("MRMS frame expired during decoding")
                     except Exception as exc:
                         errors.append("undecodable or stale GRIB: %r" % (exc,))
                         continue
+                    # v34: hand the already decoded frame on; no second decode.
+                    PRECIP.remember_decoded(data, frame)
                     return data
                 errors.append(status)
             except Bad as exc:
@@ -1581,12 +1627,15 @@ def _route_from_adsbdb(callsign):
     if not isinstance(route, dict):
         return None
     origin, dest = _route_airport(route.get("origin")), _route_airport(route.get("destination"))
-    if not origin or not dest:
-        return None
     airline = route.get("airline")
     name = airline.get("name") if isinstance(airline, dict) else None
-    return {"airline": name.strip()[:80] if isinstance(name, str) and name.strip() else None,
-            "origin": origin, "destination": dest, "source": "adsbdb.com", "kind": "callsign-route"}
+    airline = name.strip()[:80] if isinstance(name, str) and name.strip() else None
+    # v34 Codex HOLD: an airline-only primary answer is incomplete; try the alternate
+    # provider for the endpoints and keep the airline if the alternate has none.
+    if not origin or not dest:
+        return {"airline": airline, "origin": origin, "destination": dest, "source": "adsbdb.com",
+                "kind": "callsign-route", "_incomplete": True} if airline or origin or dest else None
+    return {"airline": airline, "origin": origin, "destination": dest, "source": "adsbdb.com", "kind": "callsign-route"}
 
 
 def _route_from_hexdb(callsign):
@@ -1612,6 +1661,7 @@ def api_route(p):
     if not _ROUTE_COMMERCIAL.fullmatch(raw) or _route_label_restricted(raw):
         raise Bad("invalid or restricted callsign", 400, "invalid or restricted callsign")
     reached = False
+    partial = None
     for source in (_route_from_adsbdb, _route_from_hexdb):
         try:
             found = source(raw)
@@ -1623,9 +1673,21 @@ def api_route(p):
             continue
         except Exception:
             continue
+        if found and found.get("_incomplete"):
+            found.pop("_incomplete", None)
+            if partial is None:
+                partial = found
+            elif not partial.get("airline") and found.get("airline"):
+                partial["airline"] = found["airline"]
+            continue
         if found:
+            if partial and partial.get("airline") and not found.get("airline"):
+                found["airline"] = partial["airline"]
             found["callsign"] = raw
             return 200, "application/json", json.dumps(found, separators=(",", ":")).encode()
+    if partial:
+        partial["callsign"] = raw
+        return 200, "application/json", json.dumps(partial, separators=(",", ":")).encode()
     if reached:
         return 404, "application/json", b'{"error":"route unknown"}'
     raise Bad("route unavailable", 502, "all route sources unavailable")
