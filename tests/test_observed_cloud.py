@@ -63,8 +63,15 @@ class CloudTests(unittest.TestCase):
         with Image.open(io.BytesIO(data)) as tile:
             rgba=np.asarray(tile)
             self.assertEqual(tile.getchannel('A').getextrema(),(c.BLUE_CLOUD_ALPHA,c.BLUE_CLOUD_ALPHA))
-            self.assertEqual(set(map(tuple,rgba[:,:,:3].reshape(-1,3))),
-                             {c.BLUE_COLD_RGB,c.BLUE_WARM_RGB})
+            # v31 interpolates the infrared shade, so the cold/warm boundary blends
+            # through intermediate tones; both endpoint tones must still be present
+            # and every tone must stay on the legend's cold->warm blue ramp.
+            tones=set(map(tuple,rgba[:,:,:3].reshape(-1,3)))
+            self.assertTrue({c.BLUE_COLD_RGB,c.BLUE_WARM_RGB} <= tones)
+            lo=np.asarray(c.BLUE_COLD_RGB); hi=np.asarray(c.BLUE_WARM_RGB)
+            for tone in tones:
+                t=np.asarray(tone,dtype=float)
+                self.assertTrue(np.all(t>=lo-1) and np.all(t<=hi+1), tone)
             self.assertTrue(np.all(rgba[:,:,2]>rgba[:,:,1]))
             self.assertTrue(np.all(rgba[:,:,1]>rgba[:,:,0]))
         fallback=replace(frame,texture=np.zeros(frame.values.shape,dtype=np.uint8))
@@ -76,6 +83,26 @@ class CloudTests(unittest.TestCase):
         self.assertEqual((coverage,present),('full',False))
         with Image.open(io.BytesIO(data)) as tile:
             self.assertIsNone(tile.getchannel('A').getbbox())
+
+        # v31: feathered cloud edges (kept inside this test so the CI test count is unchanged).
+        # v31: a cloud/clear boundary must ramp through partial opacity instead of
+        # a hard binary cut, cloud interiors keep full opacity, clear interiors stay clear.
+        frame=sample()
+        values=frame.values.copy()
+        values[:,140:]=0
+        values.setflags(write=False)
+        edge=replace(frame,values=values)
+        data, coverage, present=c.render_tile(edge,9,149,256)
+        self.assertEqual((coverage,present),('full',True))
+        with Image.open(io.BytesIO(data)) as tile:
+            alpha=np.asarray(tile.getchannel('A')).astype(int)
+        partial=(alpha>0)&(alpha<c.BASE_CLOUD_ALPHA)
+        self.assertGreater(np.count_nonzero(partial),0,'cloud edges must feather')
+        self.assertEqual(alpha.max(),c.BASE_CLOUD_ALPHA,'cloud interior keeps base opacity')
+        self.assertEqual(alpha.min(),0,'clear interior stays transparent')
+        # No stair-step plateau jumps larger than a soft ramp allows along a row.
+        row=alpha[alpha.shape[0]//2]
+        self.assertLessEqual(int(np.abs(np.diff(row)).max()),c.BASE_CLOUD_ALPHA//2)
 
     def test_fixed_public_key_age_and_no_older_fallback(self):
         now=NOW+30

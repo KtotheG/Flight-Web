@@ -31,6 +31,7 @@ COLOR_MIN_K = 217.0
 COLOR_MAX_K = 285.0
 MAX_IR_OBJECT = 5 * 1024 * 1024
 HDF5 = b"\x89HDF\r\n\x1a\n"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 IR_RE = re.compile(r"OR_ABI-L2-CMIPC-M[346]C13_G19_s(\d{14})_e(\d{14})_c(\d{14})\.nc")
 FILE_RE = re.compile(r"OR_ABI-L2-ACMC-M[346]_G19_s(\d{14})_e(\d{14})_c(\d{14})\.nc")
 
@@ -101,6 +102,8 @@ class Frame:
     b: float
     h: float
     texture: object = None  # Optional uint8 shade: 0=unavailable, 1=coldest, 255=warmest.
+    depth: object = None  # Optional float32 cloud optical depth (COD), NaN where unavailable.
+    source: str = "GOES-19"
 
 
 def _attribute_scalar(value):
@@ -120,7 +123,7 @@ def _text(value):
 
 def _make_frame(bcm, dqf, x, y, projection, platform, ended, expected_end):
     import numpy as np
-    if _text(platform) != "G19" or not 0 <= abs(ended - expected_end) < 1:
+    if _text(platform) not in ("G19", "G18") or not 0 <= abs(ended - expected_end) < 1:
         raise ValueError("wrong NOAA frame")
     if bcm.ndim != 2 or bcm.shape != dqf.shape or bcm.shape != (len(y), len(x)):
         raise ValueError("invalid NOAA grid dimensions")
@@ -129,7 +132,7 @@ def _make_frame(bcm, dqf, x, y, projection, platform, ended, expected_end):
     if _text(projection["sweep_angle_axis"]) != "x":
         raise ValueError("unexpected NOAA sweep axis")
     a,b,height,longitude = (float(_attribute_scalar(projection[k])) for k in ("semi_major_axis","semi_minor_axis","perspective_point_height","longitude_of_projection_origin"))
-    if not (6350000 <= b <= 6365000 and 6370000 <= a <= 6400000 and 35700000 <= height <= 35900000 and -76 <= longitude <= -74):
+    if not (6350000 <= b <= 6365000 and 6370000 <= a <= 6400000 and 35700000 <= height <= 35900000 and ((-76 <= longitude <= -74) if _text(platform) == "G19" else (-138 <= longitude <= -136))):
         raise ValueError("unexpected NOAA projection")
     dx, dy = float(np.median(np.diff(x))), float(np.median(np.diff(y)))
     if (not 5.5e-5 <= dx <= 5.7e-5 or not -5.7e-5 <= dy <= -5.5e-5 or
@@ -197,35 +200,160 @@ def _chunk(kind, data):
     return struct.pack(">I", len(data))+kind+data+struct.pack(">I", zlib.crc32(kind+data))
 
 
-def render_tile(frame, z, x, y):
+def _fractional_index(frame, lat, lon):
+    """GOES ABI fixed-grid transform returning continuous (unrounded) sample coordinates."""
+    import numpy as np
+    eccentricity = 1 - (frame.b/frame.a)**2
+    sin_lat, cos_lat = np.sin(lat), np.cos(lat)
+    normal = frame.a / np.sqrt(1 - eccentricity*sin_lat**2)
+    x = normal*cos_lat*np.cos(lon-frame.lon0)
+    y = normal*cos_lat*np.sin(lon-frame.lon0)
+    z = normal*(1-eccentricity)*sin_lat
+    sx = frame.h-x
+    view = (sx*x - y*y) / frame.a**2 - z*z/frame.b**2 > 0
+    x_angle = np.arctan2(y, np.hypot(sx,z))
+    y_angle = np.arctan2(z,sx)
+    return view, (y_angle-frame.y0)/frame.dy, (x_angle-frame.x0)/frame.dx
+
+
+FEATHER_LO, FEATHER_HI = 0.2, 0.8
+DEPTH_MIN_FACTOR = 0.45  # thinnest observed cloud keeps 45% of its opacity  # cloud-fraction range mapped smoothly to opacity
+
+
+def _smoothstep(t):
+    import numpy as np
+    t = np.clip(t, 0.0, 1.0)
+    return t*t*(3-2*t)
+
+
+def _blur(field, sigma):
+    """Separable Gaussian blur (numpy only) to round off satellite-grid stair steps."""
+    import numpy as np
+    radius = max(1, int(round(3*sigma)))
+    k = np.exp(-0.5*(np.arange(-radius, radius+1)/sigma)**2)
+    k /= k.sum()
+    out = field
+    for axis in (0, 1):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (radius, radius)
+        padded = np.pad(out, pad, mode='edge')
+        acc = np.zeros_like(out)
+        for i, w in enumerate(k):
+            sl = [slice(None), slice(None)]
+            sl[axis] = slice(i, i + out.shape[axis])
+            acc += w*padded[tuple(sl)]
+        out = acc
+    return out
+
+
+def _render_rgba(frame, z, x, y, pad=0):
+    """Render one Web Mercator tile.
+
+    v31: the binary 2 km cloud mask is resampled with bilinear interpolation of
+    the cloud fraction plus a smooth opacity curve, and the infrared shade is
+    interpolated the same way, so cloud edges become soft and continuous instead
+    of stair-stepped nearest-neighbour blocks. Coverage status and whole-tile
+    presence still come from the nearest categorical sample, unchanged.
+    """
     import numpy as np
     if not all(type(v) is int for v in (z,x,y)) or not 0 <= z <= MAX_Z or not (0 <= x < 2**z and 0 <= y < 2**z):
         raise ValueError("cloud tile outside bounds")
-    axis = (np.arange(TILE)+0.5)/TILE
+    size = TILE + 2*pad
+    axis = (np.arange(-pad, TILE+pad)+0.5)/TILE
     span = 2**z
     lon = ((x+axis)/span * 2*np.pi-np.pi)[None,:]
     lat = np.arctan(np.sinh(np.pi*(1-2*(y+axis)/span)))[:,None]
     valid, iy, ix = _grid_index(frame,lat,lon)
     value = np.where(valid, frame.values[iy,ix], 255)
-    known = np.count_nonzero(value != 255)
-    cloud = value == 1
-    coverage = "none" if not known else "full" if known == value.size else "partial"
-    rgba = np.zeros((TILE,TILE,4), dtype=np.uint8)
-    rgba[cloud] = (*CLOUD_RGB, BASE_CLOUD_ALPHA)
-    if frame.texture is not None:
-        shade = frame.texture[iy,ix]
-        textured = cloud & (shade > 0)
-        if np.any(textured):
-            fraction = (shade[textured].astype(np.float32)-1) / 254
-            cold = np.asarray(BLUE_COLD_RGB,dtype=np.float32)
-            warm = np.asarray(BLUE_WARM_RGB,dtype=np.float32)
-            rgba[:,:,:3][textured] = np.rint(cold + (warm-cold)*fraction[:,None]).astype(np.uint8)
-            rgba[:,:,3][textured] = BLUE_CLOUD_ALPHA
+    centre = value[pad:pad+TILE, pad:pad+TILE]
+    known = np.count_nonzero(centre != 255)
+    cloud = centre == 1
+    coverage = "none" if not known else "full" if known == centre.size else "partial"
+    rgba = np.zeros((size,size,4), dtype=np.uint8)
+    view, fy, fx = _fractional_index(frame, lat, lon)
+    rows, cols = frame.values.shape
+    fy = np.broadcast_to(fy, (size,size)); fx = np.broadcast_to(fx, (size,size))
+    view = np.broadcast_to(view, (size,size))
+    y0 = np.floor(fy).astype(np.int32); x0 = np.floor(fx).astype(np.int32)
+    wy = (fy-y0).astype(np.float32); wx = (fx-x0).astype(np.float32)
+    inside = view & (fy >= -0.5) & (fy <= rows-0.5) & (fx >= -0.5) & (fx <= cols-0.5)
+    corners = []
+    depth_corners = []
+    for dy, dx in ((0,0),(0,1),(1,0),(1,1)):
+        yy = np.clip(y0+dy, 0, rows-1); xx = np.clip(x0+dx, 0, cols-1)
+        tex = None if frame.texture is None else frame.texture[yy,xx]
+        corners.append((frame.values[yy,xx], tex, ((wy if dy else 1-wy) * (wx if dx else 1-wx)).astype(np.float32)))
+        depth_corners.append(np.zeros((size,size),dtype=np.float32) if frame.depth is None else frame.depth[yy,xx])
+    known_w = sum(w*(v != 255) for v, _, w in corners)
+    cloud_w = sum(w*(v == 1) for v, _, w in corners)
+    fraction = np.where(known_w > 1e-6, cloud_w/np.maximum(known_w, 1e-6), 0.0)
+    # Pixels whose nearest sample is unknown stay transparent (never invent cloud there).
+    paintable = inside & (value != 255) & (known_w > 1e-6)
+    opacity = _smoothstep((fraction-FEATHER_LO)/(FEATHER_HI-FEATHER_LO))
+    opacity = np.where(paintable, opacity, 0.0).astype(np.float32)
+    if frame.texture is None:
+        rgb = np.broadcast_to(np.asarray(CLOUD_RGB, dtype=np.float32), (size,size,3))
+        base_alpha = np.full((size,size), float(BASE_CLOUD_ALPHA), dtype=np.float32)
+    else:
+        shade_w = sum(w*((v == 1) & (t > 0)) for v, t, w in corners)
+        shade_sum = sum(w*np.where((v == 1) & (t > 0), t, 0).astype(np.float32) for v, t, w in corners)
+        has_shade = shade_w > 1e-6
+        shade = np.where(has_shade, shade_sum/np.maximum(shade_w, 1e-6), 0.0)
+        tone = np.clip((shade-1)/254, 0, 1)[...,None]
+        cold = np.asarray(BLUE_COLD_RGB, dtype=np.float32); warm = np.asarray(BLUE_WARM_RGB, dtype=np.float32)
+        rgb = np.where(has_shade[...,None], cold + (warm-cold)*tone, np.asarray(CLOUD_RGB, dtype=np.float32))
+        base_alpha = np.where(has_shade, float(BLUE_CLOUD_ALPHA), float(BASE_CLOUD_ALPHA)).astype(np.float32)
+    if frame.depth is not None:
+        # v31: optical depth gives natural cloud density: thin wisps stay
+        # translucent, thick cloud decks become denser and brighter.
+        depth_w = sum(w*np.where((v == 1) & np.isfinite(d), d, 0).astype(np.float32)
+                      for (v, _, w), d in zip(corners, depth_corners))
+        depth_s = sum(w*((v == 1) & np.isfinite(d)) for (v, _, w), d in zip(corners, depth_corners))
+        has_depth = depth_s > 1e-6
+        cod = np.where(has_depth, depth_w/np.maximum(depth_s, 1e-6), 0.0)
+        density = np.clip(np.log1p(np.maximum(cod, 0.0))/np.log1p(30.0), 0.0, 1.0)
+        factor = np.where(has_depth, DEPTH_MIN_FACTOR + (1.0-DEPTH_MIN_FACTOR)*density, 1.0)
+        opacity = opacity*factor.astype(np.float32)
+        lift = np.where(has_depth, 0.22*density, 0.0)[...,None]
+        rgb = rgb + (255.0-rgb)*lift  # luminous cores for thick clouds
+    alpha = np.rint(base_alpha*opacity).astype(np.uint8)
+    drawn = alpha > 0
+    rgba[...,:3] = np.where(drawn[...,None], np.rint(rgb), 0).astype(np.uint8)
+    rgba[...,3] = alpha
+    return rgba, coverage, bool(np.any(cloud))
+
+
+BLUR_PAD = 10
+
+
+def render_tile(frame, z, x, y):
+    """Render one Web Mercator tile with v31 smoothing.
+
+    The tile is computed with a margin, softly blurred (premultiplied colour and
+    opacity) and cropped, so GOES fixed-grid stair steps dissolve into smooth
+    cloud edges without seams between neighbouring tiles. Coverage and presence
+    still come from the nearest categorical sample.
+    """
+    import numpy as np
+    rgba, coverage, present = _render_rgba(frame, z, x, y, BLUR_PAD)
+    a = rgba[...,3].astype(np.float32)/255.0
+    prem = rgba[...,:3].astype(np.float32)*a[...,None]
+    # Blur radius grows as tiles resolve finer detail than the 2 km source grid.
+    sigma = 1.2 + 0.9*max(0, z-6)
+    a_b = _blur(a, sigma)
+    prem_b = np.stack([_blur(prem[...,c], sigma) for c in range(3)], axis=-1)
+    out = np.zeros((TILE,TILE,4), dtype=np.uint8)
+    safe = a_b > 1e-3
+    colour = np.where(safe[...,None], prem_b/np.maximum(a_b, 1e-3)[...,None], 0.0)
+    p = BLUR_PAD
+    out[...,:3] = np.clip(np.rint(colour), 0, 255).astype(np.uint8)[p:p+TILE, p:p+TILE]
+    out[...,3] = np.clip(np.rint(a_b*255.0), 0, 255).astype(np.uint8)[p:p+TILE, p:p+TILE]
+    out[out[...,3] == 0] = 0
     lines = np.zeros((TILE,TILE*4+1),dtype=np.uint8)
-    lines[:,1:] = rgba.reshape(TILE,TILE*4)
-    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", struct.pack(">IIBBBBB",TILE,TILE,8,6,0,0,0))
+    lines[:,1:] = out.reshape(TILE,TILE*4)
+    png = PNG_SIGNATURE + _chunk(b"IHDR", struct.pack(">IIBBBBB",TILE,TILE,8,6,0,0,0))
     png += _chunk(b"IDAT", zlib.compress(lines.tobytes(),3)) + _chunk(b"IEND", b"")
-    return png, coverage, bool(np.any(cloud))
+    return png, coverage, present
 
 
 def _matching_ir(read, key, end, now):
@@ -308,6 +436,129 @@ def _decode_ir(blob, expected_end, frame):
         return replace(frame,texture=shade)
 
 
+def _satellite_read(read, bucket):
+    """Wrap the GOES-19 reader so secondary GOES-18 paths ('g18:/...') reach the GOES-18 bucket."""
+    def wrapped(path, limit):
+        if path.startswith('g18:'):
+            return read(bucket + path[4:], limit)
+        return read(path, limit)
+    return wrapped
+
+
+def _goes18_objects(xml, prefix, now):
+    root = ET.fromstring(xml)
+    if root.tag.rsplit('}', 1)[-1] != 'ListBucketResult':
+        raise ValueError('invalid NOAA list')
+    result = []
+    pattern = re.compile(r'OR_ABI-L2-ACMC-M[346]_G18_s(\d{14})_e(\d{14})_c(\d{14})\.nc')
+    for node in root.findall('{*}Contents'):
+        key = node.findtext('{*}Key', '')
+        size = node.findtext('{*}Size', '')
+        if not key.startswith(prefix) or not size.isdecimal() or len(size) > 10 or not 0 < int(size) <= MAX_OBJECT:
+            continue
+        match = pattern.fullmatch(key[len(prefix):])
+        if not match:
+            continue
+        start, end, created = (_key_time(t) for t in match.groups())
+        if 0 < end-start <= 360 and end <= created <= now + 30 and 0 <= now-end <= MAX_AGE:
+            result.append((end, key))
+    return result
+
+COD_RE = re.compile(r'OR_ABI-L2-CODC-M[346]_G(19|18)_s(\d{14})_e(\d{14})_c(\d{14})\.nc')
+BUCKET18 = 'https://noaa-goes18.s3.amazonaws.com'
+MAX_COD_OBJECT = 8 * 1024 * 1024
+
+
+def _matching_cod(read, key, end, now, satellite='19'):
+    """Find the same-scan CONUS cloud optical depth file (free NOAA, no key).
+
+    COD is published a few minutes after the cloud mask, so when the same-scan
+    file is not out yet, use the newest earlier COD within 20 minutes."""
+    m = re.search(r'_s(\d{14})_e', key)
+    if not m:
+        return None
+    start = m.group(1)
+    start_t = _key_time(start)
+    best = None
+    for moment in (datetime.fromtimestamp(start_t, timezone.utc), datetime.fromtimestamp(start_t - 3600, timezone.utc)):
+        prefix = 'ABI-L2-CODC/' + moment.strftime('%Y/%j/%H') + '/'
+        query = urlencode({'list-type': '2', 'prefix': prefix, 'max-keys': 16})
+        try:
+            root = ET.fromstring(read('/?' + query, MAX_LIST))
+        except Exception:
+            continue
+        for node in root.findall('{*}Contents'):
+            path = node.findtext('{*}Key', '')
+            size = node.findtext('{*}Size', '')
+            cand = COD_RE.fullmatch(path[len(prefix):]) if path.startswith(prefix) else None
+            if not cand or cand.group(1) != satellite or not size.isdecimal() or not 0 < int(size) <= MAX_COD_OBJECT:
+                continue
+            cod_start = _key_time(cand.group(2))
+            lag = start_t - cod_start
+            if -60 <= lag <= 1200 and (best is None or abs(lag) < best[0]):
+                best = (abs(lag), path)
+        if best is not None and best[0] < 1:
+            break
+    if best is None:
+        return None
+    return read('/' + quote(best[1], safe='/'), MAX_COD_OBJECT)
+
+
+def _decode_cod(blob, frame):
+    import h5py
+    import numpy as np
+    if not blob.startswith(HDF5):
+        raise ValueError('invalid COD object')
+    with h5py.File(io.BytesIO(blob), 'r') as nc:
+        cod = nc['COD']
+        if cod.shape != frame.values.shape:
+            raise ValueError('COD grid does not match mask')
+        for axis, origin, step in (('x', frame.x0, frame.dx), ('y', frame.y0, frame.dy)):
+            d = nc[axis]
+            coords = (np.asarray(d, dtype=np.float64) * float(_attribute_scalar(d.attrs['scale_factor']))
+                      + float(_attribute_scalar(d.attrs['add_offset'])))
+            if coords.shape != (frame.values.shape[1 if axis == 'x' else 0],) or not np.allclose(
+                    coords, origin + step * np.arange(coords.shape[0]), rtol=0, atol=2e-8):
+                raise ValueError('COD samples do not align with mask')
+        raw = cod[:]
+        scale = float(np.asarray(cod.attrs['scale_factor']).reshape(-1)[0])
+        fill = np.asarray(cod.attrs.get('_FillValue', 65535)).reshape(-1)[0]
+        depth = raw.astype(np.float32) * scale
+        depth[raw == fill] = np.nan
+        depth.setflags(write=False)
+        return replace(frame, depth=depth)
+
+
+def _goes18_newest(read, now):
+    """Newest GOES-18 CONUS cloud-mask listing (end, key) without downloading it."""
+    hour = datetime.fromtimestamp(now, timezone.utc)
+    for date in (hour, hour - timedelta(hours=1)):
+        prefix = _hour_prefix(date)
+        query = urlencode({'list-type': '2', 'prefix': prefix, 'max-keys': 24})
+        listing = read('g18:/?' + query, MAX_LIST)
+        matches = _goes18_objects(listing, prefix, now)
+        if matches:
+            end, key = max(matches)
+            return end, key
+        if hour.minute >= 15:
+            break
+    return None
+
+
+def _goes18_fetch(read, key, end, decode=None):
+    blob = read('g18:/' + quote(key, safe='/'), MAX_OBJECT)
+    frame = replace((decode or _decode)(blob, end), source='GOES-18')
+    return frame, key, end
+
+
+def _goes18_latest(read, now):
+    """Secondary cloud-mask source: GOES-18 (West) CONUS cloud mask."""
+    newest = _goes18_newest(read, now)
+    if newest is None:
+        return None
+    return _goes18_fetch(read, newest[1], newest[0])
+
+
 def load_latest(fetch, now, after=None, decode=_decode):
     """fetch(fixed full URL, byte cap) -> bytes; return latest good Frame or None."""
     hour = datetime.fromtimestamp(now,timezone.utc)
@@ -335,6 +586,9 @@ class CloudService:
         self.retry = 0
         self.frames = OrderedDict()
         self.tiles = OrderedDict()
+        # Satellite ("19"/"18") that produced each cached frame stamp.
+        self.sources = {}
+        self.source = None
 
     def frame(self):
         """Return the latest still-current observed end timestamp; None if unavailable."""
@@ -346,6 +600,7 @@ class CloudService:
             self.retry = self.mono() + MIN_REFRESH
             existing = self._latest(now)
         decoded = None
+        satellite = "19"
         try:
             hour = datetime.fromtimestamp(now,timezone.utc)
             matches = []
@@ -359,10 +614,41 @@ class CloudService:
                 end,key = max(matches)
                 if existing is None or int(end) > existing:
                     decoded = self.decode(self.read("/"+quote(key,safe="/"),MAX_OBJECT),end)
-                    if self.enhance and decoded is not None:
-                        infrared = _matching_ir(self.read, key, end, now)
+        except Exception:
+            matches, decoded = [], None
+        if not matches and decoded is None:
+            # v31: secondary free cloud-mask source, GOES-18 (West) CONUS ACMC.
+            try:
+                newest18 = _goes18_newest(self.read, now)
+                if newest18 is not None:
+                    end18, key18 = newest18
+                    with self.lock:
+                        current = self._latest(self.clock())
+                    # Only download GOES-18 when it is strictly newer than the cached
+                    # frame. The same or an older GOES-18 scan is never re-downloaded,
+                    # and GOES-18 never replaces a GOES-19 frame with the same time.
+                    if current is None or int(end18) > current:
+                        frame18, key18, end18 = _goes18_fetch(self.read, key18, end18, self.decode)
+                        decoded, key, end, satellite = frame18, "g18:/" + key18, end18, "18"
+                        matches = [(end18, key18)]
+            except Exception:
+                decoded = None
+        try:
+            if self.enhance and decoded is not None:
+                reader = self.read if satellite == "19" else (lambda path, limit: self.read("g18:" + path, limit))
+                try:
+                    if satellite == "19":
+                        infrared = _matching_ir(reader, key, end, now)
                         if infrared is not None:
                             decoded = _decode_ir(*infrared, decoded)
+                except Exception:
+                    pass
+                try:
+                    cod = _matching_cod(reader, key.replace("g18:/", "", 1), end, now, satellite)
+                    if cod is not None:
+                        decoded = _decode_cod(cod, decoded)
+                except Exception:
+                    pass
         except Exception:
             # Optional cloud layer fails closed, never displays a synthetic or
             # stale replacement; the rest of the main app remains functional.
@@ -371,13 +657,25 @@ class CloudService:
             with self.lock:
                 self.refreshing = False
                 if decoded is not None:
+                    previous = self.frames.get(decoded.stamp)
+                    if previous is not None and self.sources.get(decoded.stamp, "19") != satellite:
+                        # Never mix tiles rendered from two satellites under one stamp.
+                        for tile_key in tuple(self.tiles):
+                            if tile_key[0] == decoded.stamp:
+                                self.tiles.pop(tile_key, None)
                     self.frames[decoded.stamp] = decoded
+                    self.sources[decoded.stamp] = satellite
                 now = self.clock()
                 for stamp in tuple(self.frames):
                     if not 0 <= now-stamp <= MAX_AGE:
                         self.frames.pop(stamp,None)
                 while len(self.frames)>2:
                     self.frames.popitem(last=False)
+                for stamp in tuple(self.sources):
+                    if stamp not in self.frames:
+                        self.sources.pop(stamp, None)
+                latest = self._latest(now)
+                self.source = self.sources.get(latest) if latest is not None else None
                 for key in tuple(self.tiles):
                     if key[0] not in self.frames:
                         self.tiles.pop(key,None)

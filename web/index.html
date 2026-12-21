@@ -10,11 +10,11 @@
 <meta name="apple-mobile-web-app-title" content="Airspace">
 <meta name="theme-color" content="#04101a">
 <meta name="format-detection" content="telephone=no">
-<meta name="flight-web-release" content="29">
-<link rel="manifest" href="manifest.json?v=30">
+<meta name="flight-web-release" content="31">
+<link rel="manifest" href="manifest.json?v=31">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css?v=30">
+<link rel="stylesheet" href="app.css?v=31">
 </head>
 <body>
 <div id="app">
@@ -39,11 +39,6 @@
     <div id="map-status-stack">
       <div id="map-coverage" class="status-pill hidden"></div>
       <div id="weather-data-pill" class="status-pill hidden"><span id="weather-data-status"></span> <a id="weather-radar-credit" class="hidden" href="https://www.rainviewer.com/" target="_blank" rel="noopener noreferrer">RainViewer</a> <a id="weather-precip-credit" class="hidden" href="https://vlab.noaa.gov/web/wdtd/-/surface-precipitation-rate-spr-1" target="_blank" rel="noopener noreferrer">NOAA MRMS</a> <a id="weather-cloud-credit" class="hidden" href="https://vlab.noaa.gov/web/towr-s/goes-csm" target="_blank" rel="noopener noreferrer">NOAA GOES</a></div>
-      <div id="cloud-color-legend" class="status-pill hidden" role="group" aria-label="Cloud color legend">
-        <span class="cloud-legend-title">Clouds · infrared temperature</span>
-        <span class="cloud-legend-ramp"><span>Darker: colder</span><i aria-hidden="true"></i><span>Lighter: warmer</span></span>
-        <span class="cloud-legend-note">Faint blue: temperature unavailable</span>
-      </div>
     </div>
   </div>
 
@@ -97,6 +92,13 @@
       <pre id="detail-body" class="report detail-body"></pre>
       <div id="detail-source" class="source"></div>
     </aside>
+  </div>
+
+  <div id="cloud-color-legend" class="status-pill hidden" role="group" aria-label="Cloud color legend">
+    <span class="cloud-legend-title">Clouds · infrared temperature</span>
+    <span class="cloud-legend-ramp"><span>Darker: colder</span><i aria-hidden="true"></i><span>Lighter: warmer</span></span>
+    <span class="cloud-legend-note">Faint blue: temperature unavailable</span>
+    <span class="cloud-legend-note">Brighter, denser: thicker cloud</span>
   </div>
 
   <footer id="bottom" class="chrome">
@@ -183,7 +185,7 @@
     </div>
   </section>
 </div>
-<script src="config.js?v=30"></script>
-<script src="app.js?v=30"></script>
+<script src="config.js?v=31"></script>
+<script src="app.js?v=31"></script>
 </body>
 </html>

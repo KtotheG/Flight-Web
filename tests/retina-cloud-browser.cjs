@@ -24,10 +24,11 @@ const cases=[
     const frame=Math.floor(Date.now()/1000)-20;
     await page.addInitScript(()=>{
       localStorage.setItem('flight-web-settings-v1',JSON.stringify({home:{lat:45.6,lon:-122.6},range:250,layers:2,photo:false}));
-      window.weatherPaint={count:0,smoothed:0};
+      window.weatherPaint={count:0,smoothed:0,mosaic:0,mosaicSmoothed:0};
       const real=CanvasRenderingContext2D.prototype.drawImage;
       CanvasRenderingContext2D.prototype.drawImage=function(...args){
         if(args[0]?.src?.startsWith('blob:')){window.weatherPaint.count++;if(this.imageSmoothingEnabled)window.weatherPaint.smoothed++;}
+        if(args[0] instanceof HTMLCanvasElement&&this.canvas&&this.canvas.id==='radar'){window.weatherPaint.mosaic++;if(this.imageSmoothingEnabled)window.weatherPaint.mosaicSmoothed++;}
         return real.apply(this,args);
       };
     });
@@ -51,6 +52,8 @@ const cases=[
       return [c.width,c.height,r.width,r.height,devicePixelRatio,window.weatherPaint.smoothed];
     });
     assert.deepEqual(got,[width*deviceScaleFactor,height*deviceScaleFactor,width,height,deviceScaleFactor,0]);
+    const mosaic=await page.evaluate(()=>[window.weatherPaint.mosaic,window.weatherPaint.mosaicSmoothed]);
+    assert.ok(mosaic[0]>0&&mosaic[1]===mosaic[0],label+' v31 cloud mosaic is scaled with smoothing '+JSON.stringify(mosaic));
     assert.ok(tiles>0&&peak<=6,label+' bounded cloud tile concurrency');
     if(needLegend){
       const legend=page.locator('#cloud-color-legend');
@@ -59,6 +62,28 @@ const cases=[
       assert.match(text,/colder/i);assert.match(text,/warmer/i);
       const bounds=await legend.boundingBox();
       assert.ok(bounds.x>=0&&bounds.x+bounds.width<=width&&bounds.y>=0&&bounds.y+bounds.height<=height,label+' unclipped legend');
+    }
+    {
+      // v31: cloud legend sits bottom-left above the status bar, clear of the bar, Controls and edges.
+      const legend=page.locator('#cloud-color-legend');
+      await legend.waitFor({state:'visible',timeout:15000});
+      const place=await page.evaluate(()=>{
+        const box=el=>{const b=el.getBoundingClientRect();return {l:b.left,r:b.right,t:b.top,b:b.bottom,w:b.width,h:b.height};};
+        const vis=el=>el&&!el.classList.contains('hidden')&&getComputedStyle(el).display!=='none'&&el.getBoundingClientRect().width>0;
+        const controls=document.getElementById('btn-controls');
+        return {legend:box(document.getElementById('cloud-color-legend')),bottom:box(document.getElementById('bottom')),
+          controls:vis(controls)?box(controls):null,vw:innerWidth,vh:innerHeight,
+          text:document.getElementById('cloud-color-legend').textContent.replace(/\\s+/g,' ').trim()};
+      });
+      const hit=(a,b)=>a&&b&&a.l<b.r&&b.l<a.r&&a.t<b.b&&b.t<a.b;
+      const L=place.legend;
+      assert.ok(L.l<place.vw/2,label+' legend is on the left '+JSON.stringify(place));
+      assert.ok(L.b<=place.bottom.t+0.5,label+' legend sits above the bottom status bar '+JSON.stringify(place));
+      assert.ok(L.t>place.vh/2,label+' legend is in the lower half '+JSON.stringify(place));
+      assert.ok(L.l>=0&&L.r<=place.vw&&L.b<=place.vh,label+' legend inside viewport '+JSON.stringify(place));
+      assert.ok(!hit(L,place.controls),label+' legend does not overlap Controls '+JSON.stringify(place));
+      assert.match(place.text,/colder/i); assert.match(place.text,/warmer/i);
+      console.log(label,'legend bottom-left',JSON.stringify({l:Math.round(L.l),b:Math.round(L.b),barTop:Math.round(place.bottom.t)}));
     }
     assert.deepEqual(errors,[]);
     console.log(label,got[0]+'×'+got[1]+' physical px', 'concurrent tiles '+peak, needLegend?'legend visible':'map baseline');

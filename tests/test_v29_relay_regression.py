@@ -119,7 +119,22 @@ class V29RelayTests(TestCase):
         result, calls = self.relay(247, lambda: _Response(b"", 204), lambda: _Response(b"", 204))
         self.assertIsInstance(result, server.Bad)
         self.assertEqual(result.status, 502)
-        self.assertEqual(calls, ["api.adsb.lol", "api.airplanes.live"])
+        self.assertEqual(calls, ["api.adsb.lol", "api.airplanes.live", "opendata.adsb.fi"])
+        # v31: when adsb.lol and airplanes.live are both bodyless, adsb.fi ("aircraft" list) serves the scan.
+        third = lambda: _Response(b'{"aircraft":[{"hex":"abc777"}],"now":%d}' % STAMP)
+        calls2 = []
+
+        def provider(req, timeout):
+            calls2.append(req.host)
+            if req.host == "opendata.adsb.fi":
+                return third()
+            return _Response(b"", 204)
+
+        with patch.object(server, "_open_upstream", side_effect=provider):
+            result = query(243)
+        self.assertEqual((result[0], result[3]), (200, "adsb.fi"))
+        self.assertEqual(json.loads(result[2])["ac"], [{"hex": "abc777"}])
+        self.assertEqual(calls2, ["api.adsb.lol", "api.airplanes.live", "opendata.adsb.fi"])
 
     def test_valid_timestamped_empty_primary_does_not_fail_over(self):
         result, calls = self.relay(248, lambda: _Response(b'{"ac":[],"now":%d}' % STAMP), lambda: _Response(b"", 204))

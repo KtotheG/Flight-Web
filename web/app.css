@@ -37,7 +37,9 @@ button { cursor: pointer; }
 .brand { padding-left: 12px; color: var(--cyan); letter-spacing: 2px; font-size: 14px; white-space: nowrap; }
 .topbtns { display: flex; gap: 6px; padding-right: 8px; }
 .tb { min-width: 44px; min-height: 44px; padding: 0 10px; font-size: 13px; touch-action: manipulation; }
-.tb.toggle { color: #5f7787; }
+/* v31 polish: off-state toggles (WX) read crisply instead of dim grey-blue;
+   the .on highlight still marks an active weather radar layer. */
+.tb.toggle { color: var(--text); border-color: #3a7f9f; }
 .tb.toggle.on { color: #fff; }
 
 /* Bottom bar */
@@ -86,7 +88,7 @@ input { background: var(--navy2); border: 1px solid var(--cyan); border-radius: 
 .detail { background: rgba(6, 18, 31, 1); }
 .detail-title { letter-spacing: 2px; color: var(--text); }
 .detail-body { background: #07101d; border-radius: 5px; padding: 12px 14px; line-height: 1.8; color: #fff; }
-.source { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+.source { color: var(--muted); font-size: 12px; margin: 6px 0 0; white-space: pre-line; }  /* v31: keep Registration, callsign route and Following on separate lines */
 
 .layers { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 5px 8px; z-index: 14; }
 .layers-title { color: var(--cyan); letter-spacing: 1px; font-size: 12px; margin-right: 4px; }
@@ -292,3 +294,34 @@ body.landscape #detail-panel > #btn-follow {
   body.landscape #detail-panel { width: min(440px, calc(100% - 120px - var(--sal) - var(--sar))); }
   body.landscape #detail-panel .detail-body { columns: 3; column-gap: 8px; font-size: 11px; line-height: 1.3; }
 }
+
+/* v31: cloud colour legend sits bottom-left, just above the status bar and
+   opposite the bottom-right Controls button. It never takes map touches. */
+#cloud-color-legend { position: absolute; z-index: 13; left: calc(8px + var(--sal));
+  bottom: calc(var(--sab) + var(--bottom) + 8px); align-self: auto;
+  max-width: min(250px, calc(100% - 140px - var(--sal) - var(--sar)));
+  padding: 3px 6px; text-align: left; pointer-events: none; background: rgba(0,0,0,.72); }
+/* v31 polish: compact two-line legend so it covers less of the map and
+   fewer aircraft labels, especially in landscape. */
+#cloud-color-legend .cloud-legend-title { font-size: 10px; }
+#cloud-color-legend .cloud-legend-ramp { font-size: 11px; gap: 4px; }
+#cloud-color-legend .cloud-legend-ramp i { width: clamp(18px, 8vw, 40px); height: 5px; }
+#cloud-color-legend .cloud-legend-note { display: inline; font-size: 10px; }
+#cloud-color-legend .cloud-legend-note + .cloud-legend-note::before { content: ' \00b7 '; }
+body.portrait #cloud-color-legend { max-width: calc(100% - 136px - var(--sal) - var(--sar)); }
+body.landscape #cloud-color-legend { max-width: min(250px, calc(100% - 250px - var(--sal) - var(--sar))); }
+/* Hide it while the controls drawer or a portrait bottom sheet covers that corner. */
+body.controls-open #cloud-color-legend,
+body.v31-sheet-open #cloud-color-legend,
+body.v31-overlay-open #cloud-color-legend { visibility: hidden; }
+
+/* v31: compact one-line weather status/attribution pill. */
+#weather-data-pill { font-size: 11px; line-height: 1.25; padding: 1px 6px; }
+#weather-data-pill a { font-size: 10px; }
+
+/* v31: keep SETTINGS clear of right-edge overlays on iPhone portrait, and keep
+   the bottom status labels from truncating. */
+body.portrait .topbtns { padding-right: calc(16px + var(--sar)); }
+body.portrait #bottom span { padding: 0 4px; font-size: 11px; }
+body.portrait #btm-wifi { flex: 0.8 1 0; }
+body.portrait #btm-range { flex: 1.1 1 0; }

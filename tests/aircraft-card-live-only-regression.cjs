@@ -68,6 +68,10 @@ const live='adsb.lol';
 const aircraft=(hex,flight,more)=>({hex,flight,lat:32.01,lon:-111,seen_pos:1,dbFlags:0,...more});
 const seed=(rows,provider=live)=>{ now+=1; api.ingest(rows,provider,now); };
 
+/* v31: Keith approved an on-demand same-origin callsign-route lookup for public
+ * commercial callsigns. Only that request is allowed; any other enrichment is not. */
+const routeReqs=()=>requests.filter(r=>/^\/api\/route\?callsign=/.test(String(r.url)));
+const otherReqs=()=>requests.filter(r=>!/^\/api\/route\?callsign=/.test(String(r.url)));
 const details=()=>card()+'\n'+elem('detail-source').textContent+'\n'+elem('detail-title').textContent;
 function show(hex,row,provider=live){
   seed([aircraft(hex,'AAL123',{alt_baro:23000,gs:280,track:91,squawk:'1200',
@@ -77,7 +81,9 @@ function show(hex,row,provider=live){
 }
 (async()=>{
   const visible=show('abc123',{});
-  assert.equal(requests.length,0,'tapping a public commercial aircraft must not make an enrichment request');
+  assert.equal(otherReqs().length,0,'tapping a public commercial aircraft must not make an enrichment request other than the same-origin callsign route');
+  assert.equal(routeReqs().length,1,'public commercial selection makes one same-origin route lookup');
+  assert.equal(routeReqs()[0].url,'/api/route?callsign=AAL123');
   assert.match(visible,/adsb\.lol/);assert.match(visible,/AAL123/);
   assert.match(visible,/Position age/);assert.match(visible,/Distance .* NM/);
   assert.match(visible,/Altitude 23000 ft/);assert.match(visible,/Ground speed 280 kt/);
@@ -87,7 +93,8 @@ function show(hex,row,provider=live){
   assert.equal(elem('btn-follow').textContent,'Follow');
   api.startFollow('abc123');assert.equal(elem('btn-follow').textContent,'Stop following');
   assert.match(details(),/Following: path shows last/);
-  assert.equal(requests.length,0,'Follow schedules ordinary radar traffic but does not call an enrichment service');
+  assert.equal(otherReqs().length,0,'Follow schedules ordinary radar traffic but does not call an enrichment service');
+  assert.equal(routeReqs().length,1,'Follow does not repeat the route lookup');
   api.selectAircraft('');assert.equal(api.state().followHex,'abc123');
   for(const [hex,row] of [['abc124',{dbFlags:4}],['abc125',{dbFlags:8}],['abc126',{dbFlags:1}],
     ['abc127',{flight:'BLOCKED AAL123'}],['~bc128',{}],['abc129',{type:'non_icao'}]]){
@@ -95,14 +102,17 @@ function show(hex,row,provider=live){
     assert.match(protectedCard,/Identity withheld/i);
     assert.doesNotMatch(protectedCard,/N99XYZ|BOEING|B738|AAL123|ICAO [a-f0-9]{6}/i);
   }
-  assert.equal(requests.length,0);
+  assert.equal(otherReqs().length,0);
+  assert.equal(routeReqs().length,1,'withheld, restricted or unverified identities add no route lookup');
   const unknown=show('abc130',{dbFlags:undefined},'Aircraft feed');
   assert.match(unknown,/provider unverified/);assert.match(unknown,/AAL123/);
-  assert.equal(requests.length,0);
+  assert.equal(otherReqs().length,0);
+  assert.equal(routeReqs().length,1,'withheld, restricted or unverified identities add no route lookup');
   show('abc131',{r:'N88ABC'});
   seed([aircraft('abc131','AAL124',{dbFlags:8,r:'N88ABC'})]);
   assert.match(details(),/Identity withheld/i);assert.doesNotMatch(details(),/N88ABC|AAL124/i);
-  assert.equal(requests.length,0);
+  assert.equal(otherReqs().length,0);
+  assert.equal(routeReqs().length,1,'withheld, restricted or unverified identities add no route lookup');
   assert.doesNotMatch(source,/vrs-standing-data|\bDETAIL_ROUTE_HOST\b|\bdetailRoutes\b/);
   console.log('PASS live-only card values and Follow, no type or enrichment, PIA/LADD/masked tail privacy and reclassification');
 })().catch(e=>{console.error(e);process.exitCode=1;});

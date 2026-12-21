@@ -45,7 +45,32 @@ class AdsbFailoverAuditTests(TestCase):
         finally:
             server._request_deadline.reset(saved)
         self.assertEqual((status, source), (200, "airplanes.live"))
-        self.assertEqual(calls, [("api.adsb.lol", 7), ("api.airplanes.live", 6)])
+        self.assertEqual(calls, [("api.adsb.lol", 4.0), ("api.airplanes.live", 4.0)])
+        # v31: a stalled primary and a stalled secondary still leave the tertiary leg time.
+        now[0] = 100.0
+        calls.clear()
+        def hanging(req, timeout):
+            calls.append((req.host, round(timeout, 3)))
+            if req.host != "opendata.adsb.fi":
+                now[0] += timeout
+                raise TimeoutError("fixture")
+            now[0] += 1
+            return _Response(b'{"aircraft":[],"now":1797465600}')
+        saved = server._request_deadline.set(120.0)
+        try:
+            with patch.object(server.time, "monotonic", side_effect=lambda: now[0]), patch.object(server, "_open_upstream", side_effect=hanging):
+                try:
+                    third = _query(219)
+                except server.Bad as exc:
+                    third = exc
+        finally:
+            server._request_deadline.reset(saved)
+        self.assertEqual([c[0] for c in calls], ["api.adsb.lol", "api.airplanes.live", "opendata.adsb.fi"], calls)
+        self.assertLessEqual(calls[0][1], 4.0)
+        self.assertLessEqual(calls[1][1], 4.0)
+        self.assertGreaterEqual(calls[2][1], 4.0, calls)
+        self.assertNotIsInstance(third, server.Bad, calls)
+        self.assertEqual(third[3], "adsb.fi")
         self.assertLess(now[0] - 100.0, 15)
         self.assertIsNone(server._request_deadline.get())
 
@@ -110,7 +135,7 @@ class AdsbFailoverAuditTests(TestCase):
             with self.assertRaises(server.Bad) as caught:
                 _query(231)
         self.assertEqual(caught.exception.status, 502)
-        self.assertEqual(open_upstream.call_count, 2)
+        self.assertEqual(open_upstream.call_count, 3)  # v31 tertiary adsb.fi is tried before unavailable
 
     def test_quota_never_fails_over(self):
         def provider(req, timeout):

@@ -44,7 +44,9 @@ vm.runInNewContext(src.slice(0, split) + [
   '  picked: function () { return replay && replay.pick; },',
   '  pill: function () { const c = $("weather-data-pill").classList; return { hidden: c.contains("hidden"), faded: c.contains("weather-pill-faded") }; },',
   '  setRain: function (v) { S.rain = v; }, setLayers: function (m) { S.layers = m; },',
-  '  traffic: function () { updateChrome(); return $("traffic").textContent; } };',
+  '  traffic: function () { updateChrome(); return $("traffic").textContent; },',
+  '  select: function (h) { selectAircraft(h); }, unusedState: function () { return JSON.stringify({selected: selected, replay: !!replay, ids: Object.keys(aircraft).map(function (k) { return [k, aircraft[k].callsign, aircraft[k].detailRestricted]; }) }); }, detail: function () { return $("detail-source").textContent; },',
+  '  routeGuard: function (a) { return routeLookupCallsign(a); } };',
   'view.lat = 32; view.lon = -111; layout();',
   '})();'].join('\n'), sandbox);
 const api = win.oracle;
@@ -141,5 +143,42 @@ const results = [];
   fireDue(4000); assert.equal(api.pill().faded, false, 'reshown pill stays for 5 s');
   fireDue(1000); fireDue(600); assert.equal(api.pill().faded, true);
   results.push('pill re-show on WX taps');
+  api.leaveReplay();
+  // v31: a genuine unpositioned aircraft row is a detection, not "No aircraft detected".
+  for (let i = 0; i < 14; i++) { now += 5000; api.poll(); send({ now: now / 1000, ac: [] }, 'adsb.lol'); await flush(); }
+  now += 5000; api.poll();
+  send({ now: now / 1000, ac: [{ hex: 'aaa001', seen: 0, flight: 'TEST1' }] }, 'adsb.lol'); await flush();
+  let t1 = api.traffic();
+  assert.equal(t1, 'No current aircraft shown', 'genuine unpositioned row must not read as zero aircraft or unavailable: ' + t1);
+  now += 5000; api.poll();
+  send({ now, ac: [{ hex: 'AAA002', dbFlags: 8 }] }, 'airplanes.live'); await flush();
+  const t2 = api.traffic();
+  assert.equal(t2, 'No aircraft detected in this search', 'notice-only scan still reads empty: ' + t2);
+  results.push('unpositioned row => ' + t1 + '; notice-only => ' + t2);
+
+  // v31: on-demand callsign route appears for commercial callsigns only, never private/restricted.
+  api.leaveReplay();
+  for (let i = 0; i < 190; i++) { now += 5000; api.poll(); send({ now, ac: [] }); await flush(); }
+  now += 5000; api.poll();
+  send({ now, ac: [
+    { hex: 'a1b2c3', flight: 'ASA641', seen: 0, lat: 32.1, lon: -111.0, seen_pos: 0 },
+    { hex: 'a1b2c4', flight: 'PRIVATE', seen: 0, lat: 32.2, lon: -111.0, seen_pos: 0 },
+    { hex: 'a1b2c5', flight: 'UAL22', seen: 0, lat: 32.3, lon: -111.0, seen_pos: 0, dbFlags: 8 },
+    { hex: 'a1b2c6', flight: 'N123AB', seen: 0, lat: 32.4, lon: -111.0, seen_pos: 0 }] }); await flush();
+  const routeReqs = () => requests.filter(r => r.url.startsWith('/api/route?'));
+  api.select('a1b2c3'); await flush();
+  assert.equal(routeReqs().length, 1, 'commercial callsign selection requests its route');
+  assert.equal(routeReqs()[0].url, '/api/route?callsign=ASA641');
+  routeReqs()[0].resolve({ ok: true, status: 200, json: async () => ({ kind: 'callsign-route', airline: 'Alaska Airlines',
+    origin: { icao_code: 'KTUS' }, destination: { icao_code: 'KSEA' }, source: 'adsbdb.com' }) });
+  await flush(); await flush();
+  assert.ok(api.detail().includes('Alaska Airlines · KTUS → KSEA (callsign route)'), 'route shown in detail: ' + api.detail());
+  for (const hex of ['a1b2c4', 'a1b2c5', 'a1b2c6']) { api.select(hex); await flush(); }
+  assert.equal(routeReqs().length, 1, 'PRIVATE, restricted and tail-number aircraft never trigger a route lookup');
+  assert.equal(api.routeGuard({ hex: 'a1b2c7', callsign: 'Identity withheld' }), '');
+  assert.equal(api.routeGuard({ hex: 'a1b2c8', callsign: 'DAL1023', detailRestricted: true }), '');
+  assert.ok(!/callsign route/.test(api.detail()), 'no route line on non-commercial selection: ' + api.detail());
+  results.push('route lookup on demand with privacy guard');
+
   console.log('PASS v30 node regressions: ' + results.join('; '));
 })().catch(e => { console.error(e); process.exitCode = 1; });

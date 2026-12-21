@@ -29,6 +29,10 @@ function show(el, on) {
     cancelMapHold();
   }
   el.classList.toggle('hidden', !on);
+  /* v31: keep the bottom-left cloud legend clear of sheets and overlays (no :has(), iPad Air 2). */
+  if (el.id === 'detail-panel' || el.id === 'weather-panel')
+    document.body.classList.toggle('v31-sheet-open', !$('detail-panel').classList.contains('hidden') || !$('weather-panel').classList.contains('hidden'));
+  if (el.id === 'legend') document.body.classList.toggle('v31-overlay-open', !!on);
   if (changed && el.id === 'setup') syncSetupModal(el, on);
   if (changed && !on && (el.id === 'settings' || el.id === 'setup')) cancelHomeChoice(el.id);
   if (changed && el.id === 'settings') syncSettingsModal(el, on);
@@ -222,6 +226,7 @@ function tile(url) {
   t = t || (tiles[url] = { tries: 0, usedAt: now });
   var img = new Image();
   t.img = img; t.ok = false; t.failed = false; t.loading = true;
+  t.radarFallback = false; t.objectUrl = null;
   tileInFlight++;
   img.crossOrigin = 'anonymous';
   function finish(loaded, timedOut) {
@@ -232,10 +237,15 @@ function tile(url) {
     t.loading = false;
     var bytes = img.naturalWidth * img.naturalHeight * 4;
     if (loaded && Number.isFinite(bytes) && bytes > 0 && bytes <= TILE_DECODED_LIMIT) {
-      t.ok = true; t.tries = 0; t.bytes = bytes; tileDecodedBytes += bytes; pruneTiles();
+      t.ok = true; t.tries = 0; t.bytes = bytes; tileDecodedBytes += bytes;
+      releaseTileObjectUrl(t); /* decoded bitmap no longer needs the blob: URL */
+      pruneTiles();
       return;
     }
     t.img = null; t.failed = true;
+    if (t.abort) { try { t.abort.abort(); } catch (e) { /* ignore */ } }
+    t.abort = null;
+    releaseTileObjectUrl(t);
     if (timedOut) {
       if (img.removeAttribute) img.removeAttribute('src');
       else img.src = '';
@@ -247,8 +257,57 @@ function tile(url) {
   var deadline = setTimeout(function () { finish(false, true); }, TILE_TIMEOUT_MS);
   img.onload = function () { finish(true, false); };
   img.onerror = function () { finish(false, false); };
-  img.src = url;
+  if (radarTileUrl(url) && radarHeaderFetchSupported()) loadRadarTileViaFetch(url, t, img, finish);
+  else img.src = url;
   return null;
+}
+/* v31 final audit (Codex r4995446864): radar provenance must not depend on the
+   browser's bounded resource-timing buffer (250 entries by default), which fills
+   in long sessions on an iPad or desktop. Radar tiles are fetched, their real
+   X-Radar-Fallback / X-Radar-Source response headers are read directly, and the
+   decoded image is shown from a blob: URL that is revoked as soon as it decodes
+   (or fails, times out, or is superseded), so nothing leaks. */
+function radarTileUrl(url) { return typeof url === 'string' && url.indexOf('/tiles/rain/') !== -1; }
+function radarHeaderFetchSupported() {
+  return typeof fetch === 'function' && typeof Blob === 'function' && typeof URL === 'function' &&
+    typeof URL.createObjectURL === 'function' && typeof URL.revokeObjectURL === 'function';
+}
+function releaseTileObjectUrl(t) {
+  if (t && t.objectUrl) {
+    try { URL.revokeObjectURL(t.objectUrl); } catch (e) { /* already released */ }
+    t.objectUrl = null;
+  }
+}
+function radarResponseIsFallback(headers) {
+  if (!headers || typeof headers.get !== 'function') return false;
+  var flag = headers.get('X-Radar-Fallback'), source = headers.get('X-Radar-Source') || '';
+  return flag === '1' || /^(iem|noaa)-/i.test(source);
+}
+function loadRadarTileViaFetch(url, t, img, finish) {
+  var controller = typeof AbortController === 'function' ? new AbortController() : null;
+  t.abort = controller;
+  function current() { return t.loading && t.img === img; }
+  // Use the browser HTTP cache (RainViewer max-age=3600, fallback max-age=90); cached
+  // responses keep their X-Radar-* headers, so fallback labelling still works.
+  var opts = { credentials: 'same-origin' };
+  if (controller) opts.signal = controller.signal;
+  var pending;
+  try { pending = fetch(url, opts); } catch (e) { pending = Promise.reject(e); }
+  Promise.resolve(pending).then(function (r) {
+    if (!current()) return null;
+    if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status));
+    var fallback = radarResponseIsFallback(r.headers);
+    return r.blob().then(function (blob) {
+      if (!current()) return;
+      if (!blob || !blob.size) throw new Error('Empty radar tile');
+      t.radarFallback = fallback;
+      var objectUrl = URL.createObjectURL(blob);
+      t.objectUrl = objectUrl;
+      img.src = objectUrl;
+    });
+  }).catch(function () {
+    if (current()) finish(false, false);
+  });
 }
 function resetTileRetries() {
   Object.keys(tiles).forEach(function (url) {
@@ -265,6 +324,7 @@ function pruneTiles() {
     var key = keys[i], t = tiles[key];
     if (t.loading) continue;
     tileDecodedBytes -= t.bytes || 0;
+    releaseTileObjectUrl(t);
     delete tiles[key]; count--;
   }
 }
@@ -282,14 +342,20 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
   ctx.save();
   ctx.globalAlpha = alpha;
   if (filter) ctx.filter = filter;
+  /* v31 polish: translucent raster layers (radar, night lights, sectional)
+     snap tile edges to device pixels and no longer overdraw by 0.6 px, so
+     neighbouring tiles meet without darker/lighter seam lines. */
+  var snap = function (v) { return Math.round(v * DPR) / DPR; };
   var missing = 0, total = 0;
   for (var ty = y0; ty <= y1; ty++) {
     for (var tx = x0; tx <= x1; tx++) {
       var wx = ((tx % n) + n) % n;
       total++;
       var img = tile(urlFn(z, wx, ty));
-      var sx = W / 2 + (tx - cx) * size, sy = H / 2 + (ty - cy) * size;
-      if (img) ctx.drawImage(img, sx, sy, size + 0.6, size + 0.6);
+      if (img && kind === 'rain' && radarTileIsFallback(urlFn(z, wx, ty), img)) radarFallback = true;
+      var sx0 = W / 2 + (tx - cx) * size, sy0 = H / 2 + (ty - cy) * size;
+      var sx = snap(sx0), sy = snap(sy0), sw = snap(sx0 + size) - sx, sh = snap(sy0 + size) - sy;
+      if (img) ctx.drawImage(img, sx, sy, sw, sh);
       else {
         missing++;
         /* fall back to a parent tile so panning never shows blank holes */
@@ -297,8 +363,9 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
           var pn = Math.pow(2, z - up); if (z - up < 1) break;
           var pimg = tile(urlFn(z - up, Math.floor(wx / Math.pow(2, up)), Math.floor(ty / Math.pow(2, up))));
           if (pimg) {
+            if (kind === 'rain' && radarTileIsFallback(urlFn(z - up, Math.floor(wx / Math.pow(2, up)), Math.floor(ty / Math.pow(2, up))), pimg)) radarFallback = true;
             var f = Math.pow(2, up), ox = (wx % f) / f * 256, oy = (ty % f) / f * 256;
-            ctx.drawImage(pimg, ox, oy, 256 / f, 256 / f, sx, sy, size + 0.6, size + 0.6);
+            ctx.drawImage(pimg, ox, oy, 256 / f, 256 / f, sx, sy, sw, sh);
             break;
           }
         }
@@ -587,7 +654,7 @@ var newestAircraftStamp = Object.create(null), lastAircraftScanEmpty = false;
 var aircraftRetryAt = 0;
 function aircraftSource(response) {
   var raw = response.headers && response.headers.get('X-Flight-Aircraft-Source');
-  return raw === 'adsb.lol' || raw === 'airplanes.live' ? raw : 'Aircraft feed';
+  return raw === 'adsb.lol' || raw === 'airplanes.live' || raw === 'adsb.fi' ? raw : 'Aircraft feed';
 }
 function liveAircraftStale(a, now) {
   return positionStale(a, now) || (!feedOk && feedFails > 0);
@@ -677,7 +744,7 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
     a.lat = r.lat; a.lon = r.lon;
     a.seenPos = posAge;
     a.seenAt = posAt;
-    a.positionSource = prov === 'adsb.lol' || prov === 'airplanes.live' ? prov : '';
+    a.positionSource = prov === 'adsb.lol' || prov === 'airplanes.live' || prov === 'adsb.fi' ? prov : '';
     a.missing = false;
     a.lastSeen = now;
     if (changed || !a.trail.length) {
@@ -707,7 +774,16 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
     /* v30: restriction-only notices appended by the relay carry no position;
        they revoke identities but do not make an empty scan non-empty. */
     lastAircraftScanEmpty = !list.some(function (row) {
-      return row && Number.isFinite(row.lat) && Number.isFinite(row.lon);
+      if (!row || typeof row.hex !== 'string') return false;
+      if (Number.isFinite(row.lat) && Number.isFinite(row.lon)) return true;
+      /* v31 HOLD: a genuine unpositioned aircraft is still a detection even
+         when restricted (dbFlags 8). Relay notices are compacted to identity
+         and restriction markers only; any other field (seen, rssi, ...) marks
+         a real scan row. */
+      if (!aircraftPrivacyRestricted(row)) return true;
+      return Object.keys(row).some(function (k) {
+        return k !== 'hex' && k !== 'dbFlags' && k !== 'type' && k !== 'flight';
+      });
     });
   }
   scanAlerts(now / 1000);
@@ -731,7 +807,7 @@ function requestAircraft(path) {
           delivered.search === path.slice(path.indexOf('?'));
       } catch (_) { /* No verified delivery origin. */ }
       return { data: data, source: source, quotaHold: quotaHold,
-        privacyEligible: sameOrigin && (source === 'adsb.lol' || source === 'airplanes.live') };
+        privacyEligible: sameOrigin && (source === 'adsb.lol' || source === 'airplanes.live' || source === 'adsb.fi') };
     });
   }).catch(function (error) {
     if (error && error.status === 429) noteAdsbQuota(error.retryAfter, Date.now());
@@ -797,7 +873,7 @@ function poll(ticket) {
     var received = Date.now();
     var stamp = typeof d.now === 'number' && Number.isFinite(d.now) ?
       (d.now >= 1e12 ? d.now : d.now >= 1e9 ? d.now * 1000 : 0) : 0;
-    var source = result.source, known = source === 'adsb.lol' || source === 'airplanes.live';
+    var source = result.source, known = source === 'adsb.lol' || source === 'airplanes.live' || source === 'adsb.fi';
     var invalidTime = !stamp || stamp > received || received - stamp > 30000;
     var obsolete = invalidTime || (known && stamp < (newestAircraftStamp[source] || 0));
     if (invalidTime) {
@@ -806,6 +882,9 @@ function poll(ticket) {
       feedOk = true; feedFails = 0; aircraftRetryAt = 0;
       if (known) newestAircraftStamp[source] = stamp;
     }
+    /* v31 HOLD: apply a privacyReset hold before ingest renders the detail
+       card, so an overflow reset cannot race an /api/route lookup. */
+    if (d.privacyReset === true) recordLiveReplay(d, received, true);
     ingest(d.ac, result.source, received, providerLagMs(d.now, received),
       { lat: +lat, lon: +lon, radius: dist, receivedAt: received }, obsolete);
     recordLiveReplay(d, received, obsolete);
@@ -1188,6 +1267,33 @@ function createObservedLayer(config) {
     }
     return false;
   }
+  /* v31: clouds are drawn as one mosaic at native tile resolution and then
+     scaled once with high-quality smoothing, so upscaled 2 km satellite pixels
+     blend smoothly and no seams appear between neighbouring tiles. */
+  var smoothCanvas = null;
+  function drawSmoothObserved(paints, cols, rows, size, opacity) {
+    if (!paints.length || !(cols > 0) || !(rows > 0)) return;
+    try {
+      if (!smoothCanvas) smoothCanvas = document.createElement('canvas');
+      var mw = cols * 256, mh = rows * 256;
+      if (smoothCanvas.width !== mw || smoothCanvas.height !== mh) { smoothCanvas.width = mw; smoothCanvas.height = mh; }
+      var mc = smoothCanvas.getContext && smoothCanvas.getContext('2d');
+      if (!mc) throw new Error('no mosaic context');
+      mc.clearRect(0, 0, mw, mh);
+      mc.imageSmoothingEnabled = false;
+      for (var i = 0; i < paints.length; i++) mc.drawImage(paints[i][0], paints[i][1] * 256, paints[i][2] * 256, 256, 256);
+      var originLeft = paints[0][3] - paints[0][1] * size, originTop = paints[0][4] - paints[0][2] * size;
+      ctx.save(); ctx.globalAlpha = opacity;
+      ctx.imageSmoothingEnabled = true;
+      if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(smoothCanvas, 0, 0, mw, mh, originLeft, originTop, cols * size, rows * size);
+      ctx.restore();
+    } catch (_) {
+      ctx.save(); ctx.globalAlpha = opacity; ctx.imageSmoothingEnabled = true;
+      for (var j = 0; j < paints.length; j++) ctx.drawImage(paints[j][0], paints[j][3], paints[j][4], size, size);
+      ctx.restore();
+    }
+  }
   function draw() {
     visible = null;
     if (!(S.layers & config.layer) || !weatherFresh(weatherSourceMs(frame), config.maxAge)) return;
@@ -1197,7 +1303,7 @@ function createObservedLayer(config) {
     var ty0 = Math.floor(cy - H / 2 / size), ty1 = Math.ceil(cy + H / 2 / size) - 1;
     var y0 = Math.max(0, ty0), y1 = Math.min(n - 1, ty1);
     var state = { frame: frame, total: 0, ready: 0, full: 0, covered: 0, present: false, unknown: false, failed: 0, clipped: y0 !== ty0 || y1 !== ty1 };
-    ctx.save(); ctx.globalAlpha = config.opacity; ctx.imageSmoothingEnabled = false;
+    var paints = [];
     for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) {
       state.total++;
       var tile = lookup(z, ((x % n) + n) % n, y);
@@ -1208,12 +1314,19 @@ function createObservedLayer(config) {
       var value = tile.value;
       state.ready++; state.covered += value.coverage !== 'none' ? 1 : 0;
       state.full += value.coverage === 'full' ? 1 : 0;
-      var inView = tilePresentInView(value, (x - cx) * size + W / 2, (y - cy) * size + H / 2, size);
+      var left = (x - cx) * size + W / 2, top = (y - cy) * size + H / 2;
+      var inView = tilePresentInView(value, left, top, size);
       if (inView === null) state.unknown = true;
       else state.present = state.present || inView;
-      if (value.img) ctx.drawImage(value.img, (x - cx) * size + W / 2, (y - cy) * size + H / 2, size, size);
+      if (value.img) paints.push([value.img, x - x0, y - y0, left, top]);
     }
-    ctx.restore(); visible = state;
+    if (config.smooth) drawSmoothObserved(paints, x1 - x0 + 1, y1 - y0 + 1, size, config.opacity);
+    else {
+      ctx.save(); ctx.globalAlpha = config.opacity; ctx.imageSmoothingEnabled = false;
+      for (var k = 0; k < paints.length; k++) ctx.drawImage(paints[k][0], paints[k][3], paints[k][4], size, size);
+      ctx.restore();
+    }
+    visible = state;
   }
   function status() {
     var stamp = weatherSourceMs(frame), last = weatherSourceMs(highWater), label = config.label;
@@ -1240,11 +1353,11 @@ function createObservedLayer(config) {
 var observedPrecip = createObservedLayer({
   layer: PRECIP_LAYER, maxAge: 600000, opacity: 0.72, label: 'Precip',
   endpoint: '/api/observed-precip', tileBase: '/tiles/precip/',
-  coverageHeader: 'X-Precip-Coverage', presentHeader: 'X-Precip-Wet',
+  coverageHeader: 'X-Precip-Coverage', presentHeader: 'X-Precip-Wet', smooth: true,
   noCoverage: 'no radar coverage', clear: 'no precipitation detected'
 });
 var observedCloud = createObservedLayer({
-  layer: CLOUD_LAYER, maxAge: 900000, opacity: 1, label: 'Clouds',
+  layer: CLOUD_LAYER, maxAge: 900000, opacity: 1, label: 'Clouds', smooth: true,
   endpoint: '/api/observed-cloud', tileBase: '/tiles/cloud/',
   coverageHeader: 'X-Cloud-Coverage', presentHeader: 'X-Cloud-Present',
   noCoverage: 'no satellite coverage', clear: 'no clouds detected'
@@ -1296,7 +1409,17 @@ function drawSectional() {
   ctx.restore();
 }
 
+function radarTileIsFallback(url, img) {
+  // Radar tiles served by the IEM/NOAA fallback carry X-Radar-Fallback: 1 (and
+  // X-Radar-Source: iem-.../noaa-...); their observation time is not the RainViewer
+  // frame time. The flag is stored on the tile record when its response headers are
+  // read, so it never depends on performance resource-timing entries.
+  var t = tiles[url];
+  return !!(t && t.ok && t.img === img && t.radarFallback);
+}
+var radarFallback = false;
 function drawRain() {
+  radarFallback = false;
   if (!S.rain) return;
   if (!rainInfo || !rainInfo.frame || !weatherFresh(weatherSourceMs(rainInfo.frame.time), 1200000)) { radarCoverage = 0; return; }
   var path = rainInfo.frame.path;
@@ -1652,7 +1775,8 @@ function updateTrafficText() {
   else if (count) status = count + (controlsOpen ? ' aircraft in map area' : ' aircraft shown');
   else if (feedOk && lastAircraftScanEmpty && !trafficCoverageNotice())
     status = 'No aircraft detected in this search';
-  else if (order.length) status = 'No current aircraft shown';
+  else if (order.length || (feedOk && !lastAircraftScanEmpty && !trafficCoverageNotice()))
+    status = 'No current aircraft shown';  /* v31: unpositioned detections are not "zero aircraft" */
   else if (trafficCoverageNotice()) status = 'Aircraft coverage not confirmed';
   if ($('traffic').textContent !== status) $('traffic').textContent = status;
 }
@@ -1666,7 +1790,7 @@ function updateChrome() {
   $('btn-rain').innerHTML = !S.rain ? 'Weather radar<br>Off' : S.rain === 1 ? 'Weather radar<br>On (45%)' : 'Weather radar<br>On (75%)';
   $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
   var online = navigator.onLine !== false;
-  $('btm-wifi').textContent = !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online (same-origin proxy)');
+  $('btm-wifi').textContent = !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online');
   var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
   $('home-current').textContent = 'Current home: ' + homeLine;
   $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
@@ -1717,6 +1841,46 @@ function registrationLabel(v) {
 }
 
 /* ---------------------------------------------------------------- details (flight_aircraft_detail parity) */
+/* v31: on-demand airline & callsign-route lookup for a selected commercial
+   flight. Never queried for private, restricted, or withheld identities. */
+var routeCache = Object.create(null), routePending = Object.create(null), routeOrder = [], routeRetryAt = Object.create(null);
+function routeLookupCallsign(a) {
+  if (!a || a.detailRestricted || replayHistory.identityHeld(a.hex, Date.now())) return '';
+  if (typeof a.hex !== 'string' || !/^[a-f0-9]{6}$/i.test(a.hex)) return '';
+  var cs = typeof a.callsign === 'string' ? a.callsign.trim().toUpperCase() : '';
+  if (!/^[A-Z]{3}[0-9][A-Z0-9]{0,4}$/.test(cs)) return '';
+  /* v31 HOLD: whole-token privacy labels only, so PIA123 (Pakistan
+     International Airlines) is still looked up. */
+  if (/^(?:BLOCKED|MASKED|REDACTED|PRIVATE|LADD|PIA)(?:\b|[_-])/.test(cs)) return '';
+  return cs;
+}
+function routeAirportCode(ap) {
+  if (!ap || typeof ap !== 'object') return '';
+  var code = typeof ap.icao_code === 'string' && ap.icao_code ? ap.icao_code : ap.iata_code;
+  return typeof code === 'string' ? code.replace(/[^A-Z0-9]/gi, '').toUpperCase().slice(0, 4) : '';
+}
+function routeLine(cs) {
+  var r = routeCache[cs];
+  if (!r) return '';
+  var from = routeAirportCode(r.origin), to = routeAirportCode(r.destination);
+  if (!from || !to) return '';
+  var airline = typeof r.airline === 'string' ? r.airline.replace(/[\r\n]+/g, ' ').trim().slice(0, 60) : '';
+  return (airline ? airline + ' · ' : '') + from + ' → ' + to + ' (callsign route)';
+}
+function requestRoute(cs) {
+  if (!cs || cs in routeCache || routePending[cs] || (routeRetryAt[cs] && Date.now() < routeRetryAt[cs])) return;
+  routePending[cs] = true;
+  fetch(API + '/api/route?callsign=' + encodeURIComponent(cs), { cache: 'no-store' }).then(function (res) {
+    if (res.status === 200) return res.json();
+    if (res.status === 404 || res.status === 400) return null;
+    throw new Error('route unavailable');
+  }).then(function (data) {
+    routeCache[cs] = data && data.kind === 'callsign-route' ? data : null;
+    routeOrder.push(cs);
+    if (routeOrder.length > 64) delete routeCache[routeOrder.shift()];
+  }).catch(function () { routeRetryAt[cs] = Date.now() + 60000; /* unavailable: omit quietly */ })
+    .then(function () { delete routePending[cs]; if (selected && aircraft[selected]) renderDetail(); });
+}
 function renderDetail() {
   var a = aircraft[selected];
   if (!a) return;
@@ -1741,6 +1905,12 @@ function renderDetail() {
   var following = followHex === a.hex;
   var info = [];
   if (!a.detailRestricted && a.reg) info.push('Registration ' + a.reg);
+  var routeCs = replay ? '' : routeLookupCallsign(a);
+  if (routeCs) {
+    requestRoute(routeCs);
+    var routeText = routeLine(routeCs);
+    if (routeText) info.push(routeText);
+  }
   if (following) info.push('Following: path shows last ' + followTrail.length + ' positions');
   var source = $('detail-source'), footer = info.join('\n');
   if (source.textContent !== footer) source.textContent = footer;
@@ -1842,11 +2012,12 @@ var reportRecords = new Map(), shownReport = null, reportInvalid = false;
 function updateReportAge() {
   if (!shownReport) return;
   var entry = shownReport, freshness = 'Source time unverified';
+  var reportSource = entry.source || REPORT_SOURCE[entry.tab];
   if (entry.stamp) freshness = (entry.tab === 'metar' ? 'Observation ' : 'Issue ') + weatherUTC(entry.stamp) +
     (entry.tab === 'metar' && !weatherFresh(entry.stamp, 5400000) ? ' · stale' : '');
   if (entry.retained) freshness += ' · older response ignored';
   var out = $('weather-report');
-  var label = entry.station + '  ' + entry.tab.toUpperCase() + '\n' + REPORT_SOURCE[entry.tab] + '\n' + freshness +
+  var label = entry.station + '  ' + entry.tab.toUpperCase() + '\n' + reportSource + '\n' + freshness +
     (entry.tab === 'atis' ? '\nNOT FOR OPERATIONAL USE' : '') + '\n\n' + entry.text;
   if (out.textContent !== label) out.textContent = label;
 }
@@ -1863,7 +2034,7 @@ function showReport() {
   };
   apiOperation('/api/weather-report?type=' + tab + '&ids=' + want, function (r) { return r.text(); }).then(function (body) {
     if (!current()) return;
-    var text = body, stamp = 0;
+    var text = body, stamp = 0, reportFrom = '';
     if (tab === 'metar' || tab === 'taf') {
       try {
         var arr = JSON.parse(body);
@@ -1872,6 +2043,9 @@ function showReport() {
             return { text: x.rawOb || x.rawTAF, stamp: weatherSourceMs(tab === 'metar' ? x.obsTime : x.issueTime) };
           }).sort(function (a, b) { return b.stamp - a.stamp; });
           stamp = rows[0] ? rows[0].stamp : 0;
+          // Fallback reports (NOAA tgftp / IEM) name their real source.
+          var named = arr.find(function (x) { return x && typeof x.source === 'string' && /^[A-Za-z0-9 .\/-]{1,48}$/.test(x.source); });
+          reportFrom = named ? named.source : '';
           // Show only the timestamped newest reports together; never attach
           // the newest observation clock to older or unknown reports.
           text = rows.filter(function (r) { return r.stamp === stamp; }).map(function (r) { return r.text; }).join('\n\n');
@@ -1883,7 +2057,7 @@ function showReport() {
     if (previous && stamp && stamp < previous.stamp) {
       shownReport = Object.assign({}, previous, { retained: true });
     } else {
-      shownReport = { station: want, tab: tab, stamp: stamp, text: text.trim() };
+      shownReport = { station: want, tab: tab, stamp: stamp, text: text.trim(), source: reportFrom };
       if (stamp) {
         reportRecords.delete(key); reportRecords.set(key, shownReport);
         if (reportRecords.size > 12) reportRecords.delete(reportRecords.keys().next().value);
@@ -2113,7 +2287,7 @@ $('btn-wifi').addEventListener('click', function () {
   var aircraftStatus;
   if (navigator.onLine === false || !feedOk || !lastUpdate) aircraftStatus = 'unavailable';
   else if (Date.now() - lastUpdate + lastSourceLagMs > 60000) aircraftStatus = 'stale';
-  else if (provider === 'adsb.lol' || provider === 'airplanes.live') aircraftStatus = provider + ' via proxy';
+  else if (provider === 'adsb.lol' || provider === 'airplanes.live' || provider === 'adsb.fi') aircraftStatus = provider + ' via proxy';
   else aircraftStatus = 'responding (provider unverified)';
   $('notice-text').textContent = 'Connection\n\n' + $('btm-wifi').textContent + '\nAircraft feed: ' + aircraftStatus +
     '\n\nOn the 7B this button opens Wi-Fi setup. On iPhone and iPad, Wi-Fi is managed in iOS Settings.';
@@ -2181,6 +2355,27 @@ document.addEventListener('visibilitychange', function () {
     if (downAt) finishMapGesture();
   }
 });
+function healStuckMapGesture() {
+  replayPointer = null;
+  if (downAt) finishMapGesture();
+}
+window.addEventListener('blur', healStuckMapGesture);
+window.addEventListener('pagehide', healStuckMapGesture);
+document.addEventListener('touchcancel', function () { if (downAt) finishMapGesture(); }, { passive: true });
+/* A release delivered outside the canvas (capture lost or never taken) still ends the contact. */
+document.addEventListener('pointerup', function (e) {
+  if (!downAt || e.target === canvas) return;
+  var id = e.pointerId;
+  if (pinch) {
+    if (id === downAt.id) pinch.firstUp = true;
+    else if (id === pinch.id) pinch.secondUp = true;
+    else return;
+    if (pinch.firstUp && pinch.secondUp) finishMapGesture();
+  } else if (id === downAt.id) finishMapGesture();
+}, true);
+document.addEventListener('pointercancel', function (e) {
+  if (downAt && e.target !== canvas && (e.pointerId === downAt.id || (pinch && e.pointerId === pinch.id))) finishMapGesture();
+}, true);
 
 /* Keep a finger-drag inside a panel on that panel. The map canvas uses touch-action: none. */
 ['sheet', 'weather-panel', 'detail-panel', 'control-stack', 'layers-panel', 'toolbar'].forEach(function (id) {
@@ -2253,6 +2448,11 @@ function endMapGestureForModeChange() {
   if (changed) { resetRangeLayers(); persist(); }
 }
 canvas.addEventListener('pointerdown', function (e) {
+  /* v31: iOS Safari can drop pointerup/pointercancel (system gestures, app
+     switches, multi-touch transitions). A new primary pointer means every
+     earlier contact has ended, so discard the orphaned gesture instead of
+     ignoring the touch (which locked portrait drag/pinch until rotation). */
+  if (downAt && e.isPrimary === true) finishMapGesture();
   if (downAt) {
     cancelMapHold();
     if (downAt.held || pinch || downAt.type !== 'touch' || e.pointerType !== 'touch' || e.pointerId === downAt.id) return;
@@ -2386,7 +2586,8 @@ function updateWeatherDataStatus() {
       else if (state === 'empty') msg.push('Radar: no frames');
       else if (state === 'stale' || radarTime && !weatherFresh(radarTime, 1200000)) msg.push('Radar stale' + (radarTime ? ' · ' + weatherUTC(radarTime) : ''));
       else if (!radarTime) msg.push('Radar unavailable');
-      else msg.push('Radar frame ' + weatherUTC(radarTime) + (radarCoverage === 0 ? ' · coverage unconfirmed' : radarCoverage < 1 ? ' · partial tiles' : ' · coverage varies'));
+      else if (radarFallback) msg.push('Radar fallback (IEM/NOAA) · observation time unverified' + (radarCoverage < 1 ? ' · partial tiles' : ''));
+      else msg.push('Radar ' + weatherUTC(radarTime) + (radarCoverage === 0 ? ' · coverage unconfirmed' : radarCoverage < 1 ? ' · partial tiles' : ''));
     }
     if (showCloudCredit) msg.push(observedCloud.status());
     if (showPrecipCredit) msg.push(observedPrecip.status());
