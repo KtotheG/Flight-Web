@@ -1,0 +1,297 @@
+'use strict';
+/* v35 comprehensive real-Chromium iPhone/iPad audit (Keith's Dec 21 v34 iPhone portrait screenshots + 13 s recording).
+ * Viewports: 375x812 DPR3, 390x844 DPR3, 844x390 DPR3, 932x430 DPR3, 768x1024 DPR2.
+ *  1. Layout fill: map canvas starts at the top-bar bottom and the footer ends at the viewport bottom
+ *     (|map top - topbar bottom| <= 1, |viewport height - footer bottom| <= 1) at rest, after a real touch
+ *     pinch + pan, and after an orientation change.
+ *  2. Footer/top-bar text: zero truncation (scrollWidth <= clientWidth + 1) in Online, Retrying,
+ *     Feed stale and Offline states; top-bar buttons never clipped or overlapping.
+ *  3. Tile sharpness: photo mode at 9.9 NM and chart mode at 45 NM request DPR-aware tile zooms
+ *     (upscale of native tile pixels <= 1.5x unless the source maximum zoom is reached).
+ *  4. HUD exclusion: placed callsign labels never intersect FREE MAP / Home, Controls, status pills or banners.
+ *  5. FREE MAP pan/zoom rescan: panning away requests /api/adsb for the new centre and the
+ *     "Outside last ADS-B search: not scanned" pill clears once data arrives.
+ *  6. Panels: FIND, Replay, ALERT, EMRG, WX, RANGE, SETTINGS, Controls open without horizontal overflow
+ *     and with their controls inside the viewport.
+ * Run: node tests/v35-iphone-comprehensive-audit.cjs [web dir] */
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), zlib = require('node:zlib');
+const root = path.resolve(process.argv[2] || path.join(__dirname, '../web'));
+const passes = [];
+const HOME = { lat: 32.12, lon: -110.94 };
+const VIEWPORTS = [
+  { width: 375, height: 812, dpr: 3 }, { width: 390, height: 844, dpr: 3 },
+  { width: 844, height: 390, dpr: 3 }, { width: 932, height: 430, dpr: 3 },
+  { width: 768, height: 1024, dpr: 2 },
+];
+
+function crc32(buf) { let c, crc = 0xffffffff; for (let n = 0; n < buf.length; n++) { c = (crc ^ buf[n]) & 0xff; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; crc = (crc >>> 8) ^ c; } return (crc ^ 0xffffffff) >>> 0; }
+function chunk(type, data) { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const td = Buffer.concat([Buffer.from(type), data]); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td)); return Buffer.concat([len, td, crc]); }
+function png(rgba) {
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(256, 0); ihdr.writeUInt32BE(256, 4); ihdr[8] = 8; ihdr[9] = 6;
+  const row = Buffer.alloc(1 + 256 * 4); for (let x = 0; x < 256; x++) { row[1 + x * 4] = rgba[0]; row[2 + x * 4] = rgba[1]; row[3 + x * 4] = rgba[2]; row[4 + x * 4] = rgba[3]; }
+  const raw = Buffer.concat(Array.from({ length: 256 }, () => row));
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+const SATELLITE = png([150, 140, 110, 255]);
+const CHART = png([225, 215, 170, 255]);
+
+function fleet(q, n = 30) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const ang = i * 2.399963, rr = (q.dist || 40) * (0.08 + 0.9 * ((i * 7) % n) / n);
+    out.push({ hex: 'a35' + String(100 + i), flight: 'SWA' + (3000 + i), lat: q.lat + Math.cos(ang) * rr / 60, lon: q.lon + Math.sin(ang) * rr / (60 * Math.cos(q.lat * Math.PI / 180)),
+      alt_baro: 5000 + i * 300, gs: 250, track: (i * 37) % 360, seen: 0, seen_pos: 0, category: 'A3' });
+  }
+  return out;
+}
+
+async function open(browser, vp, settings, opts = {}) {
+  const origin = 'https://v35.test';
+  const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: vp.dpr, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const page = await context.newPage(), errors = [], reqs = { eox: [], sectional: [], adsb: [] };
+  const mode = { adsbFail: false };
+  page.on('pageerror', e => errors.push(e.message));
+  await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), settings);
+  await page.route('**/*', async r => {
+    const u = new URL(r.request().url());
+    if (u.origin !== origin) return r.abort();
+    if (u.pathname === '/api/adsb') {
+      const q = { lat: +u.searchParams.get('lat'), lon: +u.searchParams.get('lon'), dist: +u.searchParams.get('dist') };
+      if (mode.adsbFail) return r.fulfill({ status: 502, json: { error: 'upstream unavailable' } });
+      reqs.adsb.push(q);
+      return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: fleet(q, opts.planes ?? 30) } });
+    }
+    if (u.pathname.startsWith('/tiles/eox/')) { reqs.eox.push(u.pathname); return r.fulfill({ contentType: 'image/png', body: SATELLITE }); }
+    if (u.pathname.startsWith('/tiles/sectional/')) { reqs.sectional.push(u.pathname); return r.fulfill({ contentType: 'image/png', body: CHART }); }
+    if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+    const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+    return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(2500);
+  return { context, page, errors, reqs, mode };
+}
+
+const geom = page => page.evaluate(() => {
+  const rect = el => { const b = el.getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom, w: b.width, h: b.height }; };
+  const byId = id => rect(document.getElementById(id));
+  const vis = el => !!el && !el.classList.contains('hidden') && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const text = [];
+  document.querySelectorAll('#bottom span, #topbar button').forEach(e => {
+    if (e.getBoundingClientRect().width > 0) text.push({ id: e.id, text: e.textContent.trim(), sw: e.scrollWidth, cw: e.clientWidth });
+  });
+  const hud = ['follow-chip', 'btn-controls', 'btn-rain', 'banner', 'map-coverage', 'weather-data-pill', 'replay-panel']
+    .map(id => document.getElementById(id)).filter(vis).map(e => ({ id: e.id, ...rect(e) }));
+  const cov = document.getElementById('map-coverage');
+  return { vw: innerWidth, vh: innerHeight, app: byId('app'), topbar: byId('topbar'), bottom: byId('bottom'), canvas: byId('radar'), text, hud,
+    coverage: cov.classList.contains('hidden') ? '' : cov.textContent,
+    labels: window.FlightWeb.labels(), view: window.FlightWeb.state().view,
+    docSW: document.documentElement.scrollWidth, bodySW: document.body.scrollWidth };
+});
+const hits = (a, b) => a.x < b.r - 0.5 && a.x + a.w > b.l + 0.5 && a.y < b.b - 0.5 && a.y + a.h > b.t + 0.5;
+const overlapR = (a, b) => a.l < b.r - 0.5 && a.r > b.l + 0.5 && a.t < b.b - 0.5 && a.b > b.t + 0.5;
+
+function checkFill(g, label, phase) {
+  assert.ok(Math.abs(g.canvas.t - g.topbar.t) <= 1 || g.canvas.t <= 1, label + ' ' + phase + ' canvas anchored at top');
+  assert.ok(g.topbar.t <= 1, label + ' ' + phase + ' top bar at viewport top: ' + g.topbar.t);
+  assert.ok(Math.abs(g.vh - g.bottom.b) <= 1, label + ' ' + phase + ' footer flush with viewport bottom (dead band ' + (g.vh - g.bottom.b).toFixed(1) + ' px)');
+  assert.ok(Math.abs(g.vh - g.app.b) <= 1 && g.app.t <= 1, label + ' ' + phase + ' #app fills viewport: ' + JSON.stringify(g.app) + ' vh=' + g.vh);
+  assert.ok(g.canvas.b >= g.bottom.t - 1, label + ' ' + phase + ' canvas reaches the footer');
+}
+function checkText(g, label, state) {
+  for (const t of g.text) assert.ok(t.sw <= t.cw + 1, label + ' ' + state + ' text truncated: ' + JSON.stringify(t));
+}
+function checkLabels(g, label, phase) {
+  const bad = [];
+  for (const l of g.labels) for (const h of g.hud) if (hits(l, h)) bad.push({ label: l.text, hud: h.id });
+  assert.deepEqual(bad, [], label + ' ' + phase + ' aircraft labels overlap floating HUD controls: ' + JSON.stringify(bad));
+}
+
+async function touchPinch(page, cx, cy, from, to) {
+  await page.evaluate(async ({ cx, cy, from, to }) => {
+    const c = document.getElementById('radar');
+    const fire = (type, id, x, y) => c.dispatchEvent(new PointerEvent(type, { pointerId: id, pointerType: 'touch', isPrimary: id === 1, clientX: x, clientY: y, bubbles: true, button: 0 }));
+    fire('pointerdown', 1, cx - from / 2, cy); fire('pointerdown', 2, cx + from / 2, cy);
+    for (let i = 1; i <= 6; i++) { const s = from + (to - from) * i / 6; fire('pointermove', 1, cx - s / 2, cy); fire('pointermove', 2, cx + s / 2, cy); await new Promise(r => setTimeout(r, 30)); }
+    fire('pointerup', 1, cx - to / 2, cy); fire('pointerup', 2, cx + to / 2, cy);
+  }, { cx, cy, from, to });
+}
+async function pan(page, x, y, dx, dy) {
+  await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + dx, y + dy, { steps: 8 }); await page.mouse.up();
+}
+
+async function layoutAndStates(browser, vp) {
+  const label = vp.width + 'x' + vp.height;
+  const { context, page, errors, mode } = await open(browser, vp, { home: HOME, range: 459, photo: false, layers: 32 });
+  try {
+    let g = await geom(page);
+    checkFill(g, label, 'at rest');
+    checkText(g, label, 'Online');
+    assert.ok(/Online/.test(g.text.find(t => t.id === 'btm-wifi').text), label + ' online footer: ' + JSON.stringify(g.text));
+    const tb = g.text.filter(t => t.id !== 'btm-wifi');
+    const btns = await page.evaluate(() => [...document.querySelectorAll('#topbar button')].map(b => { const r = b.getBoundingClientRect(); return { id: b.id, l: r.left, t: r.top, r: r.right, b: r.bottom }; }));
+    for (const b of btns) assert.ok(b.l >= -0.5 && b.r <= g.vw + 0.5 && b.t >= -0.5, label + ' top-bar button outside viewport ' + JSON.stringify(b));
+    for (let i = 0; i < btns.length; i++) for (let j = i + 1; j < btns.length; j++) assert.ok(!overlapR(btns[i], btns[j]), label + ' top-bar buttons overlap ' + btns[i].id + '/' + btns[j].id);
+    void tb;
+    // Pinch in + pan (FREE MAP), then re-check fill and HUD/label collisions.
+    await touchPinch(page, vp.width / 2, vp.height / 2, 60, 150);
+    await page.waitForTimeout(1200);
+    await pan(page, vp.width / 2, vp.height / 2, -40, 30);
+    await page.waitForTimeout(1500);
+    g = await geom(page);
+    checkFill(g, label, 'after pinch+pan');
+    checkText(g, label, 'after pinch+pan');
+    checkLabels(g, label, 'after pinch+pan');
+    // Orientation change.
+    const flipped = { width: vp.height, height: vp.width };
+    await page.setViewportSize(flipped);
+    await page.waitForTimeout(1200);
+    g = await geom(page);
+    checkFill(g, label, 'after orientation change to ' + flipped.width + 'x' + flipped.height);
+    checkText(g, label, 'after orientation change');
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await page.waitForTimeout(1200);
+    g = await geom(page);
+    checkFill(g, label, 'after orientation restored');
+    // Feed failure -> Retrying / Feed stale.
+    mode.adsbFail = true;
+    await page.waitForTimeout(16000);
+    g = await geom(page);
+    const wifi = g.text.find(t => t.id === 'btm-wifi').text, age = g.text.find(t => t.id === 'btm-age').text;
+    assert.ok(/Retrying|retrying/.test(wifi), label + ' feed failure shows retrying state: ' + wifi);
+    checkText(g, label, 'Retrying/Feed stale (' + wifi + ' | ' + age + ')');
+    checkFill(g, label, 'feed failure');
+    // Offline.
+    await context.setOffline(true);
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await page.waitForTimeout(2500);
+    g = await geom(page);
+    checkText(g, label, 'Offline (' + g.text.find(t => t.id === 'btm-wifi').text + ')');
+    await context.setOffline(false);
+    assert.deepEqual(errors, [], label + ' page errors');
+    passes.push(label + ' fill at rest/pinch+pan/orientation, footer+topbar text untruncated in Online/Retrying/stale/Offline, HUD-label exclusion ok');
+  } finally { await context.close(); }
+}
+
+function zoomOf(list) { return list.map(p => +p.split('/')[3]).filter(Number.isFinite); }
+function idealZoom(vp, rangeNm, lat) {
+  const portrait = vp.height > vp.width;
+  const ppn = Math.min(vp.width, vp.height) * (portrait ? 0.40 : 0.415) / rangeNm;
+  const sc = ppn * (40075016.686 / 1852) * Math.max(0.05, Math.cos(lat * Math.PI / 180));
+  return Math.log2(sc * vp.dpr / 256);
+}
+async function tileSharpness(browser, vp) {
+  const label = vp.width + 'x' + vp.height;
+  // Photo mode at 9.9 NM.
+  let t = await open(browser, vp, { home: HOME, range: 99, photo: true, layers: 0 });
+  try {
+    await t.page.waitForTimeout(3500);
+    const zs = zoomOf(t.reqs.eox);
+    assert.ok(zs.length, label + ' photo tiles requested at 9.9 NM');
+    const z = Math.max(...zs), ideal = idealZoom(vp, 9.9, HOME.lat);
+    const want = Math.min(17, Math.ceil(ideal - 0.02));
+    assert.ok(z >= want, label + ' photo 9.9 NM requested z' + z + ', expected >= z' + want + ' (ideal ' + ideal.toFixed(2) + ')');
+    assert.ok(Math.pow(2, ideal - z) <= 1.5 || z >= 17, label + ' photo 9.9 NM overzoom ' + Math.pow(2, ideal - z).toFixed(2) + 'x at z' + z);
+    assert.deepEqual(t.errors, []);
+    passes.push(label + ' photo 9.9 NM tile z' + z + ' (ideal ' + ideal.toFixed(2) + ', upscale ' + Math.max(1, Math.pow(2, ideal - z)).toFixed(2) + 'x)');
+  } finally { await t.context.close(); }
+  // Chart mode at 45 NM: sectional native detail (max z12) or sharp satellite underneath when faded.
+  t = await open(browser, vp, { home: HOME, range: 450, photo: false, layers: 32 });
+  try {
+    await t.page.waitForTimeout(3500);
+    const sz = zoomOf(t.reqs.sectional), ez = zoomOf(t.reqs.eox);
+    const ideal = idealZoom(vp, 45, HOME.lat);
+    assert.ok(ez.length, label + ' satellite base requested underneath the Sectional at 45 NM');
+    const e = Math.max(...ez), wantE = Math.min(17, Math.ceil(ideal - 0.02));
+    assert.ok(e >= wantE, label + ' satellite base 45 NM requested z' + e + ', expected >= z' + wantE);
+    if (sz.length) {
+      const s = Math.max(...sz), wantS = Math.min(12, Math.ceil(ideal - 0.02));
+      assert.ok(s >= wantS, label + ' Sectional 45 NM requested z' + s + ', expected >= z' + wantS);
+    }
+    assert.deepEqual(t.errors, []);
+    passes.push(label + ' chart 45 NM sectional z' + (sz.length ? Math.max(...sz) : '-') + ', satellite base z' + e + ' (ideal ' + ideal.toFixed(2) + ')');
+  } finally { await t.context.close(); }
+}
+
+async function freeMapRescan(browser, vp) {
+  const label = vp.width + 'x' + vp.height;
+  const { context, page, errors, reqs } = await open(browser, vp, { home: HOME, range: 300, photo: false, layers: 32 });
+  try {
+    await page.waitForTimeout(1500);
+    const before = reqs.adsb.length;
+    // Pan far enough that the new centre leaves the previous search radius.
+    for (let i = 0; i < 3; i++) { await pan(page, vp.width * 0.8, vp.height * 0.5, -vp.width * 0.6, 0); await page.waitForTimeout(400); }
+    await page.waitForTimeout(3500);
+    const g = await geom(page);
+    const after = reqs.adsb.slice(before);
+    const match = after.find(q => Math.abs(q.lat - g.view.lat) < 0.05 && Math.abs(q.lon - g.view.lon) < 0.05);
+    assert.ok(match, label + ' FREE MAP pan rescans /api/adsb at the new centre ' + JSON.stringify(g.view) + ': ' + JSON.stringify(after));
+    assert.ok(!/not scanned/.test(g.coverage), label + ' "not scanned" pill stuck after FREE MAP pan rescan: ' + g.coverage);
+    await touchPinch(page, vp.width / 2, vp.height / 2, 150, 60);
+    await page.waitForTimeout(3500);
+    const g2 = await geom(page);
+    assert.ok(!/not scanned/.test(g2.coverage), label + ' "not scanned" pill stuck after FREE MAP pinch: ' + g2.coverage);
+    checkLabels(g2, label, 'FREE MAP');
+    assert.deepEqual(errors, []);
+    passes.push(label + ' FREE MAP pan/pinch rescanned new centre and cleared the not-scanned pill');
+  } finally { await context.close(); }
+}
+
+async function panels(browser, vp) {
+  const label = vp.width + 'x' + vp.height;
+  const { context, page, errors } = await open(browser, vp, { home: HOME, range: 250, photo: false, layers: 32 });
+  try {
+    const steps = [
+      ['FIND', '#btn-find', '#find'], ['Replay', '#btn-replay', '#replay-panel'], ['RANGE', '#btn-range', '#legend'],
+      ['SETTINGS', '#btn-settings', '#settings'], ['Controls', '#btn-controls', '#control-stack'],
+    ];
+    for (const [name, btn, panel] of steps) {
+      await page.click(btn);
+      await page.waitForTimeout(700);
+      const r = await page.evaluate(sel => {
+        const p = document.querySelector(sel);
+        const vw = innerWidth, vh = innerHeight;
+        const clipped = [];
+        if (p) p.querySelectorAll('button, input, select').forEach(e => {
+          const b = e.getBoundingClientRect();
+          if (b.width > 0 && b.height > 0 && (b.left < -1 || b.right > vw + 1)) clipped.push(e.id || e.textContent.trim());
+        });
+        const pb = p ? p.getBoundingClientRect() : null;
+        return { visible: !!p && !p.classList.contains('hidden') && pb.width > 0, clipped, docSW: document.documentElement.scrollWidth, vw, vh };
+      }, panel);
+      assert.ok(r.docSW <= r.vw, label + ' ' + name + ' horizontal overflow: ' + r.docSW + ' > ' + r.vw);
+      assert.deepEqual(r.clipped, [], label + ' ' + name + ' controls clipped horizontally: ' + JSON.stringify(r.clipped));
+      // close
+      if (name === 'Replay') await page.click('#replay-live').catch(() => {});
+      else if (name === 'Controls') await page.click('#btn-controls');
+      else await page.keyboard.press('Escape');
+      await page.evaluate(() => { document.querySelectorAll('#find, #legend, #settings').forEach(e => e.classList.add('hidden')); });
+      await page.waitForTimeout(300);
+    }
+    for (const id of ['#btn-alert', '#btn-emrg', '#btn-wx']) {
+      await page.click(id); await page.waitForTimeout(500);
+      const sw = await page.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+      assert.ok(sw[0] <= sw[1], label + ' ' + id + ' horizontal overflow');
+      await page.click(id); await page.waitForTimeout(300);
+    }
+    const g = await geom(page);
+    checkFill(g, label, 'after panels');
+    assert.deepEqual(errors, [], label + ' page errors');
+    passes.push(label + ' FIND/Replay/RANGE/SETTINGS/Controls/ALERT/EMRG/WX open without overflow or clipped controls');
+  } finally { await context.close(); }
+}
+
+(async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || undefined, args: ['--no-sandbox'] });
+  try {
+    for (const vp of VIEWPORTS) {
+      await layoutAndStates(browser, vp);
+      await tileSharpness(browser, vp);
+      await freeMapRescan(browser, vp);
+      await panels(browser, vp);
+    }
+  } finally { await browser.close(); }
+  for (const p of passes) console.log('PASS ' + p);
+  console.log('PASS v35 comprehensive audit: ' + passes.length + ' checks groups across ' + VIEWPORTS.length + ' viewports');
+})().catch(e => { for (const p of passes) console.log('PASS ' + p); console.error('FAIL ' + (e && e.stack || e)); process.exit(1); });

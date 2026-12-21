@@ -675,14 +675,19 @@ def api_adsb(p):
         primary_deadline = min(now + ADSB_PRIMARY_TIMEOUT, now + (total_deadline - now) * (ADSB_PRIMARY_TIMEOUT / ADSB_TOTAL_TIMEOUT))
         leg_token = _request_deadline.set(primary_deadline)
         notices = _PrivacyNotices()
+        primary_error = None
         try:
             primary_result = fetch(primary, ttl=3, honor_quota=True)
             if primary_result[0] != 204:
                 return (*primary_result, "adsb.lol")
             # Defensive: a bodyless aircraft response is never a scan.
         except Bad as e:
-            if e.status != 502:
+            # v35: a primary provider quota rejection (429) or any other primary
+            # failure must still fail over to airplanes.live and adsb.fi instead
+            # of reporting the aircraft feed unavailable while backups are healthy.
+            if e.status not in (502, 429):
                 raise
+            primary_error = e
             notices = getattr(e, "privacy_notices", None) or notices
         finally:
             _request_deadline.reset(leg_token)
@@ -739,6 +744,13 @@ def api_adsb(p):
                     return (200, "application/json", body, source)
             if getattr(backup_error, "status", None) == 429 and e.status == 429:
                 e.retry_after = _longer_retry_after(backup_error.retry_after, e.retry_after)
+            if primary_error is not None and primary_error.status == 429:
+                # v35: every provider failed and the primary was quota limited;
+                # surface the quota hold so the browser backs off instead of hammering.
+                if e.status != 429:
+                    e = Bad("too many requests", 429, "aircraft provider quota", primary_error.retry_after or "60")
+                else:
+                    e.retry_after = _longer_retry_after(primary_error.retry_after, e.retry_after)
             # v31 HOLD: a bare raise here re-raised the secondary's error; report
             # the chosen final error (a tertiary 429 keeps its Retry-After).
             raise e

@@ -141,11 +141,13 @@ class V29RelayTests(TestCase):
         self.assertEqual((result[0], result[3]), (200, "adsb.lol"))
         self.assertEqual(calls, ["api.adsb.lol"])
 
-    def test_primary_quota_still_never_fails_over(self):
+    def test_primary_quota_fails_over_to_backup(self):
+        # v35: a primary 429 must fail over to the free backups instead of
+        # leaving the iPhone on "Feed stale" / "not scanned" while they are healthy.
         quota = HTTPError("https://api.adsb.lol/", 429, "quota", {"Retry-After": "17"}, None)
         result, calls = self.relay(249, quota, lambda: _Response(b'{"ac":[],"now":%d}' % STAMP))
-        self.assertEqual((result.status, result.retry_after), (429, "17"))
-        self.assertEqual(calls, ["api.adsb.lol"])
+        self.assertEqual((result[0], result[3]), (200, "airplanes.live"))
+        self.assertEqual(calls, ["api.adsb.lol", "api.airplanes.live"])
 
     def test_same_origin_proxy_sends_no_wildcard_cors(self):
         self.assertNotIn("Access-Control-Allow-Origin", inspect.getsource(server.Handler._send))

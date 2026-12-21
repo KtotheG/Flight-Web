@@ -137,10 +137,10 @@ class AdsbFailoverAuditTests(TestCase):
         self.assertEqual(caught.exception.status, 502)
         self.assertEqual(open_upstream.call_count, 3)  # v31 tertiary adsb.fi is tried before unavailable
 
-    def test_quota_never_fails_over(self):
+    def test_quota_fails_over_and_surfaces_when_all_limited(self):
         def provider(req, timeout):
             raise HTTPError(req.full_url, 429, "quota", {"Retry-After": "31"}, None)
         with patch.object(server, "_open_upstream", side_effect=provider) as open_upstream, self.assertRaises(server.Bad) as caught:
             _query(230)
         self.assertEqual((caught.exception.status, caught.exception.retry_after), (429, "31"))
-        open_upstream.assert_called_once()
+        self.assertEqual(open_upstream.call_count, 3)  # v35: primary 429 tries airplanes.live and adsb.fi first

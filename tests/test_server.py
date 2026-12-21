@@ -132,7 +132,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertAlmostEqual(json.loads(body)["lat"], 32.22)
 
-    def test_adsb_provider_quota_surfaces_and_does_not_fallback(self):
+    def test_adsb_provider_quota_fails_over_then_surfaces_when_all_limited(self):
         for header, expected in (("60", "60"), ("Sun, 20 Dec 2026 07:27:00 GMT", "Sun, 20 Dec 2026 07:27:00 GMT"), ("unavailable", "60")):
             source_headers = Message()
             source_headers["Retry-After"] = header
@@ -150,7 +150,10 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(caught.exception.headers.get("Retry-After"), expected)
             self.assertEqual(json.loads(caught.exception.read()), {"error": "too many requests"})
             caught.exception.close()
-            self.assertEqual(calls, ["https://api.adsb.lol/v2/lat/32.1161/lon/-110.9410/dist/17"])
+            # v35: primary quota rejection fails over to both free backups before surfacing 429.
+            self.assertEqual(calls, ["https://api.adsb.lol/v2/lat/32.1161/lon/-110.9410/dist/17",
+                                     "https://api.airplanes.live/v2/point/32.1161/-110.9410/17",
+                                     "https://opendata.adsb.fi/api/v2/lat/32.1161/lon/-110.9410/dist/17"])
 
     def test_defensive_source_scope(self):
         status, headers, _ = self.get("/api/adsb?lat=32&lon=-110&dist=10", all_headers=True)

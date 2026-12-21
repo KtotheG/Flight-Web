@@ -17,7 +17,7 @@
   --side: 388px;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; color: var(--text);
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #06121f; /* v35: any residual gap matches the chrome instead of a black strip */ color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 14px;
   -webkit-text-size-adjust: 100%; -webkit-user-select: none; user-select: none; }
 /* v34: stretch #app from top to bottom of the viewport (top+bottom: 0). The old fixed
@@ -363,3 +363,12 @@ body.vv-narrow.portrait #weather-panel .btn.small, body.vv-narrow.portrait #weat
   body.portrait .tb { letter-spacing: -0.2px; }
 }
 body.vv-narrow.portrait .tb { letter-spacing: -0.2px; }
+
+/* v35: iPhone portrait footer — every status fits without ellipsis. Items size to
+   their content and share the row; compact wording is chosen in app.js. */
+body.portrait #bottom { justify-content: space-between; }
+body.portrait #bottom span { flex: 0 1 auto; min-width: 0; padding: 0 6px; text-overflow: clip; }
+body.portrait #btm-range { margin-left: auto; }
+@media (max-width: 430px) and (orientation: portrait) {
+  body.portrait #bottom span { padding: 0 5px; font-size: 11px; }
+}

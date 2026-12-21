@@ -107,6 +107,7 @@ var view = { lat: 0, lon: 0 };           /* camera centre */
 var followLocked = false, acquireStart = 0, acquireFrom = null, freeMap = false;
 var provider = '', lastUpdate = 0, lastSourceLagMs = 0, feedOk = false, feedFails = 0;
 var pendingAircraft = new Map(), adsbRetryUntil = 0, lastAircraftCoverage = null;
+var forcedViewportScan = false;
 var pollTimer = null, pollGeneration = 0, lastFrame = 0, sweepPhase = 0;
 var controlsOpen = false, wxTab = 'metar', station = '';
 var banner = null;
@@ -391,11 +392,16 @@ function pruneTiles() {
 }
 setInterval(pruneTiles, 15000);
 
+/* v35: DPR-aware tile zoom. Pick the smallest zoom whose native pixels are at least
+   the device pixels on screen (ceil), so Retina iPhones never show upscaled tiles
+   while a sharper native level exists; only the source max zoom can force upscaling. */
+function idealTileZoom() { return Math.log(scale() * DPR / 256) / Math.LN2; }
+function tileZoomFor(minZ, maxZ) { return clamp(Math.ceil(idealTileZoom() - 0.02), minZ, maxZ); }
+function tileOverzoom(z) { return Math.pow(2, idealTileZoom() - z); }
 /* Draw a slippy tile layer covering the screen. urlFn(z, x, y). */
 function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
   var sc = scale();
-  var z = Math.round(Math.log(sc * DPR / 256) / Math.LN2);
-  z = clamp(z, minZ, maxZ);
+  var z = tileZoomFor(minZ, maxZ);
   var n = Math.pow(2, z), size = sc / n; /* CSS px per tile */
   var cx = mercX(view.lon) * n, cy = mercY(view.lat) * n;
   var x0 = Math.floor(cx - (W / 2) / size), x1 = Math.floor(cx + (W / 2) / size);
@@ -473,8 +479,8 @@ function drawCachedPhotoChildren(z, x, y, sx, sy, size, minDetail, coverage) {
 }
 function photoLoading(url) { return !tiles[url] ? tileInFlight >= TILE_LIMIT : tiles[url].loading; }
 function drawPhotoLayer() {
-  var minZ = 2, maxZ = 14, sc = scale();
-  var requestedZ = Math.round(Math.log(sc * DPR / 256) / Math.LN2);
+  var minZ = 2, maxZ = 17, sc = scale(); /* v35: EOX/ArcGIS serve native tiles past z14; keep Retina phones sharp at ~10 NM */
+  var requestedZ = Math.ceil(idealTileZoom() - 0.02);
   var z = clamp(requestedZ, minZ, maxZ);
   var n = Math.pow(2, z), size = sc / n;
   var cx = mercX(view.lon) * n, cy = mercY(view.lat) * n;
@@ -934,6 +940,10 @@ function poll(ticket) {
   if (ticket !== pollGeneration || mapGestureInProgress() || document.visibilityState === 'hidden') return;
   var now = Date.now();
   var retryAt = Math.max(adsbRetryUntil, aircraftRetryAt);
+  /* v35: a Retry-After hold delivered alongside a successful fallback scan must not
+     block the FREE MAP rescan after the user pans/zooms away from the last search;
+     the relay itself fails over between providers. Failure backoff still applies. */
+  if (forcedViewportScan && feedOk && now >= aircraftRetryAt) { retryAt = 0; forcedViewportScan = false; }
   if (now < retryAt) {
     releasePendingMapWeather();
     schedule(retryAt - now);
@@ -1498,10 +1508,21 @@ function drawBasemap() {
   }
 }
 
+/* v35: FAA Sectional tiles stop at z12. When the view needs more detail than z12 can
+   provide (overzoom > 1.5x), fade the chart out smoothly so the sharp satellite base
+   underneath shows instead of a blurry, blocky upscaled chart. */
+var sectionalFade = 1;
+function sectionalDetailFade() {
+  var z = tileZoomFor(8, 12), over = tileOverzoom(z);
+  if (!(over > 1.5)) return 1;
+  return clamp(1 - (over - 1.5) / 1.0, 0, 1);
+}
 function drawSectional() {
-  if (!(S.layers & 32)) return;
+  if (!(S.layers & 32)) { sectionalFade = 1; return; }
+  sectionalFade = sectionalDetailFade();
+  if (sectionalFade <= 0.01) return;
   ctx.save();
-  drawTileLayer('sec', function (z, x, y) { return API + '/tiles/sectional/' + z + '/' + y + '/' + x; }, 8, 12, S.photo ? 0.72 : 0.85, null);
+  drawTileLayer('sec', function (z, x, y) { return API + '/tiles/sectional/' + z + '/' + y + '/' + x; }, 8, 12, (S.photo ? 0.72 : 0.85) * sectionalFade, null);
   ctx.restore();
 }
 
@@ -1688,6 +1709,34 @@ function rectInsideFrame(b, f) {
   return b.x >= f.left && b.y >= f.top && b.x + b.w <= f.right && b.y + b.h <= f.bottom;
 }
 var placedLabelRects = [];
+/* v35: floating HUD controls drawn above the canvas are exclusion boxes for callsign
+   labels, so a label never renders behind or on top of FREE MAP / Home, Controls,
+   weather radar, status pills, banners or the replay panel. */
+var HUD_OBSTACLE_IDS = ['follow-chip', 'btn-controls', 'btn-rain', 'banner', 'map-coverage', 'weather-data-pill', 'replay-panel'];
+function hudObstacleRects() {
+  var out = [];
+  try {
+    var cr = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null;
+    var ox = cr ? cr.left : 0, oy = cr ? cr.top : 0;
+    for (var i = 0; i < HUD_OBSTACLE_IDS.length; i++) {
+      var el = document.getElementById(HUD_OBSTACLE_IDS[i]);
+      if (!el || !el.getBoundingClientRect) continue;
+      if (el.classList && (el.classList.contains('hidden') || el.classList.contains('weather-pill-faded'))) continue;
+      if (el.parentElement && el.parentElement.classList && el.parentElement.classList.contains('hidden')) continue;
+      var r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) continue;
+      out.push({ x: r.left - ox - 3, y: r.top - oy - 3, w: r.width + 6, h: r.height + 6 });
+    }
+    if (document.body && document.body.classList && document.body.classList.contains('controls-open')) {
+      var sheet = document.getElementById('sheet');
+      if (sheet && sheet.getBoundingClientRect && portrait) {
+        var sr = sheet.getBoundingClientRect();
+        if (sr.width > 0 && sr.height > 0) out.push({ x: sr.left - ox, y: sr.top - oy, w: sr.width, h: sr.height });
+      }
+    }
+  } catch (e) { /* geometry unavailable (non-DOM test harness) */ }
+  return out;
+}
 /* v34 PR #11 HOLD: one frame-eligibility rule shared by rendering and the
    "N aircraft shown" status count, so an edge-clipped symbol that is not drawn
    (e.g. centre (8,195), left edge -3 at 844x390) is never counted as shown. */
@@ -1733,7 +1782,7 @@ function drawAircraft() {
     hitBoxes.push({ hex: fp.a.hex, x: fp.p.x, y: fp.p.y, r: Math.max(22, fp.span) });
   }
   items.sort(function (u, v) { return v.rank - u.rank; });
-  var placed = [];
+  var placed = hudObstacleRects();
   function otherSymbols(hex) {
     return symbolRects.filter(function (r) { return r.hex !== hex; });
   }
@@ -1888,7 +1937,9 @@ function updateDynamicText() {
   if (lastUpdate) {
     var age = Math.round((now - lastUpdate) / 1000);
     var feedStale = !feedOk || now - lastUpdate + lastSourceLagMs > 60000;
-    $('btm-age').textContent = feedStale ? 'Feed stale · updated ' + age + ' s ago' : 'Updated ' + age + ' s ago';
+    $('btm-age').textContent = compactFooter()
+      ? (feedStale ? 'Stale ' + age + 's' : age + 's ago')
+      : (feedStale ? 'Feed stale · updated ' + age + ' s ago' : 'Updated ' + age + ' s ago');
   }
   var d = new Date();
   var tz = '';
@@ -1901,7 +1952,27 @@ function updateDynamicText() {
   if (selected && aircraft[selected]) renderDetail();
   updateFollowChip();
   reserveHudHeight();
+  fitFooterText();
+  recoverUnscannedViewport();
 }
+
+/* v35: FREE MAP safety net. If the map centre is outside the last ADS-B search and no
+   poll is scheduled or in flight (a dropped pointerup, a superseded generation, or a
+   failed request whose retry was cancelled), schedule a rescan centred on the view. */
+var lastCoverageRecoveryAt = 0;
+function recoverUnscannedViewport() {
+  if (replay || document.visibilityState === 'hidden' || mapGestureInProgress()) return;
+  if (!trafficCoverageNotice() || viewportAircraftRequest) return;
+  var now = Date.now();
+  if (now < Math.max(adsbRetryUntil, aircraftRetryAt)) return;
+  if (pollTimer != null && !pollTimerStaleSince) { pollTimerStaleSince = now; return; }
+  if (pollTimer != null && now - pollTimerStaleSince < 4000) return;
+  if (now - lastCoverageRecoveryAt < 3000) return;
+  lastCoverageRecoveryAt = now;
+  panWeatherPending = true;
+  schedule(0);
+}
+var pollTimerStaleSince = 0;
 
 function visibleCount(now) {
   var n = 0, frame = mapFrameBounds(), span = aircraftSpan();
@@ -1935,6 +2006,26 @@ function updateFollowChip() {
     show(chip, true);
   } else show(chip, false);
 }
+/* v35: narrow iPhone portrait footers use compact status wording so no item is ellipsized. */
+function compactFooter() { return !!portrait && W > 0 && W <= 480; }
+/* If compact text still overflows (very narrow screens, long clock zone), shrink the
+   footer font in 0.5px steps down to 8.5px instead of truncating with an ellipsis. */
+function fitFooterText() {
+  var bar = $('bottom');
+  if (!bar || !bar.style || !bar.querySelectorAll) return;
+  bar.style.fontSize = '';
+  var spans = bar.querySelectorAll('span'), i, over = false;
+  for (i = 0; i < spans.length; i++) if (spans[i].scrollWidth > spans[i].clientWidth + 1) over = true;
+  if (!over) return;
+  var size = parseFloat(window.getComputedStyle && window.getComputedStyle(bar).fontSize) || 13;
+  for (var step = 0; step < 9 && over; step++) {
+    size -= 0.5;
+    if (size < 8.5) break;
+    bar.style.fontSize = size + 'px';
+    over = false;
+    for (i = 0; i < spans.length; i++) if (spans[i].scrollWidth > spans[i].clientWidth + 1) over = true;
+  }
+}
 function updateRangeReadouts() {
   var r = fmtRange(S.range), text = r + ' NM ☰';
   if ($('btn-range').textContent !== text) $('btn-range').textContent = text;
@@ -1964,7 +2055,8 @@ function updateChrome() {
   $('btn-rain').innerHTML = !S.rain ? 'Weather radar<br>Off' : S.rain === 1 ? 'Weather radar<br>On (45%)' : 'Weather radar<br>On (75%)';
   $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
   var online = navigator.onLine !== false;
-  $('btm-wifi').textContent = !online ? 'Offline' : !feedOk && feedFails ? 'Live feed retrying...' : (API ? 'Proxy ' + API.replace(/^https?:\/\//, '') : 'Online');
+  $('btm-wifi').textContent = !online ? 'Offline' : !feedOk && feedFails ? (compactFooter() ? 'Retrying' : 'Live feed retrying...') : (API ? (compactFooter() ? 'Proxy' : 'Proxy ' + API.replace(/^https?:\/\//, '')) : 'Online');
+  fitFooterText();
   var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
   $('home-current').textContent = 'Current home: ' + homeLine;
   $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
@@ -2958,7 +3050,7 @@ function finishMapGesture() {
   if (resized || (gesture.panning && freeMap && !followHex)) {
     panWeatherPending = true;
     if (document.visibilityState === 'hidden') gestureRefreshOnResume = true;
-    else schedule(200); /* pan/zoom settled: rescan ADS-B centred on the new view (radius covers the viewport, <= 250 NM) */
+    else { forcedViewportScan = true; schedule(200); } /* pan/zoom settled: rescan ADS-B centred on the new view (radius covers the viewport, <= 250 NM) */
   }
   return gesture.moved;
 }
@@ -3507,6 +3599,26 @@ setInterval(updateChrome, 2000);
   var vv = window.visualViewport, app = $('app');
   if (!vv || !app || !document.body || !document.body.classList) return;
   var pending = false;
+  function fullScreenGap(layoutH) {
+    try {
+      var scr = window.screen;
+      if (!scr || !(layoutH > 0)) return 0;
+      var standalone = (window.navigator && window.navigator.standalone === true) ||
+        (window.matchMedia && (window.matchMedia('(display-mode: standalone)').matches || window.matchMedia('(display-mode: fullscreen)').matches));
+      var portraitNow = window.innerHeight >= window.innerWidth;
+      var screenH = portraitNow ? Math.max(scr.width || 0, scr.height || 0) : Math.min(scr.width || 0, scr.height || 0);
+      var gap = screenH - layoutH;
+      if (!(gap > 1) || gap > 120) return 0;
+      /* In a browser tab the missing height is the browser toolbar, which is drawn
+         there; only extend when the page owns the whole screen, or when the gap is
+         no larger than the bottom safe-area inset (home indicator area). */
+      if (standalone) return gap;
+      /* Browser tab without detectable chrome (e.g. installed web app opened in a
+         full-height view): a gap no bigger than a home-indicator inset is safe to fill. */
+      var vvH = vv && vv.height > 0 && vv.scale <= 1.01 ? vv.height + vv.offsetTop : layoutH;
+      return gap <= 60 && Math.abs(vvH - layoutH) <= 1 ? gap : 0;
+    } catch (e) { return 0; }
+  }
   function apply() {
     pending = false;
     var zoomed = vv.scale > 1.01 && vv.width > 0 && vv.width < window.innerWidth - 1;
@@ -3522,7 +3634,15 @@ setInterval(updateChrome, 2000);
          next event and the gap returned. */
       if (visibleBottom > layoutH + 1) {
         st.bottom = 'auto'; st.height = Math.round(visibleBottom) + 'px';
-      } else if (st.height && !st.width) { st.height = ''; st.bottom = ''; }
+      } else {
+        /* v35: iPhone standalone / translucent-status presentations can report a layout
+           viewport shorter than the physical screen, leaving a dead black strip below
+           the footer. Extend #app to the screen edge when the gap is a plausible
+           safe-area/toolbar-sized inset (<= 120 px) and no browser chrome is visible. */
+        var screenGap = fullScreenGap(layoutH);
+        if (screenGap > 1) { st.bottom = 'auto'; st.height = Math.round(layoutH + screenGap) + 'px'; }
+        else if (st.height && !st.width) { st.height = ''; st.bottom = ''; }
+      }
     } else {
       st.right = 'auto'; st.bottom = 'auto';
       st.left = vv.offsetLeft + 'px'; st.top = vv.offsetTop + 'px';

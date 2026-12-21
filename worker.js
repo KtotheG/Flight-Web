@@ -4,11 +4,34 @@
 // Then set window.FLIGHT_WEB_CONFIG = { apiBase: "https://<worker>.workers.dev" } in web/config.js.
 
 const UA = "Flight-Web/1.0 (personal Airspace Personal PWA; github.com/KtotheG/Flight-Web)";
+// v35: no wildcard origin. Responses reflect the request Origin only when it is
+// allowed. Configure ALLOWED_ORIGINS (comma-separated) in the Worker settings;
+// the default allows only the published Airspace Personal origin.
+const DEFAULT_ALLOWED_ORIGINS = "https://airspace-personal.apps.grok.bot";
 const CORS = {
-  "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
   "Access-Control-Allow-Headers": "*",
 };
+function allowedOrigins(env) {
+  const raw = env && typeof env.ALLOWED_ORIGINS === "string" && env.ALLOWED_ORIGINS.trim() ? env.ALLOWED_ORIGINS : DEFAULT_ALLOWED_ORIGINS;
+  return raw.split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+}
+function corsHeadersFor(request, env) {
+  const origin = (request.headers.get("Origin") || "").trim();
+  const list = allowedOrigins(env);
+  const h = { ...CORS };
+  if (origin && (list.indexOf("*") >= 0 || list.indexOf(origin) >= 0)) h["Access-Control-Allow-Origin"] = origin;
+  return h;
+}
+function applyCors(resp, cors) {
+  const h = new Headers(resp.headers);
+  h.delete("Access-Control-Allow-Origin");
+  for (const k in cors) h.set(k, cors[k]);
+  const vary = h.get("Vary");
+  if (!vary) h.set("Vary", "Origin");
+  else if (!/\borigin\b/i.test(vary)) h.set("Vary", vary + ", Origin");
+  return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
+}
 const NUM = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 const WX_KEYS = ["latitude", "longitude", "current", "hourly", "temperature_unit", "wind_speed_unit", "precipitation_unit", "timezone", "forecast_days", "past_days"];
 const WX_ENUM = {
@@ -235,8 +258,7 @@ async function weather(p) {
   return withCors(await upstream("https://api.open-meteo.com/v1/forecast?" + q, 300), "application/json");
 }
 
-export default {
-  async fetch(request) {
+async function handleRequest(request) {
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
     if (request.method !== "GET" && request.method !== "HEAD") return bad("method not allowed", 405);
     const url = new URL(request.url);
@@ -286,5 +308,15 @@ export default {
       if (e && e.upstream) return publicError(502);
       return publicError(500);
     }
+  }
+
+export default {
+  async fetch(request, env) {
+    const cors = corsHeadersFor(request, env || {});
+    if (request.method === "OPTIONS") {
+      const h = { ...cors, "Vary": "Origin" };
+      return new Response(null, { status: 204, headers: h });
+    }
+    return applyCors(await handleRequest(request), cors);
   },
 };
