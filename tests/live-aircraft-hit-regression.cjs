@@ -106,7 +106,16 @@ async function test(name,fn){
     api.filter(4);draw();assert.equal(tap(edge,l.y),'','a redraw with no label removes its hit area');
     api.filter(0);await pollRows([mk('abc123','A'),mk('def456',callsign)]);
     api.selectAircraft('abc123');
-    const drawn=draw();assert.deepEqual(drawn.map(l=>l.text),['A'],'the longer coincident label is suppressed');
+    /* v34: a crowded label may move to an alternate offset (above/right/left) instead of
+       being suppressed; it must never overlap the higher-priority label. */
+    const drawn=draw();assert.ok(drawn.some(l=>l.text==='A'),'selected label is drawn');
+    const la=drawn.find(l=>l.text==='A'), lb=drawn.find(l=>l.text===callsign);
+    if (lb) {
+      const wa='A'.length*9+12, wb=callsign.length*9+12;
+      const overlap=Math.abs(la.x-lb.x)<(wa+wb)/2 && Math.abs(la.y-lb.y)<20;
+      assert.equal(overlap,false,'alternate-offset label never overlaps the selected label');
+      assert.ok(Math.abs(lb.y-la.y)>=16 || Math.abs(lb.x-la.x)>=(wa+wb)/2,'longer label moved off the coincident spot');
+    }
     assert.equal(tap(edge,l.y),'','suppressed label is not interactive');
     const p=api.project(32,-111);
     assert.equal(tap(p.x,p.y),'def456','last-painted marker wins an exact tie');

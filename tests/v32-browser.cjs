@@ -329,7 +329,9 @@ async function radarRefreshCheck(browser) {
       assertNoJsonLeak(t, mode + ' KPHX');
       assert.match(t, /PHX ATIS INFO I 2351Z/, mode + ' KPHX readable ATIS: ' + t);
       assert.doesNotMatch(t, /Source time unverified/, mode + ' KPHX shows the real issue time: ' + t);
-      assert.ok(t.includes('Issue ' + obsHM(JSON.parse(PHX_JSON).observed_at)), mode + ' KPHX issue time: ' + t);
+      /* v34 Codex HOLD: the bulletin's own 2351Z is the issue time; the relay observed_at is not labelled Issue. */
+      assert.ok(t.includes('Issue 23:51Z'), mode + ' KPHX issue time from the bulletin: ' + t);
+      assert.ok(!t.includes('Issue ' + obsHM(JSON.parse(PHX_JSON).observed_at)) || obsHM(JSON.parse(PHX_JSON).observed_at) === '2351Z', mode + ' relay observation not labelled Issue: ' + t);
       t = await lookup(page, 'KTUS', 'atis');
       assertNoJsonLeak(t, mode + ' KTUS');
       assert.match(t, /KTUS does not publish FAA Digital ATIS \(D-ATIS\)\.\nUse METAR or ASOS for this airport, or look up a D-ATIS airport such as KPHX\./, mode + ' KTUS message: ' + t);

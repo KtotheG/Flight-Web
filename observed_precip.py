@@ -47,6 +47,11 @@ def _signed(data):
 def _fresh(stamp, now):
     return -60 <= now - stamp <= MAX_AGE
 
+def fresh(stamp, now):
+    """v34: public freshness check (MAX_AGE window) used before leaving the source loop."""
+    return _fresh(stamp, now)
+
+
 def decode_grib(data, now):
     _require(0 < len(data) <= MAX_COMPRESSED)
     try:
@@ -171,6 +176,11 @@ class PrecipCache:
         self._prior_until = 0
         self._next_refresh = -math.inf
         self._tiles = OrderedDict()
+        self._decoded = None  # v34: (payload bytes, frame) decoded by the source cascade
+
+    def remember_decoded(self, data, frame):
+        with self._lock:
+            self._decoded = (data, frame)
 
     def current(self, now=None, stamp=None):
         if now is None:
@@ -195,7 +205,15 @@ class PrecipCache:
                 self._next_refresh = elapsed + 45
                 try:
                     payload = fetch()
-                    frame = decode_grib(payload, clock())
+                    with self._lock:
+                        remembered, self._decoded = self._decoded, None
+                    if remembered is not None and remembered[0] is payload:
+                        # v34: reuse the frame decoded by the source cascade.
+                        frame = remembered[1]
+                        if not _fresh(frame.stamp, clock()):
+                            raise ValueError('MRMS frame expired')
+                    else:
+                        frame = decode_grib(payload, clock())
                 except (ValueError, OSError, OverflowError):
                     return self.current(clock())
                 with self._lock:

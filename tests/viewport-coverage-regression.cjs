@@ -37,7 +37,8 @@ const done=async()=>{network.at(-1).resolve({ok:true,json:async()=>({ac:[],now:F
  update(390,844,116);t.poll();assert.equal(dist(),35);await done();
  update(390,440,116);t.poll();assert.equal(dist(),22);await done();
  update(1536,709,2500);t.poll();assert.equal(dist(),250);await done();
- assert.match(t.notice(),/not scanned/);
+ /* v34: coverage is judged by the map centre; a 250 NM scan centred on the view covers it even when wide corners exceed the cap. */
+ assert.equal(t.notice(),'');
  const n=network.length;t.hold(40);t.poll();assert.equal(network.length,n);
  assert.equal(schedules.at(-1),40000);assert.doesNotMatch(t.notice(),/Updating/);
  console.log('PASS viewport-sized radius, pending versus capped/held coverage, no resize poll, unchanged receipt cadence and quota');

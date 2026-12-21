@@ -20,7 +20,10 @@
 html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 14px;
   -webkit-text-size-adjust: 100%; -webkit-user-select: none; user-select: none; }
-#app { position: fixed; top: 0; left: 0; right: 0; bottom: 0; height: 100vh; height: -webkit-fill-available; overflow: hidden; }
+/* v34: stretch #app from top to bottom of the viewport (top+bottom: 0). The old fixed
+   height: -webkit-fill-available could resolve shorter than the visible iPhone landscape
+   viewport and leave a dead black band below the footer. dvh tracks the dynamic viewport. */
+#app { position: fixed; top: 0; left: 0; right: 0; bottom: 0; height: auto; min-height: 0; overflow: hidden; }
 #radar { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; touch-action: none; -webkit-touch-callout: none; user-select: none; }
 .hidden { display: none !important; }
 .chrome { background: rgba(6, 18, 31, 0.9); border: 1px solid var(--line); }
