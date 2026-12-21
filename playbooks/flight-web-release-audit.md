@@ -2,7 +2,7 @@
 
 - **Repo:** `KtotheG/Flight-Web` (live Safari web app "Airspace Personal", https://airspace-personal.apps.grok.bot)
 - **Live auto-publish branch:** `cursor/publish-airspace-0a25` (PR #1). Merging here publishes live via Grok Build.
-- **Owner of this playbook:** Flight Core (lead). Version 1.0, 2026-12-21.
+- **Owner of this playbook:** Flight Core (lead). Version 1.1, 2026-12-21.
 - **Loop:** Playbook -> Toolbox -> DONE MEANS -> **Fix the Playbook, not the chat**.
 
 ## GOAL
@@ -27,14 +27,14 @@ Each rule names the Toolbox item that enforces or supports it (see `toolbox/INDE
 - **R5 Fresh audit after every fix,** repeated until no more fixes are needed. (TB-CI-WEB)
 - **R6 Merge pin.** Merge only with `--match-head-commit <sha>` after `CLEAR`; never push to `main`, never delete branches. (TB-REVIEW)
 - **R7 Autonomy.** The lead acts without pausing for routine approvals, delegates heavy work to MSI, issues an explicit execution order right after delegating, and uses bounded PR listeners instead of polling. Escalate to Keith only for material scope, cost or safety decisions. (TB-LISTEN, TB-HEARTBEAT)
-- **R8 Local Graphify first.** Query the local code graph before editing; never commit `graphify-out/`; never use cloud Graphify or any LLM backend for indexing. (TB-GRAPHIFY, TB-GRAPHIFY-INSTALL)
+- **R8 Local Graphify as discovery aid.** Query the local code graph before editing to spot hubs and callers quickly, and always pair it with targeted search and tests (static AST parsing is an aid, not proof of 100% coverage); never commit `graphify-out/`; never use cloud Graphify or any LLM backend for indexing. (TB-GRAPHIFY, TB-GRAPHIFY-INSTALL)
 
 ### Product rules (Keith's requirements)
-- **P1 Failover:** never accept "unavailable". When a source fails or a tile/data block is unavailable, fail over quickly to secondary and, if needed, tertiary free sources, for all layers (base map, clouds, radar, METAR, weather) and aircraft feeds where possible. (TB-WEB-PY: `tests/test_adsb_failover_audit.py`, `tests/test_v31_fallback_regression.py`, `tests/v31-fallback-regression.cjs`)
+- **P1 Failover & honest fallback:** never accept "unavailable" prematurely—when a source fails or a tile/data block is missing, fail over quickly to secondary and tertiary free sources across all layers (base map, clouds, radar, METAR, weather) and aircraft feeds. If every free source genuinely runs out of reliable data, show that honestly in plain text rather than faking data or leaking raw JSON/`{}`. (TB-WEB-PY: `tests/test_adsb_failover_audit.py`, `tests/test_v31_fallback_regression.py`, `tests/v31-fallback-regression.cjs`)
 - **P2 Plane noses point along heading.** Aircraft markers are small heading-rotated plane icons; details only on tap; a tapped plane's card offers Follow. (TB-WEB-JS, TB-WEB-BROWSER)
 - **P3 Crisp day/night map.** Sharp imagery by day; night uses the sharp daytime satellite darkened to a night tone with city-lights glow. No paid imagery (no Google Earth). (TB-WEB-BROWSER)
 - **P4 Constraints:** no SD card, no aircraft photo database, free no-key data sources only, no paid services; `KtotheG/Flight-Web` stays isolated from `KtotheG/Flight` (7B firmware repo). (TB-STATIC-WEB bandit/ruff, code review)
-- **P5 Two-color flight path:** red = flown track ("where we've been"); green = planned route ahead ("where we're going"), drawn only from real IFR waypoint data, never straight lines. (TB-WEB-BROWSER, TB-LIVE-CONTRACT route payload)
+- **P5 Two-color flight path (followed planes):** red solid line = flown track ("where we've been"); green dashed line = planned route ahead ("where we're going"), with a clear legend so they remain distinguishable without color alone—drawn strictly only when real IFR waypoint data is available for the followed plane, never straight lines. (TB-WEB-BROWSER, TB-LIVE-CONTRACT route payload)
 - **P6 Airline/route card:** show airline and origin/destination for aircraft with a filed plan using free adsbdb.com -> hexdb.io lookup, labeled as a callsign route, as visible labeled fields. (TB-LIVE-CONTRACT)
 - **P7 UI cleanliness:** no address bar on the map (home stays saved but not shown); no black attribution bars; followed plane turns a bright color; the black radar/METAR info box fades away after 5 seconds; one-finger drag and two-finger pinch zoom work in portrait and landscape. (TB-WEB-BROWSER)
 - **P8 Devices:** must work on iPhone and iPad Air 2 (oldest target) in portrait and landscape; keep the same live URL and live aircraft/weather feeds; never create a new app or unpublish. (TB-WEB-BROWSER, TB-SAFARI)
@@ -53,7 +53,7 @@ Each rule names the Toolbox item that enforces or supports it (see `toolbox/INDE
 ## DONE MEANS
 A Flight-Web release is done only when every marker below is proven on the exact final staged SHA:
 
-- [ ] **DM1 Graphify:** local Graphify impact check completed before edit (callers/God nodes/blast radius recorded); `graphify-out/` gitignored and not committed.
+- [ ] **DM1 Graphify:** local Graphify impact check completed before edit as a discovery aid paired with targeted search/tests (callers/God nodes/blast radius recorded); `graphify-out/` gitignored and not committed.
 - [ ] **DM2 Exact SHA:** exact staged commit SHA verified across all checks; `grok/vXX-*` PR open against `cursor/publish-airspace-0a25`; no unreviewed commit on `cursor/publish-airspace-0a25` or `main`.
 - [ ] **DM3 Baseline:** `flight-web-baseline` green on `MSI-control`: all Python unit tests + all JS/Chromium browser tests pass with 0 skipped, explicitly covering iPhone portrait (`375x812`, `390x844`), iPhone landscape (`844x390`, `932x430`: base-map tiles under FAA Sectional border voids, honest ADS-B scan pill, full-viewport height with no black band below footer, de-cluttered clipped aircraft labels), and iPad (`768x1024`) with every panel open and zero clipped controls.
 - [ ] **DM4 Static + live contract:** `flight-web-static-audit` green on `MSI-control`: `ruff` gate 0, `bandit` medium+high 0, `eslint` 0 errors/0 warnings, syntax failures 0, and live-endpoint payload verification 0 failures (no raw JSON or empty `{}` leaks on ATIS/METAR/TAF/route).
@@ -64,4 +64,5 @@ A Flight-Web release is done only when every marker below is proven on the exact
 - [ ] **DM9 Playbook fixed:** any bug that escaped earlier gates has its new Toolbox test and DONE MEANS/rule update in the same PR.
 
 ## Changelog
+- 1.1 (2026-12-21): Refined R8/DM1 (Graphify as discovery aid paired with search/tests), P1 (honest plain-text fallback after exhausting secondary/tertiary free failover), and P5 (solid vs dashed line styles + legend alongside red/green for followed planes with real IFR waypoints). Confirmed P6 (Airline/Departure/Arrival) kept.
 - 1.0 (2026-12-21): Initial playbook consolidating Flight-Web rules through v35 (PR #12 staged at `78643b3d`), including the v34 iPhone landscape escapes (Sectional border voids, false ADS-B scan pill, black band below footer, label pile-up) as permanent landscape markers.
