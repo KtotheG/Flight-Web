@@ -343,14 +343,20 @@ body.portrait.controls-open #toolbar { max-width: 100%; }
 body.portrait #weather-panel input, body.portrait #weather-panel .btn, body.portrait #weather-panel .tab { min-width: 0; max-width: 100%; }
 body.portrait #weather-panel input { width: 0; flex: 1 1 0; }
 @media (min-width: 360px) and (max-width: 430px) and (orientation: portrait) {
-  body.portrait .topbtns { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.35fr) minmax(0, 1.45fr);
+  body.portrait .topbtns { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.55fr) minmax(0, 1.5fr);
     gap: 2px; padding-left: calc(3px + var(--sal)); padding-right: calc(3px + var(--sar)); }
   body.portrait .tb { min-width: 0; padding: 0 1px; font-size: 12px; }
   body.portrait #bottom span { min-width: 0; padding: 0 3px; font-size: 11px; }
   body.portrait #weather-panel .btn.small, body.portrait #weather-panel .btn { padding-left: 8px; padding-right: 8px; }
 }
-body.vv-narrow.portrait .topbtns { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.35fr) minmax(0, 1.45fr);
+body.vv-narrow.portrait .topbtns { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.55fr) minmax(0, 1.5fr);
   gap: 2px; padding-left: calc(3px + var(--sal)); padding-right: calc(3px + var(--sar)); }
 body.vv-narrow.portrait .tb { min-width: 0; padding: 0; font-size: 12px; letter-spacing: -0.2px; }
 body.vv-narrow.portrait #bottom span { min-width: 0; padding: 0 3px; font-size: 11px; }
 body.vv-narrow.portrait #weather-panel .btn.small, body.vv-narrow.portrait #weather-panel .btn { padding-left: 8px; padding-right: 8px; }
+
+/* v32: MSI/Linux font metrics render top-bar labels ~2px wider; keep a little slack. */
+@media (min-width: 360px) and (max-width: 430px) and (orientation: portrait) {
+  body.portrait .tb { letter-spacing: -0.2px; }
+}
+body.vv-narrow.portrait .tb { letter-spacing: -0.2px; }
