@@ -62,8 +62,28 @@ class MrmsExpiryDuringDecode(unittest.TestCase):
     def get(self):
         return server.api_observed_precip({})
 
+    def test_primary_decodes_successfully_before_expiry(self):
+        # Integral base so the primary frame (599 s old) is provably inside MAX_AGE.
+        base = 1766200000.0
+        primary = precip_fixture(int(base - 599))
+        self.assertLess(base - int(base - 599), precip.MAX_AGE)
+        fetched = []
+
+        def fetch(url, **kw):
+            fetched.append(url)
+            return 200, "application/octet-stream", primary
+
+        with patch.object(server, "PRECIP", precip.PrecipCache()), \
+                patch.object(server, "_lazy_mrms_sources", lambda errors: iter(["primary", "aws"])), \
+                patch.object(server, "fetch", side_effect=fetch), \
+                patch.object(server.time, "time", side_effect=lambda: base):
+            status, _, body = self.get()
+        self.assertEqual(status, 200, body)
+        self.assertEqual(fetched, ["primary"], "fresh-enough primary served without fallback")
+        self.assertEqual(json.loads(body)["frame"], int(base - 599))
+
     def test_primary_expiring_during_decode_falls_back_to_fresh_aws(self):
-        base = time.time()
+        base = 1766200000.0  # integral base (fractional wall time could pre-expire the 599 s frame)
         primary = precip_fixture(int(base - 599))
         aws = precip_fixture(int(base - 60))
         clock = {"now": base}

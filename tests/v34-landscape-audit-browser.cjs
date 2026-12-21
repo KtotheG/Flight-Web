@@ -223,13 +223,124 @@ async function freeMapZoomChecks(browser, viewport) {
     await page.mouse.move(420, 200); await page.mouse.down(); await page.mouse.move(380, 180, { steps: 6 }); await page.mouse.up();
     await page.waitForTimeout(2500);
     const n0 = reqs.adsb.length;
-    // Free Map zoom in with ctrl+wheel (desktop-style zoom gesture) centred on the map.
-    await page.mouse.move(420, 200); await page.keyboard.down('Control'); await page.mouse.wheel(0, -240); await page.keyboard.up('Control');
-    await page.waitForTimeout(3000);
+    const before = await page.evaluate(() => ({ range: window.FlightWeb.state().S.range, view: window.FlightWeb.state().view, follow: window.FlightWeb.state().followHex }));
+    assert.ok(!before.follow, label + ' Free Map (Follow off) before pinch');
+    // Free Map zoom in with a real supported two-finger touch pinch centred on the map.
+    const rect = await page.evaluate(() => { const r = document.getElementById('radar').getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; });
+    const mx = rect.left + rect.width / 2, my = rect.top + rect.height / 2 - 10;
+    await page.evaluate(async ({ mx, my }) => {
+      const c = document.getElementById('radar');
+      const fire = (type, id, x, y) => c.dispatchEvent(new PointerEvent(type, { pointerId: id, pointerType: 'touch', isPrimary: id === 1, clientX: x, clientY: y, bubbles: true, button: 0 }));
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      fire('pointerdown', 1, mx - 40, my); fire('pointerdown', 2, mx + 40, my);
+      for (const d of [50, 60, 70, 80, 90, 100]) { fire('pointermove', 1, mx - d, my); fire('pointermove', 2, mx + d, my); await wait(40); }
+      fire('pointerup', 1, mx - 100, my); fire('pointerup', 2, mx + 100, my);
+    }, { mx, my });
+    await page.waitForTimeout(3500);
+    const after = await page.evaluate(() => ({ range: window.FlightWeb.state().S.range, view: window.FlightWeb.state().view }));
+    assert.ok(after.range < before.range * 0.9, label + ' touch pinch spread zoomed in (range changed): ' + before.range + ' -> ' + after.range);
+    const rescans = reqs.adsb.slice(n0);
+    const match = rescans.find(q => Math.abs(q.lat - after.view.lat) < 0.05 && Math.abs(q.lon - after.view.lon) < 0.05);
+    assert.ok(match, label + ' new /api/adsb rescan after pinch centred on the view ' + JSON.stringify(after.view) + ': ' + JSON.stringify(rescans));
     const g = await geom(page);
     assert.ok(!/not scanned/.test(g.coverage), label + ' Free Map after zoom: pill hidden while live aircraft cover the view, got ' + JSON.stringify(g.coverage));
     assert.deepEqual(errors, []);
-    passes.push(label + ' Free Map zoom keeps pill honest (' + (reqs.adsb.length - n0) + ' rescans)');
+    passes.push(label + ' Free Map touch pinch zoom ' + before.range + ' -> ' + after.range.toFixed(1) + ' NM, ' + rescans.length + ' rescan(s) centred on view, pill honest');
+  } finally { await context.close(); }
+}
+
+
+async function heightOverrideChecks(browser, viewport) {
+  const label = viewport.width + 'x' + viewport.height;
+  const origin = 'https://v34.test';
+  const context = await browser.newContext({ viewport, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const page = await context.newPage(), errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  // Layout viewport shorter than the visible viewport (iOS landscape): visible bottom stays at full height.
+  await page.addInitScript(h => {
+    localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32.12, lon: -110.94 }, range: 1150, photo: false }));
+    window.__vvH = h;
+    Object.defineProperty(window.visualViewport, 'height', { get: () => window.__vvH, configurable: true });
+  }, viewport.height);
+  await page.route('**/*', async r => {
+    const u = new URL(r.request().url());
+    if (u.origin !== origin) return r.abort();
+    if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+    if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+    const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+    return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1500);
+  const g = () => page.evaluate(() => ({ layout: Math.max(innerHeight, document.documentElement.clientHeight), app: document.getElementById('app').getBoundingClientRect().height,
+    style: document.getElementById('app').style.height, canvas: document.getElementById('radar').getBoundingClientRect().height, footer: document.getElementById('bottom').getBoundingClientRect().bottom, vv: visualViewport.height }));
+  const nextFrameEvent = async type => { await page.evaluate(t => (t === 'window' ? window : window.visualViewport).dispatchEvent(new Event(t === 'window' ? 'resize' : t)), type); await page.waitForTimeout(250); };
+  try {
+    const short = viewport.height - 20;
+    await page.setViewportSize({ width: viewport.width, height: short });
+    await nextFrameEvent('resize');
+    let s1 = await g();
+    assert.equal(s1.layout, short, label + ' layout height shortened: ' + JSON.stringify(s1));
+    assert.ok(Math.abs(s1.app - viewport.height) <= 1 && Math.abs(s1.canvas - viewport.height) <= 1 && Math.abs(s1.footer - viewport.height) <= 2, label + ' first event extends #app and canvas to visible bottom: ' + JSON.stringify(s1));
+    // Two further unchanged events, each in a separate frame: the override must stay applied.
+    await nextFrameEvent('scroll');
+    const s2 = await g();
+    await nextFrameEvent('window');
+    const s3 = await g();
+    for (const [n, s] of [[2, s2], [3, s3]]) {
+      assert.ok(Math.abs(s.app - viewport.height) <= 1, label + ' event ' + n + ' keeps #app override: ' + JSON.stringify(s));
+      assert.ok(Math.abs(s.canvas - viewport.height) <= 1, label + ' event ' + n + ' canvas matches override: ' + JSON.stringify(s));
+      assert.ok(viewport.height - s.footer <= 2, label + ' event ' + n + ' no gap below footer: ' + JSON.stringify(s));
+    }
+    // Layout height catches up: override released, everything still fills the viewport.
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await nextFrameEvent('resize');
+    const s4 = await g();
+    assert.equal(s4.style, '', label + ' override cleared once layout height caught up: ' + JSON.stringify(s4));
+    assert.ok(Math.abs(s4.app - viewport.height) <= 1 && Math.abs(s4.canvas - viewport.height) <= 1 && viewport.height - s4.footer <= 2, label + ' recovered full height: ' + JSON.stringify(s4));
+    assert.deepEqual(errors, []);
+    passes.push(label + ' height-only override held across 3 separate-frame events (app/canvas ' + s3.app + '/' + s3.canvas + ') and released on layout recovery');
+  } finally { await context.close(); }
+}
+
+async function edgeCountChecks(browser, viewport) {
+  const label = viewport.width + 'x' + viewport.height;
+  const origin = 'https://v34.test';
+  const context = await browser.newContext({ viewport, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const page = await context.newPage(), errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.addInitScript(() => localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32.12, lon: -110.94 }, range: 1150, photo: false })));
+  const feed = { x: 8 };
+  await page.route('**/*', async r => {
+    const u = new URL(r.request().url());
+    if (u.origin !== origin) return r.abort();
+    if (u.pathname === '/api/adsb') {
+      const lat = +u.searchParams.get('lat'), lon = +u.searchParams.get('lon');
+      const R = await page.evaluate(() => window.FlightWeb.state().S.range);
+      const pxPerNm = Math.min(viewport.width, viewport.height) * 0.415 / (R / 10);
+      const sc = pxPerNm * (40075016.686 / 1852) * Math.cos(lat * Math.PI / 180);
+      const dlon = (feed.x - viewport.width / 2) / sc * 360;
+      return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [{ hex: 'abc111', flight: 'EDGE1', lat, lon: lon + dlon, seen: 0, seen_pos: 0, track: 90, alt_baro: 5000 }] } });
+    }
+    if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+    const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+    return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(3000);
+  const t = () => page.evaluate(() => ({ traffic: document.getElementById('traffic').textContent, n: window.FlightWeb.state().count, labels: window.FlightWeb.labels().length }));
+  try {
+    const edge = await t();
+    assert.equal(edge.n, 1, label + ' one fresh aircraft tracked at the clipped left edge');
+    assert.equal(edge.labels, 0, label + ' clipped edge aircraft is not drawn: ' + JSON.stringify(edge));
+    assert.doesNotMatch(edge.traffic, /\b1 aircraft (shown|in map area)/, label + ' status must not count the invisible edge-clipped aircraft: ' + JSON.stringify(edge));
+    feed.x = 68; // move the same target inside the map frame
+    await page.waitForTimeout(9000);
+    const inside = await t();
+    assert.equal(inside.labels, 1, label + ' target moved inside the frame is drawn: ' + JSON.stringify(inside));
+    assert.match(inside.traffic, /^1 aircraft shown$/, label + ' status counts the visible aircraft: ' + JSON.stringify(inside));
+    assert.deepEqual(errors, []);
+    passes.push(label + ' edge-clipped target at x=8 -> "' + edge.traffic + '", moved inside -> "' + inside.traffic + '"');
   } finally { await context.close(); }
 }
 
@@ -246,6 +357,7 @@ async function freeMapZoomChecks(browser, viewport) {
     for (const vp of [{ width: 375, height: 812 }, { width: 390, height: 844 }, { width: 768, height: 1024 }, { width: 844, height: 390 }, { width: 932, height: 430 }]) await viewportFillChecks(browser, vp);
     await freeMapZoomChecks(browser, { width: 844, height: 390 });
     await freeMapZoomChecks(browser, { width: 932, height: 430 });
+    for (const vp of [{ width: 844, height: 390 }, { width: 932, height: 430 }]) { await heightOverrideChecks(browser, vp); await edgeCountChecks(browser, vp); }
     console.log('PASS v34 landscape audit: ' + passes.join('; '));
   } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });

@@ -171,7 +171,8 @@ function layout() {
   W = window.innerWidth; H = window.innerHeight;
   /* v32: while pinch-zoomed, #app is fitted to the visual viewport. */
   var shell = document && typeof document.getElementById === 'function' ? document.getElementById('app') : null;
-  if (shell && shell.style && shell.style.width && shell.clientWidth > 0 && shell.clientHeight > 0) {
+  /* v34 PR #11 HOLD: a height-only #app override (landscape visible-bottom fit) sizes the canvas too. */
+  if (shell && shell.style && (shell.style.width || shell.style.height) && shell.clientWidth > 0 && shell.clientHeight > 0) {
     W = shell.clientWidth; H = shell.clientHeight;
   }
   DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -797,7 +798,9 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
          When a later row carries a fresh permitted callsign that was accepted, clear
          the stale flag even if its position is unchanged (seen_pos older than the
          stored position), so the route lookup re-enables. */
-      if (a.callsignStale && hex === followHex && msgAt !== null &&
+      /* v34 PR #11 HOLD: independent of follow mode (Follow may have been stopped
+         after the callsign-less reacquisition). */
+      if (a.callsignStale && msgAt !== null &&
           typeof r.flight === 'string' && r.flight.trim() && a.callsign === r.flight.trim() &&
           a.messageTimes && a.messageTimes.call === msgAt &&
           !restricted.has(hex) && !replayHistory.identityHeld(hex, now) && !aircraftPrivacyRestricted(r)) {
@@ -1685,22 +1688,31 @@ function rectInsideFrame(b, f) {
   return b.x >= f.left && b.y >= f.top && b.x + b.w <= f.right && b.y + b.h <= f.bottom;
 }
 var placedLabelRects = [];
+/* v34 PR #11 HOLD: one frame-eligibility rule shared by rendering and the
+   "N aircraft shown" status count, so an edge-clipped symbol that is not drawn
+   (e.g. centre (8,195), left edge -3 at 844x390) is never counted as shown. */
+function aircraftSpan() { return clamp(Math.min(W, H) / 26, 20, 30); }
+function aircraftInMapFrame(a, frame, span) {
+  if (!a || !altPasses(a)) return false;
+  var p = project(a.dLat, a.dLon);
+  if (!onAircraftCanvas(p, 40)) return false;
+  var half = (a.hex === followHex ? span * 1.15 : span) * 0.55;
+  return rectInsideFrame({ x: p.x - half, y: p.y - half, w: half * 2, h: half * 2 }, frame);
+}
 function drawAircraft() {
   hitBoxes = []; labelHitBoxes = []; placedLabelRects = [];
   var frame = mapFrameBounds();
-  var span = clamp(Math.min(W, H) / 26, 20, 30);
+  var span = aircraftSpan();
   ctx.font = '600 12px -apple-system, Helvetica, Arial, sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   var items = [], symbolRects = [];
   for (var i = 0; i < order.length; i++) {
     var a = aircraft[order[i]];
-    if (!a || !altPasses(a)) continue;
+    if (!aircraftInMapFrame(a, frame, span)) continue;
     var p = project(a.dLat, a.dLon);
-    if (!onAircraftCanvas(p, 40)) continue;
     var followed = a.hex === followHex;
     var drawSpan = followed ? span * 1.15 : span;
     var half = drawSpan * 0.55;
-    if (!rectInsideFrame({ x: p.x - half, y: p.y - half, w: half * 2, h: half * 2 }, frame)) continue;
     var stale = liveAircraftStale(a, Date.now());
     var col = followed ? '#ff2ed1' : stale ? '#94a3b8' : (a.emergency ? '#ff3b30' : ringColor());
     if (!followed) {
@@ -1892,12 +1904,11 @@ function updateDynamicText() {
 }
 
 function visibleCount(now) {
-  var n = 0;
+  var n = 0, frame = mapFrameBounds(), span = aircraftSpan();
   for (var i = 0; i < order.length; i++) {
     var a = aircraft[order[i]];
-    // Count current marker centers on the canvas; the renderer retains
-    // its edge buffer for partially clipped symbols and their labels.
-    if (a && !liveAircraftStale(a, now) && altPasses(a) && onAircraftCanvas(project(a.dLat, a.dLon), 0)) n++;
+    // v34 PR #11 HOLD: count exactly the aircraft the renderer draws in the map frame.
+    if (a && !liveAircraftStale(a, now) && aircraftInMapFrame(a, frame, span)) n++;
   }
   return n;
 }
@@ -2007,6 +2018,15 @@ function registrationLabel(v) {
 /* v31: on-demand airline & callsign-route lookup for a selected commercial
    flight. Never queried for private, restricted, or withheld identities. */
 var routeCache = Object.create(null), routePending = Object.create(null), routeOrder = [], routeRetryAt = Object.create(null);
+/* v34 PR #11 HOLD: partial (airline-only / missing an endpoint) route answers are
+   re-checked after a short TTL so full endpoints appear once an alternate recovers. */
+var routeCacheAt = Object.create(null), ROUTE_PARTIAL_TTL_MS = 60000;
+function routePartial(r) {
+  return !!r && typeof r === 'object' && !(routeAirportLabel(r.origin) && routeAirportLabel(r.destination));
+}
+function routePartialExpired(cs) {
+  return routePartial(routeCache[cs]) && Date.now() - (routeCacheAt[cs] || 0) >= ROUTE_PARTIAL_TTL_MS;
+}
 function routeLookupCallsign(a) {
   if (!a || a.detailRestricted || a.callsignStale || replayHistory.identityHeld(a.hex, Date.now())) return '';
   if (typeof a.hex !== 'string' || !/^[a-f0-9]{6}$/i.test(a.hex)) return '';
@@ -2066,15 +2086,19 @@ function routeLine(cs) {
   return (airline ? airline + ' · ' : '') + from + ' → ' + to + ' (callsign route)';
 }
 function requestRoute(cs) {
-  if (!cs || cs in routeCache || routePending[cs] || (routeRetryAt[cs] && Date.now() < routeRetryAt[cs])) return;
+  if (!cs || (cs in routeCache && !routePartialExpired(cs)) || routePending[cs] || (routeRetryAt[cs] && Date.now() < routeRetryAt[cs])) return;
+  var refreshing = cs in routeCache;
   routePending[cs] = true;
   fetch(API + '/api/route?callsign=' + encodeURIComponent(cs), { cache: 'no-store' }).then(function (res) {
     if (res.status === 200) return res.json();
     if (res.status === 404 || res.status === 400) return null;
     throw new Error('route unavailable');
   }).then(function (data) {
-    routeCache[cs] = data && data.kind === 'callsign-route' ? data : null;
-    routeOrder.push(cs);
+    var fresh = data && data.kind === 'callsign-route' ? data : null;
+    /* A refresh that failed or came back empty keeps the cached partial answer. */
+    if (!(refreshing && routeCache[cs] && !fresh)) routeCache[cs] = fresh;
+    routeCacheAt[cs] = Date.now();
+    if (routeOrder.indexOf(cs) < 0) routeOrder.push(cs);
     if (routeOrder.length > 64) delete routeCache[routeOrder.shift()];
   }).catch(function () { routeRetryAt[cs] = Date.now() + 60000; /* unavailable: omit quietly */ })
     .then(function () { delete routePending[cs]; if (selected && aircraft[selected]) renderDetail(); });
@@ -2248,9 +2272,14 @@ function atisTextTime(text, now) {
     }
     return best;
   }
-  for (var off = -1; off <= 1; off++) {
-    var t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + off, day, hh, mm);
-    if (t <= now + 3600000 && t > best) best = t;
+  for (var off2 = -1; off2 <= 1; off2++) {
+    var t2 = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + off2, day, hh, mm);
+    /* v34 PR #11 HOLD: reject impossible calendar days (e.g. Feb 30, day 31 in a
+       30-day month) instead of letting Date.UTC roll them over, and apply the same
+       2-minute future limit as plain HHMMZ: at Dec 20 23:55Z, 210030Z must not beat
+       the genuine 202356Z bulletin a minute later. */
+    if (new Date(t2).getUTCDate() !== day) continue;
+    if (t2 <= now + 120000 && t2 > best) best = t2;
   }
   return best;
 }
@@ -2325,10 +2354,16 @@ function parseAtisReport(body, want, now) {
   if (!trimmed || trimmed === '{}' || trimmed === '[]') return { text: '', stamp: 0, none: true };
   /* v34 Codex HOLD: keep provenance. A time read from the bulletin itself is an
      "Issue" time; the relay ATIS-OBSERVED value is only an observation time. */
-  var sections = atisSections(trimmed).map(function (sec) {
+  var rawSections = atisSections(trimmed);
+  var splitReport = rawSections.filter(function (sec) { return atisSectionKind(sec) !== 'combined'; }).length > 0 &&
+    rawSections.length > 1;
+  var sections = rawSections.map(function (sec) {
     var k = atisSectionKind(sec);
     var issue = atisHasTextTime(sec) ? atisTextTime(sec, now) : 0;
-    var obs = partObserved[k] || observed || 0;
+    /* v34 PR #11 HOLD: in a split arrival/departure report, a section without its own
+       time or its own ATIS-PART observation never inherits the newest global
+       ATIS-OBSERVED time (which may belong to the other section). It stays unverified. */
+    var obs = partObserved[k] || (splitReport ? 0 : observed) || 0;
     return { kind: k, text: sec, stamp: issue || obs, provenance: issue ? 'issue' : obs ? 'observed' : '' };
   });
   var provenance;
@@ -2354,6 +2389,9 @@ function mergeAtisSections(previous, incoming) {
   incoming.sections.forEach(function (x) {
     var old = byKind[x.kind];
     if (old && old.stamp && x.stamp && x.stamp < old.stamp) { retained = true; return; }
+    /* v34 PR #11 HOLD: a dated cached section is kept against an undated/unverified
+       replacement of the same kind. */
+    if (old && old.stamp && !x.stamp) { retained = true; return; }
     byKind[x.kind] = x;
   });
   var order = ['arrival', 'departure', 'combined'], out = [];
@@ -3479,7 +3517,10 @@ setInterval(updateChrome, 2000);
          after rotation / toolbar changes), extend #app to the visible bottom edge. */
       var visibleBottom = vv.height > 0 && vv.scale <= 1.01 ? vv.height + vv.offsetTop : 0;
       var layoutH = Math.max(window.innerHeight || 0, document.documentElement ? document.documentElement.clientHeight || 0 : 0);
-      if (visibleBottom > layoutH + 1 && visibleBottom > app.clientHeight + 1) {
+      /* v34 PR #11 HOLD: decide from the unadjusted layout height only. app.clientHeight
+         already includes a previous override, so using it cleared the override on the
+         next event and the gap returned. */
+      if (visibleBottom > layoutH + 1) {
         st.bottom = 'auto'; st.height = Math.round(visibleBottom) + 'px';
       } else if (st.height && !st.width) { st.height = ''; st.bottom = ''; }
     } else {

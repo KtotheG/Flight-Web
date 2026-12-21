@@ -152,12 +152,122 @@ async function routeCards(browser) {
   }
 }
 
+
+async function nonFollowRecovery(browser) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const page = await context.newPage(), errors = [], routeReqs = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.clock.install();
+  await page.addInitScript(() => localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32.1, lon: -110.9 }, range: 1150, photo: false })));
+  const feed = { phase: 'initial' };
+  await page.route('**/*', async r => {
+    const u = new URL(r.request().url());
+    if (u.origin !== origin) return r.abort();
+    if (u.pathname === '/api/adsb') {
+      let ac = [{ hex: 'a1b2c3', flight: 'UAL618', lat: 32.1, lon: -110.9, seen: 0, seen_pos: 0, r: 'N123UA' }];
+      if (feed.phase === 'lost') ac = [];
+      if (feed.phase === 'back') ac = [{ hex: 'a1b2c3', lat: 32.12, lon: -110.9, seen: 0, seen_pos: 0 }];
+      if (feed.phase === 'call') ac = [{ hex: 'a1b2c3', flight: 'UAL619', lat: 32.12, lon: -110.9, seen: 0, seen_pos: 5 }];
+      if (feed.phase === 'posonly') ac = [{ hex: 'a1b2c3', lat: 32.12, lon: -110.9, seen: 0, seen_pos: 0 }];
+      return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: await page.evaluate(() => Date.now()), ac } });
+    }
+    if (u.pathname === '/api/route') {
+      routeReqs.push(u.searchParams.get('callsign'));
+      return r.fulfill({ json: { kind: 'callsign-route', airline: 'United Airlines', origin: { icao_code: 'KEWR', iata_code: 'EWR' }, destination: { icao_code: 'KDEN', iata_code: 'DEN' }, source: 'adsbdb.com' } });
+    }
+    if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+    const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+    return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+  await page.clock.runFor(3000);
+  const routeState = () => page.evaluate(() => { const e = document.getElementById('detail-route'); return { text: e.textContent, hidden: e.classList.contains('hidden') }; });
+  try {
+    await page.mouse.click(195, 422);
+    await page.clock.runFor(1500);
+    await page.click('#btn-follow');
+    await page.clock.runFor(1500);
+    assert.equal(await page.evaluate(() => window.FlightWeb.state().followHex), 'a1b2c3', 'following UAL618');
+    feed.phase = 'lost';
+    await page.clock.runFor(75000);
+    feed.phase = 'back';
+    await page.clock.runFor(6000); // reacquired without callsign
+    let st = await routeState();
+    assert.ok(st.hidden && !/United Airlines/.test(st.text), 'reacquisition without callsign keeps stale route suppressed: ' + JSON.stringify(st));
+    // Stop following right after the callsign-less reacquisition.
+    await page.click('#btn-follow');
+    await page.clock.runFor(500);
+    assert.equal(await page.evaluate(() => window.FlightWeb.state().followHex), '', 'Follow stopped');
+    feed.phase = 'call'; // UAL619 five seconds later, seen=0, seen_pos=5, unchanged position
+    await page.clock.runFor(6000);
+    const title = await page.evaluate(() => document.getElementById('detail-title').textContent);
+    assert.match(title, /UAL619/, 'title shows the fresh callsign with Follow off: ' + title);
+    st = await routeState();
+    assert.ok(routeReqs.includes('UAL619'), 'fresh permitted callsign re-enables route lookup with Follow off: ' + JSON.stringify(routeReqs));
+    assert.ok(!st.hidden && /United Airlines/.test(st.text), 'route shown after fresh callsign with Follow off: ' + JSON.stringify(st));
+    feed.phase = 'posonly';
+    await page.clock.runFor(12000);
+    st = await routeState();
+    assert.ok(!st.hidden && /United Airlines/.test(st.text), 'later position-only rows keep the route: ' + JSON.stringify(st));
+    assert.deepEqual(errors, []);
+    passes.push('non-follow recovery: Follow stopped after callsign-less reacquisition, UAL619 (seen_pos=5) re-enabled route ' + JSON.stringify(routeReqs));
+  } finally { await context.close(); }
+}
+
+async function partialRouteTtl(browser) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const page = await context.newPage(), errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.clock.install();
+  await page.addInitScript(() => localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32.1, lon: -110.9 }, range: 1150, photo: false })));
+  const route = { full: false, calls: 0 };
+  await page.route('**/*', async r => {
+    const u = new URL(r.request().url());
+    if (u.origin !== origin) return r.abort();
+    if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: await page.evaluate(() => Date.now()), ac: [{ hex: 'a1b2c3', flight: 'UAL618', lat: 32.1, lon: -110.9, seen: 0, seen_pos: 0 }] } });
+    if (u.pathname === '/api/route') {
+      route.calls++;
+      // Airline-only 200 while the alternate provider timed out; full endpoints once it recovers.
+      return r.fulfill({ json: route.full
+        ? { kind: 'callsign-route', airline: 'United Airlines', origin: { icao_code: 'KEWR', iata_code: 'EWR' }, destination: { icao_code: 'KDEN', iata_code: 'DEN' }, source: 'adsbdb.com' }
+        : { kind: 'callsign-route', airline: 'United Airlines', origin: null, destination: null, source: 'adsbdb.com', callsign: 'UAL618' } });
+    }
+    if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+    const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+    return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+  await page.clock.runFor(3000);
+  const routeState = () => page.evaluate(() => { const e = document.getElementById('detail-route'); return { text: e.textContent, hidden: e.classList.contains('hidden') }; });
+  try {
+    await page.mouse.click(195, 422);
+    await page.clock.runFor(3000);
+    let st = await routeState();
+    assert.ok(!st.hidden && /Airline: United Airlines/.test(st.text) && !/Departure/.test(st.text), 'airline-only partial route shown: ' + JSON.stringify(st));
+    const c1 = route.calls;
+    await page.clock.runFor(30000);
+    assert.equal(route.calls, c1, 'partial route not re-requested before its 60 s TTL');
+    route.full = true; // alternate provider recovered
+    await page.clock.runFor(40000);
+    assert.ok(route.calls > c1, 'partial route re-requested after TTL: ' + c1 + ' -> ' + route.calls);
+    st = await routeState();
+    assert.ok(!st.hidden && /Departure: /.test(st.text) && /Arrival: /.test(st.text) && /DEN/.test(st.text), 'full endpoints picked up after partial TTL: ' + JSON.stringify(st));
+    const c2 = route.calls;
+    await page.clock.runFor(90000);
+    assert.equal(route.calls, c2, 'complete route stays cached (no further refresh)');
+    assert.deepEqual(errors, []);
+    passes.push('partial route cache TTL: airline-only held <60 s (' + c1 + ' calls), refreshed after TTL (' + route.calls + ' calls), full EWR->DEN shown, complete route cached');
+  } finally { await context.close(); }
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || undefined, args: ['--no-sandbox'] });
   try {
     await followRecovery(browser);
     await offsetPinch(browser);
     await routeCards(browser);
+    await nonFollowRecovery(browser);
+    await partialRouteTtl(browser);
     console.log('PASS v34 Codex HOLD browser: ' + passes.join('; '));
   } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });
