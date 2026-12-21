@@ -135,6 +135,22 @@ class QuotaTests(ThreeLegRelay, unittest.TestCase):
         self.assertIsInstance(result, server.Bad)
         self.assertEqual((result.status, result.retry_after), (429, "31"))
 
+    def test_v33_two_quota_backups_keep_the_longer_hold(self):
+        # v33 follow-up: secondary 300 s then tertiary 10 s keeps 300 s, and the reverse order too.
+        for second, third in (("300", "10"), ("10", "300")):
+            with self.subTest(second=second, third=third):
+                result, calls = self.relay(lambda: _Response(b"", 204), quota("api.airplanes.live", second),
+                                           quota("opendata.adsb.fi", third))
+                self.assertIsInstance(result, server.Bad)
+                self.assertEqual((result.status, result.retry_after), (429, "300"))
+        # Same with restriction notices delivered on a 200.
+        for second, third in (("300", "10"), ("10", "300")):
+            with self.subTest(notices=True, second=second, third=third):
+                result, _ = self.relay(untimed({"hex": "AAA001", "dbFlags": 8}), quota("api.airplanes.live", second),
+                                       quota("opendata.adsb.fi", third))
+                self.assertNotIsInstance(result, server.Bad)
+                self.assertEqual((result[0], result[4]), (200, "300"))
+
     def test_no_quota_success_has_no_retry_after(self):
         ok = lambda: _Response(b'{"aircraft":[{"hex":"abc777"}],"now":%d}' % STAMP)
         result, _ = self.relay(lambda: _Response(b"", 204), lambda: _Response(b"", 204), ok)

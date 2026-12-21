@@ -21,6 +21,26 @@ import server
 import observed_precip as precip
 
 
+def precip_fixture(stamp):
+    import datetime as _dt
+    import gzip
+    import io
+    import struct
+    from PIL import Image
+
+    def section(n, d):
+        return struct.pack('>IB', len(d) + 5, n) + d
+    d = _dt.datetime.fromtimestamp(stamp, _dt.timezone.utc)
+    ident = section(1, bytes.fromhex('00a10000ff0103') + struct.pack('>H7B', d.year, d.month, d.day, d.hour, d.minute, d.second, 2, 7))
+    product = bytes.fromhex('00000022040000000006010800610000000000000000660000000000ff0100000000')
+    rep = bytes.fromhex('00000015050175d7200029c1f00000000000011000')
+    im = Image.new('I;16', precip.DIM, 30)
+    b = io.BytesIO()
+    im.save(b, format='PNG')
+    data = ident + precip.GRID + product + rep + section(6, b'\xff') + section(7, b.getvalue()) + b'7777'
+    return gzip.compress(b'GRIB\0\0\xd1\x02' + struct.pack('>Q', 16 + len(data)) + data)
+
+
 def epoch(y, mo, d, h, mi):
     return calendar.timegm((y, mo, d, h, mi, 0))
 
@@ -95,8 +115,11 @@ class MrmsAwsDoesNotStarveIem(ServerCase):
         seen = []
         state = {"iem": False}
 
+        # v33: cascade candidates are decoded before acceptance, so the fixture is a real fresh GRIB.
+        payload = precip_fixture(int(time.time()) - 60)
+
         def latest(fetch_fn):
-            state["iem"] = fetch_fn() == b"iem-payload"
+            state["iem"] = fetch_fn() == payload
             return None
 
         def fetch(url, **kw):
@@ -110,7 +133,7 @@ class MrmsAwsDoesNotStarveIem(ServerCase):
                     time.sleep(max(0.0, min(4.0, deadline - time.monotonic())))
                 raise server.Bad("upstream unavailable", 502, "aws listing timeout")
             if "mtarchive" in url and url.endswith(".grib2.gz"):
-                return 200, "application/octet-stream", b"iem-payload"
+                return 200, "application/octet-stream", payload
             if "mtarchive" in url:
                 day = time.strftime("%Y%m%d", time.gmtime())
                 name = "PrecipRate_00.00_%s-120000.grib2.gz" % day

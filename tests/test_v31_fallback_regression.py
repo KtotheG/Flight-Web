@@ -181,6 +181,49 @@ class MrmsOrder(ServerCase):
         first_iem = next(i for i, u in enumerate(seen) if "mtarchive" in u)
         self.assertTrue(any("noaa-mrms-pds" in u for u in seen[:first_iem]), seen)
 
+    def test_v33_stale_or_undecodable_primary_grib_continues_fallback(self):
+        # v33 follow-up (v31 HOLD): an HTTP 200 primary that is stale or undecodable must not
+        # stop the cascade; the fresh AWS copy is served instead.
+        from test_v31_final_audit_regression import precip_fixture
+        now = int(time.time())
+        fresh = precip_fixture(now - 60)
+        stale = precip_fixture(now - 7200)
+        day = time.gmtime()
+        aws_key = "CONUS/PrecipRate_00.00/%s/MRMS_PrecipRate_00.00_%s.grib2.gz" % (
+            time.strftime("%Y%m%d", day), time.strftime("%Y%m%d-%H%M%S", day))
+        for label, primary in (("stale", stale), ("undecodable", b"not-a-grib")):
+            with self.subTest(primary=label):
+                seen = []
+
+                def fetch(url, **kw):
+                    seen.append(url)
+                    if "mrms.ncep.noaa.gov" in url:
+                        return 200, "application/octet-stream", primary
+                    if "noaa-mrms-pds" in url and "list-type" in url:
+                        return 200, "application/xml", ("<ListBucketResult><Key>%s</Key></ListBucketResult>" % aws_key).encode()
+                    if "noaa-mrms-pds" in url:
+                        return 200, "application/octet-stream", fresh
+                    raise AssertionError(url)
+
+                with patch.object(server, "PRECIP", precip.PrecipCache()), patch.object(server, "fetch", side_effect=fetch):
+                    status, _, body = self.get("/api/observed-precip")
+                self.assertEqual(status, 200, (label, seen, body))
+                self.assertEqual(json.loads(body)["frame"], precip.decode_grib(fresh, time.time()).stamp)
+                self.assertTrue(any("noaa-mrms-pds" in u and "list-type" not in u for u in seen), seen)
+        # A fresh decodable primary still wins without touching fallbacks.
+        seen = []
+
+        def fetch_primary(url, **kw):
+            seen.append(url)
+            if "mrms.ncep.noaa.gov" in url:
+                return 200, "application/octet-stream", fresh
+            raise AssertionError(url)
+
+        with patch.object(server, "PRECIP", precip.PrecipCache()), patch.object(server, "fetch", side_effect=fetch_primary):
+            status, _, _ = self.get("/api/observed-precip")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(seen), 1, seen)
+
     def test_precip_cascade_budget_under_browser_deadline(self):
         self.assertLess(server.PRECIP_CASCADE_BUDGET, 15)
         budgets = []

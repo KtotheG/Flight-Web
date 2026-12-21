@@ -149,6 +149,9 @@ def render_tile(frame, z, x, y):
     out[..., :3] = np.clip(np.rint(colour), 0, 255).astype(np.uint8)
     out[..., 3] = np.clip(np.rint(a_b * 255.0), 0, 255).astype(np.uint8)
     out[out[..., 3] == 0] = 0
+    # v33 follow-up (v31 HOLD): re-apply the validity mask AFTER the blur so
+    # precipitation never bleeds into missing (negative-rate / out-of-domain) cells.
+    out[~valid] = 0
     out = out[pad:pad + 256, pad:pad + 256]
     buf = io.BytesIO()
     Image.fromarray(out, 'RGBA').save(buf, format='PNG')
