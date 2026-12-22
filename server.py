@@ -546,7 +546,9 @@ def _note_provider_quota(url, retry_after):
     seconds = _retry_after_seconds(retry_after)
     if seconds is None:
         seconds = 60
-    seconds = max(1, min(seconds, 86400))
+    # v35 Qodex round 2: keep the provider's full parsed Retry-After; capping at
+    # one day would let later scans contact the provider before its deadline.
+    seconds = max(1, seconds)
     key = _provider_key(url)
     until = time.monotonic() + seconds
     with _provider_quota_lock:
@@ -751,6 +753,11 @@ def api_adsb(p):
         except Bad as backup_error:
             if backup_error.status == 429 and backup_error.detail in LOCAL_CAPACITY_DETAILS:
                 _request_deadline.reset(secondary_token)
+                # v35 Qodex round 2: stop failover on a local capacity rejection, but
+                # still deliver restriction notices already collected from the primary.
+                notices = _merge_privacy_notices(notices, getattr(backup_error, "privacy_notices", None) or [])
+                if notices or notices.overflow:
+                    return (200, "application/json", _privacy_payload(notices), "adsb.lol")
                 raise
             _request_deadline.reset(secondary_token)
             secondary_token = None
@@ -764,6 +771,15 @@ def api_adsb(p):
                 third = _adsbfi_as_ac(third)
             except Bad as third_error:
                 if third_error.status == 429 and third_error.detail in LOCAL_CAPACITY_DETAILS:
+                    # v35 Qodex round 2: deliver collected restriction notices instead
+                    # of losing them to the local capacity 429 (no further failover).
+                    notices = _merge_privacy_notices(notices, getattr(third_error, "privacy_notices", None) or [])
+                    if notices or notices.overflow:
+                        source = "adsb.lol" if not getattr(backup_error, "privacy_notices", None) else "airplanes.live"
+                        body = _privacy_payload(notices)
+                        if getattr(backup_error, "status", None) == 429:
+                            return (200, "application/json", body, source, backup_error.retry_after or "60")
+                        return (200, "application/json", body, source)
                     raise
                 e = third_error
                 notices = _merge_privacy_notices(notices, getattr(e, "privacy_notices", None) or [])
@@ -780,11 +796,10 @@ def api_adsb(p):
                     # v31 HOLD: the secondary provider's quota hold survives a
                     # successful tertiary scan; the browser honours Retry-After.
                     hold = backup_error.retry_after or "60"
-                # v35 review: a primary quota hold also survives a successful
-                # tertiary scan; report the longest applicable hold.
-                if primary_error is not None and primary_error.status == 429:
-                    primary_hold = primary_error.retry_after or "60"
-                    hold = primary_hold if hold is None else _longer_retry_after(primary_hold, hold)
+                # v35 Qodex round 2: the primary's quota hold stays in the relay's
+                # per-provider cooldown (_provider_quota_until skips it on later
+                # scans); attaching it here would stall browser polling while the
+                # healthy tertiary keeps serving.
                 if hold is not None:
                     return (*delivered[:3], "adsb.fi", hold)
                 return (*delivered, "adsb.fi")
@@ -794,24 +809,17 @@ def api_adsb(p):
             if notices or notices.overflow:
                 body = _privacy_payload(notices)
                 source = "adsb.lol" if not getattr(e, "privacy_notices", None) else "airplanes.live"
-                # v35 review: a primary quota hold survives a privacy-only 200
-                # as well; merge it with any backup hold (longest wins).
-                primary_hold = None
-                if primary_error is not None and primary_error.status == 429:
-                    primary_hold = primary_error.retry_after or "60"
+                # v35 Qodex round 2: a primary quota hold is kept only in the relay's
+                # per-provider cooldown, never as a global Retry-After on a
+                # privacy-only 200, so panning can rescan a recovered backup.
                 if e.status == 429:
-                    # Deliver the revocations, but keep the provider quota
+                    # Deliver the revocations, but keep the backup provider quota
                     # backoff: the browser honours Retry-After on this 200.
-                    hold = e.retry_after or "60"
-                    if primary_hold is not None:
-                        hold = _longer_retry_after(primary_hold, hold)
-                    return (200, "application/json", body, source, hold)
+                    return (200, "application/json", body, source, e.retry_after or "60")
                 if e.status == 502:
                     # Neither leg has a usable scan, but a leg carried
                     # restriction notices. Deliver them without a source time so
                     # the browser revokes privacy-restricted identities.
-                    if primary_hold is not None:
-                        return (200, "application/json", body, source, primary_hold)
                     return (200, "application/json", body, source)
             if getattr(backup_error, "status", None) == 429 and e.status == 429:
                 e.retry_after = _longer_retry_after(backup_error.retry_after, e.retry_after)

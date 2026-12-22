@@ -16,14 +16,26 @@ function allowedOrigins(env) {
   const raw = env && typeof env.ALLOWED_ORIGINS === "string" && env.ALLOWED_ORIGINS.trim() ? env.ALLOWED_ORIGINS : DEFAULT_ALLOWED_ORIGINS;
   // v35 review: URL schemes and hosts are case-insensitive and browsers send a
   // lowercase Origin, so compare configured origins case-insensitively.
-  return raw.split(",").map((s) => s.trim().replace(/\/+$/, "").toLowerCase()).filter(Boolean);
+  // v35 Qodex round 2: normalize each entry with URL.origin (default ports such as
+  // :443/:80 are dropped, matching the browser Origin) and drop wildcards or
+  // entries that are not http(s) origins, so "*" can never open the allowlist.
+  const out = [];
+  for (const s of raw.split(",")) {
+    const item = s.trim();
+    if (!item || item === "*") continue;
+    try {
+      const u = new URL(item);
+      if ((u.protocol === "https:" || u.protocol === "http:") && u.origin !== "null") out.push(u.origin.toLowerCase());
+    } catch (_) { /* not a URL: ignore */ }
+  }
+  return out;
 }
 function corsHeadersFor(request, env) {
   const origin = (request.headers.get("Origin") || "").trim();
   const originKey = origin.toLowerCase();
   const list = allowedOrigins(env);
   const h = { ...CORS };
-  if (origin && (list.indexOf("*") >= 0 || list.indexOf(originKey) >= 0)) h["Access-Control-Allow-Origin"] = origin;
+  if (origin && list.indexOf(originKey) >= 0) h["Access-Control-Allow-Origin"] = origin;
   return h;
 }
 function applyCors(resp, cors) {

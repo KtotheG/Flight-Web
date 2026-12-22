@@ -325,31 +325,79 @@ class V35ReviewRegressionTests(ThreeLegRelay, unittest.TestCase):
         # 200 body without a source time: rejected as 502 but keeps the restriction notice.
         return lambda: _Response(json.dumps({"ac": [{"hex": "AAA001", "dbFlags": 1}]}).encode())
 
-    def test_tertiary_success_keeps_longest_primary_quota_hold(self):
-        # Graphify: primary 429/300, secondary 429/10, tertiary data -> Retry-After must be 300, not 10.
+    def test_tertiary_success_does_not_carry_primary_quota_hold(self):
+        # Qodex round 2: the primary hold lives in the relay cooldown, not in a global
+        # Retry-After on a healthy adsb.fi scan (which would stall browser polling).
+        # Primary 429/300, secondary 429/10, tertiary data -> only the secondary hold (10).
         result, calls = self.hosts(quota("api.adsb.lol", "300"), quota("api.airplanes.live", "10"), self.ok_fi())
         self.assertNotIsInstance(result, server.Bad)
         self.assertEqual(result[3], "adsb.fi")
-        self.assertEqual(len(result), 5, result)
-        self.assertEqual(result[4], "300")
-        # Primary 429/300, secondary 502, tertiary data -> the primary hold is reported too.
+        self.assertEqual(result[4] if len(result) > 4 else None, "10", result)
+        # Primary 429/300, secondary 502, tertiary data -> no Retry-After at all.
         server._provider_quota_until.clear()
         result, calls = self.hosts(quota("api.adsb.lol", "300"), urllib.error.URLError("down"), self.ok_fi())
         self.assertEqual(result[3], "adsb.fi")
-        self.assertEqual(result[4] if len(result) > 4 else None, "300", result)
+        self.assertEqual(len(result), 4, result)
+        # ...while the held primary is still skipped (without contact) on the next scan.
+        result, calls = self.hosts(self.ok(), urllib.error.URLError("down"), self.ok_fi())
+        self.assertEqual(result[3], "adsb.fi")
+        self.assertNotIn("api.adsb.lol", calls, calls)
 
-    def test_privacy_only_response_keeps_primary_quota_hold(self):
-        # Graphify + Qodex minor: primary 429/300, backups unusable but carrying notices ->
-        # the privacy-only 200 must still carry the primary Retry-After.
+    def test_privacy_only_response_does_not_carry_primary_quota_hold(self):
+        # Qodex round 2: primary 429/300, backups unusable (502) but carrying notices ->
+        # the privacy-only 200 delivers the notices without the primary Retry-After.
         result, calls = self.hosts(quota("api.adsb.lol", "300"), self.invalid_with_notice(), self.invalid_with_notice())
         self.assertNotIsInstance(result, server.Bad)
         self.assertEqual(result[0], 200)
         self.assertIn(b"AAA001", result[2])
-        self.assertEqual(result[4] if len(result) > 4 else None, "300", result)
-        # Primary 429/300, secondary 429/10 with notices, tertiary unusable -> longest hold (300).
+        self.assertEqual(len(result), 4, result)
+        # The held primary is skipped on the next scan while backups are retried.
+        result, calls = self.hosts(self.ok(), self.ok(), self.ok())
+        self.assertEqual(result[3], "airplanes.live")
+        self.assertNotIn("api.adsb.lol", calls, calls)
+        # A backup quota hold on a privacy-only 200 is still reported (backup leg limited).
         server._provider_quota_until.clear()
-        result, calls = self.hosts(quota("api.adsb.lol", "300"), self.invalid_with_notice(), self.invalid_with_notice())
-        self.assertEqual(result[4] if len(result) > 4 else None, "300", result)
+
+        # Secondary invalid-with-notice, tertiary quota 429/45 -> the backup hold is reported.
+        result, calls = self.hosts(quota("api.adsb.lol", "300"), self.invalid_with_notice(), quota("opendata.adsb.fi", "45"))
+        self.assertEqual(result[0], 200)
+        self.assertIn(b"AAA001", result[2])
+        self.assertEqual(result[4] if len(result) > 4 else None, "45", result)
+
+    def test_backup_capacity_rejection_still_delivers_primary_notices(self):
+        # Qodex round 2: a local capacity 429 on a backup leg must not drop restriction
+        # notices already collected from the primary, and must not fail over further.
+        for detail in ("inflight cap", "active body budget"):
+            with self.subTest(detail=detail, leg="secondary"):
+                server._provider_quota_until.clear()
+                result, calls = self.hosts(self.invalid_with_notice(), server.Bad("too many requests", 429, detail),
+                                           self.ok_fi())
+                self.assertNotIsInstance(result, server.Bad, result)
+                self.assertEqual(result[0], 200)
+                self.assertIn(b"AAA001", result[2])
+                self.assertEqual(calls, ["api.adsb.lol", "api.airplanes.live"], calls)
+            with self.subTest(detail=detail, leg="tertiary"):
+                server._provider_quota_until.clear()
+                result, calls = self.hosts(self.invalid_with_notice(), urllib.error.URLError("down"),
+                                           server.Bad("too many requests", 429, detail))
+                self.assertNotIsInstance(result, server.Bad, result)
+                self.assertEqual(result[0], 200)
+                self.assertIn(b"AAA001", result[2])
+                self.assertEqual(calls, ["api.adsb.lol", "api.airplanes.live", "opendata.adsb.fi"], calls)
+        # Without any notices the capacity rejection is still returned as 429.
+        server._provider_quota_until.clear()
+        result, calls = self.hosts(urllib.error.URLError("down"), server.Bad("too many requests", 429, "inflight cap"),
+                                   self.ok_fi())
+        self.assertIsInstance(result, server.Bad)
+        self.assertEqual(result.status, 429)
+        self.assertEqual(calls, ["api.adsb.lol", "api.airplanes.live"], calls)
+
+    def test_provider_cooldown_honours_retry_after_longer_than_one_day(self):
+        # Qodex round 2: a Retry-After longer than one day is kept in full.
+        server._note_provider_quota("https://api.adsb.lol/v2/lat/0/lon/0/dist/1", "172800")
+        left = server._provider_quota_remaining("https://api.adsb.lol/v2/lat/0/lon/0/dist/1")
+        self.assertGreater(left, 86400, left)
+        self.assertLessEqual(left, 172800, left)
 
     def test_zoom_17_six_digit_photo_tile_is_routed(self):
         # Negative control: the old five-digit route pattern rejected y/x >= 100000 with 404.

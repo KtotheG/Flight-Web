@@ -395,6 +395,140 @@ async function reviewRegressions(browser) {
       passes.push('review #8 gesture rescan respects a superseded request\'s HTTP 429 Retry-After hold');
     } finally { await context.close(); }
   }
+
+  // Qodex round 2 #4: a short HTTP 429 rejection must not inherit a longer fallback Retry-After hold.
+  {
+    const origin = 'https://v35.test';
+    const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: vp.dpr, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const page = await context.newPage(), log = [];
+    const ctl = { release: null, n: 0 };
+    await page.clock.install();
+    await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), { home: HOME, range: 300, photo: false, layers: 32 });
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url());
+      if (u.origin !== origin) return r.abort();
+      if (u.pathname === '/api/adsb') {
+        const i = ++ctl.n; log.push({ i, t: Date.now(), q: u.search });
+        // Successful fallback scan carrying a five-minute Retry-After (soft hold).
+        if (i === 1) return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.fi', 'Retry-After': '300' }, json: { now: Date.now(), ac: [] } });
+        // Gesture rescan, held in flight, then superseded and answered with a short 5 s 429.
+        if (i === 2) { await new Promise(res => { ctl.release = res; }); log.push({ i, done: Date.now(), status: 429 }); return r.fulfill({ status: 429, headers: { 'Retry-After': '5' }, json: { error: 'too many requests' } }); }
+        return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+      }
+      if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+      const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+      return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+    });
+    try {
+      await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+      await page.clock.runFor(3000);
+      assert.equal(ctl.n, 1, 'initial scan: ' + JSON.stringify(log));
+      await pan(page, vp.width * 0.8, vp.height * 0.5, -vp.width * 0.5, 0);
+      await page.clock.runFor(1500);
+      assert.equal(ctl.n, 2, 'gesture rescan did not start: ' + JSON.stringify(log));
+      await pan(page, vp.width * 0.7, vp.height * 0.52, -vp.width * 0.4, 0);
+      await page.clock.runFor(500);
+      ctl.release();
+      await page.clock.runFor(1500);
+      const before = ctl.n;
+      await page.clock.runFor(8000); // past the 5 s rejection, far inside the 300 s fallback hold
+      await pan(page, vp.width * 0.64, vp.height * 0.47, vp.width * 0.4, 0);
+      await page.clock.runFor(3000);
+      assert.ok(ctl.n > before, 'gesture rescan blocked after the short 429 expired (inherited the 300 s fallback hold): ' + JSON.stringify(log));
+      passes.push('qodex r2 #4 short superseded 429 (5 s) does not inherit the 300 s fallback hold for gesture rescans');
+    } finally { await context.close(); }
+  }
+
+  // Qodex round 2 #6: chart mode shows the satellite detail-limit warning past native satellite zoom.
+  for (const photo of [false, true]) {
+    const context = await browser.newContext({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const page = await context.newPage(), errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), { home: { lat: 0.5, lon: -110.94 }, range: 2.5, photo, layers: 32 });
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url());
+      if (u.origin !== 'https://v35.test') return r.abort();
+      if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+      if (u.pathname.startsWith('/tiles/eox/')) return r.fulfill({ contentType: 'image/png', body: SATELLITE });
+      if (u.pathname.startsWith('/tiles/sectional/')) return r.fulfill({ contentType: 'image/png', body: CHART });
+      if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+      const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+      return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+    });
+    try {
+      await page.goto('https://v35.test/index.html', { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(4000);
+      const cov = await page.evaluate(() => { const c = document.getElementById('map-coverage'); return c.classList.contains('hidden') ? '' : c.textContent; });
+      assert.match(cov, /Satellite detail limit/, (photo ? 'photo' : 'chart') + ' mode detail-limit warning missing: ' + JSON.stringify(cov));
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+  passes.push('qodex r2 #6 satellite detail-limit warning shown in chart mode and photo mode past native satellite zoom');
+
+  // Qodex round 2 #7: coarse parent satellite tiles must not trigger the Sectional fade.
+  {
+    const { context, page, errors } = await (async () => {
+      const context = await browser.newContext({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+      const page = await context.newPage(), errors = [];
+      page.on('pageerror', e => errors.push(e.message));
+      await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), { home: HOME, range: 5, photo: false, layers: 32 });
+      await page.route('**/*', async r => {
+        const u = new URL(r.request().url());
+        if (u.origin !== 'https://v35.test') return r.abort();
+        if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+        if (u.pathname.startsWith('/tiles/eox/')) {
+          if (+u.pathname.split('/')[3] >= 16) return r.fulfill({ status: 502, body: '' }); // requested-zoom tiles unavailable
+          return r.fulfill({ contentType: 'image/png', body: SATELLITE });
+        }
+        if (u.pathname.startsWith('/tiles/sectional/')) return r.fulfill({ contentType: 'image/png', body: CHART });
+        if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+        const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+        return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+      });
+      await page.goto('https://v35.test/index.html', { waitUntil: 'domcontentloaded' });
+      return { context, page, errors };
+    })();
+    try {
+      await page.waitForTimeout(5000);
+      const cov = await page.evaluate(() => { const c = document.getElementById('map-coverage'); return c.classList.contains('hidden') ? '' : c.textContent; });
+      assert.match(cov, /lower detail/, 'scenario did not fall back to coarse satellite tiles: ' + JSON.stringify(cov));
+      const px = await page.evaluate(() => { const c = document.getElementById('radar'); const d = c.getContext('2d').getImageData(Math.round(c.width * 0.5), Math.round(c.height * 0.62), 1, 1).data; return [d[0], d[1], d[2]]; });
+      assert.ok(px[0] > 120 && px[1] > 110, 'Sectional faded out while only coarse satellite tiles were drawn; basemap pixel ' + JSON.stringify(px));
+      assert.deepEqual(errors, []);
+      passes.push('qodex r2 #7 Sectional stays drawn over coarse satellite tiles: centre pixel ' + JSON.stringify(px));
+    } finally { await context.close(); }
+  }
+
+  // Qodex round 2 #11: a browser tab never extends #app to the screen height, even when the
+  // screen gap is within the bottom safe-area inset; standalone still fills the screen.
+  for (const standalone of [false, true]) {
+    const context = await browser.newContext({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const page = await context.newPage();
+    await page.addInitScript(sa => {
+      Object.defineProperty(window.screen, 'height', { get: () => 846 });
+      Object.defineProperty(window.screen, 'width', { get: () => 375 });
+      if (sa) Object.defineProperty(window.navigator, 'standalone', { get: () => true });
+      localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32.12, lon: -110.94 }, range: 300, photo: false, layers: 32 }));
+    }, standalone);
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url());
+      if (u.origin !== 'https://v35.test') return r.abort();
+      if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+      if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+      const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+      return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+    });
+    try {
+      await page.goto('https://v35.test/index.html', { waitUntil: 'domcontentloaded' });
+      await page.addStyleTag({ content: ':root{--sab:34px !important}' });
+      await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+      await page.waitForTimeout(1500);
+      const m = await page.evaluate(() => ({ app: document.getElementById('app').getBoundingClientRect().bottom, foot: document.getElementById('bottom').getBoundingClientRect().bottom, ih: innerHeight }));
+      if (!standalone) assert.ok(m.foot <= m.ih + 1 && m.app <= m.ih + 1, 'browser tab: footer pushed below the visible viewport by a safe-area-sized screen gap ' + JSON.stringify(m));
+      else assert.ok(Math.abs(m.foot - 846) <= 1, 'standalone: footer still extends to the screen edge ' + JSON.stringify(m));
+    } finally { await context.close(); }
+  }
+  passes.push('qodex r2 #11 browser-tab screen gap within the safe-area inset keeps the footer inside the viewport; standalone still fills the screen');
   passes.push('review #6 portrait footer spans inherit and shrink with the fitted font size ' + JSON.stringify(fit));
     } finally { await context.close(); }
   }

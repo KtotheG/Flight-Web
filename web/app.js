@@ -574,7 +574,7 @@ function updateCoverageReadout() {
   if (satelliteBase && photoViewport && photoViewport.missing > 0) {
     parts.push(photoViewport.loading ? 'Satellite coverage incomplete (loading)' : 'Satellite coverage incomplete (unavailable)');
   } else if (satelliteBase && photoViewport && photoViewport.lower > 0) parts.push('Satellite: lower detail');
-  else if (S.photo && photoViewport && photoViewport.detailLimited) parts.push('Satellite detail limit');
+  else if (satelliteBase && photoViewport && photoViewport.detailLimited) parts.push('Satellite detail limit');
   var traffic = trafficCoverageNotice();
   if (traffic) parts.push(traffic);
   var label = $('map-coverage');
@@ -915,20 +915,29 @@ function requestAircraft(path) {
         privacyEligible: sameOrigin && (source === 'adsb.lol' || source === 'airplanes.live' || source === 'adsb.fi') };
     });
   }).catch(function (error) {
-    if (error && error.status === 429) { noteAdsbQuota(error.retryAfter, Date.now()); adsbHardHoldUntil = Math.max(adsbHardHoldUntil, adsbRetryUntil); }
+    if (error && error.status === 429) {
+      /* v35 Qodex round 2: the hard hold is this 429's own Retry-After deadline, never a
+         longer fallback hold already stored in adsbRetryUntil. */
+      var rejectedAt = Date.now();
+      noteAdsbQuota(error.retryAfter, rejectedAt);
+      adsbHardHoldUntil = Math.max(adsbHardHoldUntil, adsbQuotaDeadline(error.retryAfter, rejectedAt));
+    }
     throw error;
   }).finally(function () { pendingAircraft.delete(path); });
   pendingAircraft.set(path, promise);
   return promise;
 }
-function noteAdsbQuota(raw, now) {
+function adsbQuotaDeadline(raw, now) {
   var value = String(raw || '').trim(), wait = 60000;
   if (/^\d{1,9}$/.test(value)) wait = Number(value) * 1000;
   else if (/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
     var date = Date.parse(value);
     if (Number.isFinite(date)) wait = date - now;
   }
-  adsbRetryUntil = Math.max(adsbRetryUntil, now + Math.max(wait, POLL_MS));
+  return now + Math.max(wait, POLL_MS);
+}
+function noteAdsbQuota(raw, now) {
+  adsbRetryUntil = Math.max(adsbRetryUntil, adsbQuotaDeadline(raw, now));
 }
 function releasePendingMapWeather() {
   if (!panWeatherPending) return;
@@ -1531,7 +1540,7 @@ function drawSectional() {
   /* v35 review: never fade the chart out where the satellite base is missing or
      still loading; otherwise the basemap shows dark gaps until imagery arrives. */
   if (sectionalFade < 1 && !(photoViewport && photoViewport.missing === 0 &&
-      (photoViewport.ready + photoViewport.lower) > 0)) sectionalFade = 1;
+      photoViewport.lower === 0 && photoViewport.ready > 0)) sectionalFade = 1;
   if (sectionalFade <= 0.01) return;
   ctx.save();
   drawTileLayer('sec', function (z, x, y) { return API + '/tiles/sectional/' + z + '/' + y + '/' + x; }, 8, 12, (S.photo ? 0.72 : 0.85) * sectionalFade, null);
@@ -3633,13 +3642,10 @@ setInterval(updateChrome, 2000);
          there; only extend when the page owns the whole screen, or when the gap is
          no larger than the bottom safe-area inset (home indicator area). */
       if (standalone) return gap;
-      /* v35 review: in a browser tab a gap of up to 60 px can be browser chrome, and
-         extending #app by it pushed the footer below the visible page. Only fill a gap
-         that is within the bottom safe-area inset (home-indicator area). */
-      var vvH = vv && vv.height > 0 && vv.scale <= 1.01 ? vv.height + vv.offsetTop : layoutH;
-      var sab = 0;
-      try { sab = parseFloat(window.getComputedStyle(document.documentElement).getPropertyValue('--sab')) || 0; } catch (e2) { sab = 0; }
-      return sab > 0 && gap <= sab + 1 && Math.abs(vvH - layoutH) <= 1 ? gap : 0;
+      /* v35 Qodex round 2: only a confirmed standalone/fullscreen display extends #app
+         to the screen height. In a regular browser tab always use the measured visible
+         viewport, so the footer is never pushed below the page. */
+      return 0;
     } catch (e) { return 0; }
   }
   function apply() {

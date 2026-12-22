@@ -55,3 +55,33 @@ console.log('PASS v30 proxy rate-limit table evicts expired/oldest windows witho
   assert.equal(res.status, 400, 'coordinate outside 2^17 stays out of range');
   console.log('PASS v35 review worker regressions: case-insensitive ALLOWED_ORIGINS, preflight, unlisted origin denied, z17 six-digit photo tiles routed');
 })().catch(e => { console.error(e); process.exit(1); });
+
+// ---- v35 Qodex round 2 worker regressions (PR #12) ----
+(async () => {
+  const wctx = { Date, Response, Request, Headers, URL, URLSearchParams, console, caches: { default: { match: async () => undefined, put: async () => {} } },
+    fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }) };
+  vm.createContext(wctx);
+  vm.runInContext(src.replace(/^export default/m, 'const __default =') + '\nthis.__worker = __default;', wctx);
+  const call = (origin, env, method = 'GET') => wctx.__worker.fetch(new Request('https://worker.test/healthz', { method, headers: origin ? { Origin: origin } : {} }), env);
+  // Default-port normalization: configured https://host:443 / http://host:80 match the browser Origin without the port.
+  let res = await call('https://pages.example', { ALLOWED_ORIGINS: 'https://Pages.Example:443/' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://pages.example', 'configured :443 origin matches browser Origin');
+  res = await call('http://localhost:8080', { ALLOWED_ORIGINS: 'http://localhost:8080' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'http://localhost:8080', 'explicit non-default port still matches');
+  res = await call('http://plain.example', { ALLOWED_ORIGINS: 'http://plain.example:80' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'http://plain.example', 'configured :80 origin matches browser Origin');
+  res = await call('https://pages.example:444', { ALLOWED_ORIGINS: 'https://pages.example:443' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'a different port is a different origin');
+  // Wildcard / non-URL entries never open the allowlist.
+  for (const cfg of ['*', '*,https://airspace-personal.apps.grok.bot', 'null', 'pages.example', 'ftp://pages.example']) {
+    res = await call('https://evil.example', { ALLOWED_ORIGINS: cfg });
+    assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'unlisted origin reflected with ALLOWED_ORIGINS=' + cfg);
+    res = await call('https://evil.example', { ALLOWED_ORIGINS: cfg }, 'OPTIONS');
+    assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'unlisted preflight reflected with ALLOWED_ORIGINS=' + cfg);
+  }
+  res = await call('https://airspace-personal.apps.grok.bot', { ALLOWED_ORIGINS: '*,https://airspace-personal.apps.grok.bot' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://airspace-personal.apps.grok.bot', 'listed origin still allowed beside a wildcard entry');
+  res = await call('https://evil.example', { ALLOWED_ORIGINS: '*' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'wildcard-only config allows nothing');
+  console.log('PASS v35 Qodex round 2 worker regressions: default-port origin normalization, wildcard/non-URL entries rejected');
+})().catch(e => { console.error(e); process.exit(1); });
