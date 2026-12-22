@@ -1945,7 +1945,45 @@ def api_route(p):
     raise Bad("route unavailable", 502, "all route sources unavailable")
 
 
+# AGL: terrain elevation (feet) for the selected aircraft, from Open-Meteo's free elevation API.
+_ELEV_CACHE = OrderedDict()
+_ELEV_LOCK = threading.Lock()
+_ELEV_CAP = 500
+
+
+def api_elevation(p):
+    _only(p, {"lat", "lon"})
+    lat = _num(p, "lat", -90, 90)
+    lon = _num(p, "lon", -180, 180)
+    key = "%.2f,%.2f" % (lat, lon)
+    with _ELEV_LOCK:
+        hit = _ELEV_CACHE.get(key)
+        if hit is not None:
+            _ELEV_CACHE.move_to_end(key)
+    if hit is not None:
+        return 200, "application/json", hit
+    try:
+        url = "https://api.open-meteo.com/v1/elevation?" + urllib.parse.urlencode(
+            {"latitude": "%.4f" % lat, "longitude": "%.4f" % lon})
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8"))
+        meters = data["elevation"][0]
+        if isinstance(meters, bool) or not isinstance(meters, (int, float)) or not math.isfinite(meters):
+            raise ValueError("bad elevation")
+        body = json.dumps({"ok": True, "elev_ft": int(round(meters * 3.28084))}, separators=(",", ":")).encode()
+    except Exception:
+        return 200, "application/json", b'{"ok":false}'  # never 500: the card just keeps MSL
+    with _ELEV_LOCK:
+        _ELEV_CACHE[key] = body
+        _ELEV_CACHE.move_to_end(key)
+        while len(_ELEV_CACHE) > _ELEV_CAP:
+            _ELEV_CACHE.popitem(last=False)
+    return 200, "application/json", body
+
+
 API_ROUTES = {
+    "/api/elevation": api_elevation,
     "/api/observed-precip": api_observed_precip,
     "/api/observed-cloud": api_observed_cloud,
     "/api/adsb": api_adsb,

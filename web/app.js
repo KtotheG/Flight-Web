@@ -779,6 +779,7 @@ function applyAircraftMessage(a, r, at) {
   field('ground', r.alt_baro === 'ground' || Number.isFinite(r.alt_baro), function () {
     a.ground = r.alt_baro === 'ground'; a.altKnown = Number.isFinite(r.alt_baro);
     a.alt = a.altKnown ? r.alt_baro : 0;
+    a.altGeom = Number.isFinite(r.alt_geom) ? r.alt_geom : null;
   });
   field('squawk', typeof r.squawk === 'string' && /^[0-7]{4}$/.test(r.squawk),
     function () { a.squawk = r.squawk; });
@@ -2390,6 +2391,36 @@ function requestRoute(cs) {
   }).catch(function () { routeRetryAt[cs] = Date.now() + 60000; /* unavailable: omit quietly */ })
     .then(function () { delete routePending[cs]; if (selected && aircraft[selected]) renderDetail(); });
 }
+/* AGL: approximate height above terrain = altitude minus terrain elevation at the aircraft
+   position (same-origin /api/elevation, ~1 km grid cache, in-flight deduped). */
+var terrainElevCache = new Map(), terrainElevPending = Object.create(null);
+function fmtFeet(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+function requestTerrainElevation(hex, lat, lon, key) {
+  if (terrainElevPending[key]) return;
+  terrainElevPending[key] = true;
+  fetch(API + '/api/elevation?lat=' + lat.toFixed(4) + '&lon=' + lon.toFixed(4), { cache: 'no-store' })
+    .then(function (res) { return res.status === 200 ? res.json() : null; })
+    .then(function (d) { terrainElevCache.set(key, d && d.ok === true && Number.isFinite(d.elev_ft) ? d.elev_ft : null); })
+    .catch(function () { terrainElevCache.set(key, null); })
+    .then(function () {
+      delete terrainElevPending[key];
+      if (terrainElevCache.size > 500) terrainElevCache.delete(terrainElevCache.keys().next().value);
+      var cur = selected && aircraft[selected];
+      if (cur && (selected === hex || (Number.isFinite(cur.lat) && Number.isFinite(cur.lon) &&
+          cur.lat.toFixed(2) + ',' + cur.lon.toFixed(2) === key))) renderDetail();
+    });
+}
+function altitudeDetail(a) {
+  if (a.ground) return 'On ground';
+  if (!a.altKnown) return 'Unknown';
+  var text = fmtFeet(a.alt) + ' ft MSL', key = a.lat.toFixed(2) + ',' + a.lon.toFixed(2);
+  if (!Number.isFinite(a.lat) || !Number.isFinite(a.lon)) return text;
+  if (!terrainElevCache.has(key)) { requestTerrainElevation(a.hex, a.lat, a.lon, key); return text; }
+  var elev = terrainElevCache.get(key);
+  if (!Number.isFinite(elev)) return text;
+  var base = a.altGeom != null ? a.altGeom : a.alt;
+  return text + ' (~' + fmtFeet(Math.max(0, Math.round(base - elev))) + ' ft AGL)';
+}
 function renderDetail() {
   var a = aircraft[selected];
   if (!a) return;
@@ -2403,7 +2434,7 @@ function renderDetail() {
     a.detailRestricted ? 'Aircraft identity withheld' : (a.callsign || 'No callsign') + '  |  ICAO ' + a.hex,
     'Position age ' + (a.seenAt === null ? 'Unknown' : Math.max(0, (Date.now() - a.seenAt) / 1000).toFixed(1) + ' s'),
     'Distance ' + dist.toFixed(1) + ' NM',
-    'Altitude ' + (a.ground ? 'On ground' : a.altKnown ? a.alt + ' ft' : 'Unknown'),
+    'Altitude ' + altitudeDetail(a),
     'Ground speed ' + (a.gs >= 0 ? Math.round(a.gs) + ' kt' : 'Unknown'),
     'Track ' + (a.track !== null ? pad3(Math.round(a.track)) + ' deg' : 'Unknown'),
     a.lat.toFixed(4) + ', ' + a.lon.toFixed(4),

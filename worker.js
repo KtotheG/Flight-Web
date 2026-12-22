@@ -302,6 +302,33 @@ async function weather(p) {
   return withCors(await upstream("https://api.open-meteo.com/v1/forecast?" + q, 300), "application/json");
 }
 
+const ELEV_CACHE = new Map();
+async function elevation(p) {
+  only(p, ["lat", "lon"]);
+  const lat = strictNum(p.get("lat"), -90, 90, "lat"), lon = strictNum(p.get("lon"), -180, 180, "lon");
+  const key = lat.toFixed(2) + "," + lon.toFixed(2);
+  const json = (b) => withCors(new Response(b, { headers: { "Cache-Control": "no-store" } }), "application/json");
+  if (ELEV_CACHE.has(key)) return json(ELEV_CACHE.get(key));
+  try {
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 3000);
+    let data;
+    try {
+      const r = await fetch("https://api.open-meteo.com/v1/elevation?latitude=" + lat.toFixed(4) + "&longitude=" + lon.toFixed(4),
+        { headers: { "User-Agent": UA }, signal: ctl.signal });
+      if (!r.ok) throw new Error("upstream HTTP " + r.status);
+      data = await r.json();
+    } finally { clearTimeout(timer); }
+    const m = data && Array.isArray(data.elevation) ? data.elevation[0] : null;
+    if (typeof m !== "number" || !Number.isFinite(m)) throw new Error("bad elevation");
+    const body = JSON.stringify({ ok: true, elev_ft: Math.round(m * 3.28084) });
+    ELEV_CACHE.set(key, body);
+    if (ELEV_CACHE.size > 500) ELEV_CACHE.delete(ELEV_CACHE.keys().next().value);
+    return json(body);
+  } catch (_) {
+    return json('{"ok":false}');
+  }
+}
+
 async function handleRequest(request) {
     if (request.method !== "GET" && request.method !== "HEAD") return bad("method not allowed", 405);
     const url = new URL(request.url);
@@ -337,6 +364,7 @@ async function handleRequest(request) {
         const g = await geocode((p.get("q") || "").trim());
         return g ? withCors(new Response(JSON.stringify(g)), "application/json") : bad("not found", 404);
       }
+      if (path === "/api/elevation") return await elevation(p);
       if (path.startsWith("/tiles/")) {
         if (url.search) throw new ClientError("unexpected parameter");
         return await tile(path);

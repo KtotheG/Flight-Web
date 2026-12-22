@@ -71,7 +71,7 @@ const seed=(rows,provider=live)=>{ now+=1; api.ingest(rows,provider,now); };
 /* v31: Keith approved an on-demand same-origin callsign-route lookup for public
  * commercial callsigns. Only that request is allowed; any other enrichment is not. */
 const routeReqs=()=>requests.filter(r=>/^\/api\/route\?callsign=/.test(String(r.url)));
-const otherReqs=()=>requests.filter(r=>!/^\/api\/route\?callsign=/.test(String(r.url)));
+const otherReqs=()=>requests.filter(r=>!/^\/api\/(route\?callsign|elevation\?lat)=/.test(String(r.url)));
 const details=()=>card()+'\n'+elem('detail-source').textContent+'\n'+elem('detail-title').textContent;
 function show(hex,row,provider=live){
   seed([aircraft(hex,'AAL123',{alt_baro:23000,gs:280,track:91,squawk:'1200',
@@ -86,7 +86,7 @@ function show(hex,row,provider=live){
   assert.equal(routeReqs()[0].url,'/api/route?callsign=AAL123');
   assert.match(visible,/adsb\.lol/);assert.match(visible,/AAL123/);
   assert.match(visible,/Position age/);assert.match(visible,/Distance .* NM/);
-  assert.match(visible,/Altitude 23000 ft/);assert.match(visible,/Ground speed 280 kt/);
+  assert.match(visible,/Altitude 23,000 ft MSL/);assert.match(visible,/Ground speed 280 kt/);
   assert.match(visible,/Track 091 deg/);assert.match(visible,/32\.0100, -111\.0000/);
   assert.match(visible,/Squawk 1200/);assert.match(visible,/N99XYZ/);
   assert.doesNotMatch(visible,/Make and model|Airline:|Airline ·|Route:|BOEING|B738/);
