@@ -207,6 +207,8 @@ class Bad(Exception):
         self.status = status
         self.detail = detail or message
         self.retry_after = retry_after
+        # v35 round 9: always present so quota notice handling can never raise AttributeError.
+        self.privacy_notices = None
 
 
 def _log(detail):
@@ -691,7 +693,13 @@ def _finalize_adsb_response(scan_result=None, source=None, notices=None,
 
         body = _privacy_payload(all_notices)
         hold = _provider_quota_retry(errors.get(chosen))
-        if hold is not None:
+        # v35 round 9 (Qodex PR #21): a notice-only 200 must not turn one provider's hold into a
+        # browser-wide polling delay while another relay provider failed without a quota hold
+        # (e.g. both backups 502) and can be retried. Provider holds stay in the relay.
+        retryable = any(_provider_quota_retry(err) is None for err in errors.values()
+                        if not (getattr(err, "status", None) == 429
+                                and getattr(err, "detail", None) in LOCAL_CAPACITY_DETAILS))
+        if hold is not None and not retryable:
             return (200, "application/json", body, chosen, hold)
         return (200, "application/json", body, chosen)
 
@@ -801,6 +809,12 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                         if count429 > max_bytes:
                             parts429 = []
                             break
+                    # v35 round 9 (Qodex PR #21): a quota body that ends before its advertised
+                    # Content-Length is incomplete; ignore it (the quota hold is already stored).
+                    quota_len = e.headers.get("Content-Length") if e.headers else None
+                    if (parts429 and quota_len and quota_len.strip().isascii() and quota_len.strip().isdecimal()
+                            and count429 < int(quota_len.strip())):
+                        parts429 = []
                     quota_body = b"".join(parts429)
                     parts429 = []
                     del parts429
@@ -813,9 +827,10 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                 # api_adsb keeps them across backup failover.
                 try:
                     quota.privacy_notices = _privacy_notices(quota_body)
+                    # v35 round 9: store inside the guard so extraction/storage failures never 500.
+                    _store_provider_notices(url, quota.privacy_notices)
                 except Exception as exc:
                     print("privacy notice extraction failed:", type(exc).__name__, file=sys.stderr)
-                _store_provider_notices(url, quota.privacy_notices)
             quota_body = None
             raise quota from None
         e.close()

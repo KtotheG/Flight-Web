@@ -143,7 +143,13 @@ class Round7AdsbNoticeMatrixTests(ThreeLegRelay, unittest.TestCase):
                             got_hexes = {r["hex"].lower() for r in rows if (r.get("dbFlags", 0) & 13)}
                             self.assertEqual(got_hexes, expected_notice_hexes, rows)
                             got_retry = result[4] if len(result) > 4 else None
-                            if kinds[source] == "429_notice":
+                            # v35 round 9: omit Retry-After when an executed provider failed
+                            # without a quota hold (502) and can be retried by ordinary polling.
+                            if any(kinds[p].startswith("502") for p in executed):
+                                self.assertIsNone(
+                                    got_retry,
+                                    f"notice-only response delayed polling while an unheld provider can be retried: {result!r}")
+                            elif kinds[source] == "429_notice":
                                 self.assertEqual(got_retry, self.RETRIES[source],
                                                  f"source {source} wrong Retry-After: {result!r}")
                             else:

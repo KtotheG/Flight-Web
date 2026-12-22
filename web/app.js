@@ -1020,6 +1020,16 @@ function poll(ticket) {
     ingest(d.ac, result.source, received, providerLagMs(d.now, received),
       { lat: +lat, lon: +lon, radius: dist, receivedAt: received }, obsolete);
     recordLiveReplay(d, received, obsolete);
+    /* v35 round 9 (Qodex PR #21): a restriction-only HTTP 200 without an observation
+       timestamp confirms no coverage; keep a pending forced scan armed and retry with
+       failure backoff (schedule() still honors the hard hold). */
+    if (wasForced && invalidTime && freeMap && !followHex) {
+      forcedViewportScan = freeMap && !followHex;
+      var noticeBackoff = feedFails <= 1 ? 4000 : feedFails === 2 ? 8000 : 15000;
+      aircraftRetryAt = Date.now() + noticeBackoff;
+      schedule(noticeBackoff);
+      return;
+    }
     schedule(POLL_MS);
   }).catch(function () {
     if (viewportAircraftRequest === pending) viewportAircraftRequest = null;
@@ -1773,6 +1783,14 @@ function hudObstacleRects() {
         var sr = sheet.getBoundingClientRect();
         if (sr.width > 0 && sr.height > 0) out.push({ x: sr.left - ox, y: sr.top - oy, w: sr.width, h: sr.height });
       }
+      /* v35 round 9 (Qodex PR #21): in landscape the open control stack floats over the
+         bottom-left of the map, so callsign labels must avoid it too. */
+      var stack = portrait ? null : document.getElementById('control-stack');
+      if (stack && stack.getBoundingClientRect &&
+          !(stack.classList && stack.classList.contains('hidden'))) {
+        var kr = stack.getBoundingClientRect();
+        if (kr.width > 0 && kr.height > 0) out.push({ x: kr.left - ox, y: kr.top - oy, w: kr.width, h: kr.height });
+      }
     }
   } catch (e) { /* geometry unavailable (non-DOM test harness) */ }
   return out;
@@ -2017,6 +2035,14 @@ function hudObstacleSignature() {
         parts.push(['sheet', Math.round(sr.left * 2), Math.round(sr.top * 2), Math.round(sr.width * 2), Math.round(sr.height * 2)].join(','));
       }
     }
+    /* v35 round 9: track the open landscape control stack geometry for HUD repaints. */
+    if (controlsOpen && !portrait) {
+      var stackSig = document.getElementById('control-stack');
+      if (stackSig && stackSig.getBoundingClientRect) {
+        var skr = stackSig.getBoundingClientRect();
+        parts.push(['control-stack', Math.round(skr.left * 2), Math.round(skr.top * 2), Math.round(skr.width * 2), Math.round(skr.height * 2)].join(','));
+      }
+    }
   } catch (e) { return null; }
   return parts.join('|');
 }
@@ -2064,6 +2090,8 @@ function observeHudObstacles() {
     }
     var sheetEl = document.getElementById('sheet'); /* v35 Qodex PR #17 */
     if (sheetEl) ro.observe(sheetEl);
+    var stackEl = document.getElementById('control-stack'); /* v35 round 9 */
+    if (stackEl) ro.observe(stackEl);
   }
 }
 observeHudObstacles();
@@ -2159,9 +2187,15 @@ function updateFollowChip() {
 function compactFooter() { return !!portrait && W > 0 && W <= 480; }
 /* If compact text still overflows (very narrow screens, long clock zone), shrink the
    footer font in 0.5px steps down to 8.5px instead of truncating with an ellipsis. */
+var lastFooterFitKey = null;
 function fitFooterText() {
   var bar = $('bottom');
   if (!bar || !bar.style || !bar.querySelectorAll) return;
+  /* v35 round 9 (Qodex PR #21): skip the synchronous refit when the footer text and
+     available width are unchanged since the last fit. */
+  var fitKey = (portrait ? 'p|' : 'l|') + bar.clientWidth + 'x' + bar.clientHeight + '|' + bar.textContent;
+  if (fitKey === lastFooterFitKey) return;
+  lastFooterFitKey = fitKey;
   bar.style.fontSize = '';
   var spans = bar.querySelectorAll('span'), i, over = false;
   for (i = 0; i < spans.length; i++) if (spans[i].scrollWidth > spans[i].clientWidth + 1) over = true;

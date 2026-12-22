@@ -69,7 +69,8 @@ function loadApp(extraGlobals) {
     '  poll, schedule, recoverUnscannedViewport, layout, startFollow, stopFollow, ingest, returnHome, centerMap, applyHome, setRange, enterReplay, leaveReplay, finishMapGesture,',
     '  setGesture(d, p) { downAt = d; pinch = p; },',
     '  getGesture() { return { downAt, pinch }; },',
-    '  hudObstacleSignature, observeHudObstacles,',
+    '  hudObstacleSignature, observeHudObstacles, hudObstacleRects, fitFooterText,',
+    '  portraitFlag() { return portrait; },',
     "  get controlsOpen() { return document.body.classList.contains('controls-open'); },",
     "  setControlsOpen(v) { document.body.classList.toggle('controls-open', v); },",
     '  get forced() { return forcedViewportScan; },',
@@ -458,5 +459,95 @@ function loadApp(extraGlobals) {
       'poll().catch() stalled on long adsbRetryUntil instead of retrying after backoff: delay=' + (lastSched && lastSched.ms));
   }
 
-  console.log('PASS v35 round-4/5/7/8 forced-scan, startFollow, controls-sheet signature, and worker regressions');
+  // --- Round-9 checks (Qodex PR #21 findings 3, 5, 6, 7) ---
+  // Finding 3: restriction-only HTTP 200 with Retry-After and no observation timestamp keeps forced scan armed
+  {
+    const noticeFetch = () => Promise.resolve({
+      ok: true, status: 200, redirected: false, url: '',
+      headers: { get: k => (k === 'Retry-After' ? '120' : k === 'X-Flight-Aircraft-Source' ? 'adsb.lol' : null) },
+      json: async () => ({ ac: [{ hex: 'aaa001', dbFlags: 8 }] })
+    });
+    const h = loadApp({ fetch: noticeFetch });
+    h.t.setViewportOutOfCoverage();
+    h.t.retryUntil = 0;
+    h.t.hardHoldUntil = 0;
+    h.t.aircraftRetryAt = 0;
+    h.t.panWeatherPending = false;
+    h.t.forced = true;
+    h.t.poll();
+    assert.equal(h.t.forced, false, 'forcedViewportScan should clear while request is in flight');
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(h.t.forced, true, 'forcedViewportScan lost after restriction-only 200 without observation timestamp');
+    const lastSched = h.schedules[h.schedules.length - 1];
+    assert.ok(lastSched && lastSched.ms <= 4000,
+      'restriction-only response did not retry the forced scan with failure backoff: delay=' + (lastSched && lastSched.ms));
+
+    // A real scan (observation timestamp) still consumes the forced scan.
+    const scanFetch = () => Promise.resolve({
+      ok: true, status: 200, redirected: false, url: '',
+      headers: { get: k => (k === 'X-Flight-Aircraft-Source' ? 'adsb.lol' : null) },
+      json: async () => ({ ac: [], now: s.now() })
+    });
+    const s = loadApp({ fetch: scanFetch });
+    s.t.setViewportOutOfCoverage();
+    s.t.retryUntil = 0; s.t.hardHoldUntil = 0; s.t.aircraftRetryAt = 0; s.t.panWeatherPending = false;
+    s.t.forced = true;
+    s.t.poll();
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(s.t.forced, false, 'successful scan must clear forcedViewportScan');
+  }
+
+  // Finding 6: open landscape control stack is a HUD exclusion and part of the HUD signature
+  {
+    const h = loadApp();
+    h.el('body');
+    const stack = h.el('control-stack');
+    stack.classList.remove('hidden');
+    h.t.layout();
+    const landscape = h.t.portraitFlag ? !h.t.portraitFlag() : false;
+    h.t.setControlsOpen(true);
+    const before = h.t.hudObstacleSignature();
+    stack.rect = { left: 8, top: 200, width: 300, height: 120 };
+    const after = h.t.hudObstacleSignature();
+    const rects = h.t.hudObstacleRects();
+    if (landscape) {
+      assert.notEqual(before, after, 'landscape control-stack geometry missing from HUD signature');
+      assert.ok(rects.some(r => r.w === 300 && r.h === 120), 'landscape control-stack missing from HUD exclusion rects');
+    }
+    assert.match(appSrc, /var stack = portrait \? null : document\.getElementById\('control-stack'\);/,
+      'hudObstacleRects must exclude the landscape #control-stack');
+    assert.match(appSrc, /var stackEl = document\.getElementById\('control-stack'\); \/\* v35 round 9 \*\//,
+      'observeHudObstacles must observe #control-stack resizes');
+  }
+
+  // Finding 7: fitFooterText skips refit when text and width are unchanged
+  {
+    assert.match(appSrc, /if \(fitKey === lastFooterFitKey\) return;/, 'fitFooterText lacks unchanged-layout cache');
+    const h = loadApp();
+    const bar = h.el('bottom');
+    let resets = 0;
+    bar.style = { setProperty() {}, set fontSize(v) { resets++; }, get fontSize() { return ''; } };
+    bar.clientWidth = 320; bar.clientHeight = 30; bar.textContent = 'Traffic 3 aircraft shown';
+    h.t.fitFooterText();
+    const first = resets;
+    h.t.fitFooterText();
+    h.t.fitFooterText();
+    assert.equal(resets, first, 'fitFooterText repeated layout for unchanged footer text/width');
+    bar.textContent = 'Traffic stale';
+    h.t.fitFooterText();
+    assert.equal(resets, first + 1, 'fitFooterText did not refit after footer text changed');
+    bar.clientWidth = 280;
+    h.t.fitFooterText();
+    assert.equal(resets, first + 2, 'fitFooterText did not refit after footer width changed');
+  }
+
+  // Finding 5: review regressions awaited before suite results are printed
+  {
+    const awaitIdx = auditSrc.indexOf('const reviewError = await reviewDone;');
+    const printIdx = auditSrc.indexOf('for (const line of viewportResults) console.log(line);');
+    assert.ok(awaitIdx >= 0 && printIdx >= 0 && awaitIdx < printIdx,
+      'browser audit prints viewportResults before reviewDone can record its failure');
+  }
+
+  console.log('PASS v35 round-4/5/7/8/9 forced-scan, startFollow, controls-sheet signature, and worker regressions');
 })().catch(e => { console.error(e); process.exit(1); });

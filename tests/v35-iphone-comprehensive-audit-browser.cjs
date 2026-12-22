@@ -746,8 +746,10 @@ async function reviewRegressions(browser) {
       }
       viewportResults.push('VIEWPORT ' + label + ' PASS elapsed=' + secs() + 's (' + passes.filter(p => p.startsWith(label + ' ')).length + ' check groups)');
     }));
-    for (const line of viewportResults) console.log(line);
+    // v35 round 9 (Qodex PR #21): await the review regressions first so a late review
+    // failure is always recorded in the printed suite results.
     const reviewError = await reviewDone;
+    for (const line of viewportResults) console.log(line);
     viewportResults.push('SUITE elapsed=' + ((Date.now() - suiteStarted) / 1000).toFixed(1) + 's');
     const failed = results.find(r => r.status === 'rejected');
     if (failed) throw failed.reason;

@@ -265,17 +265,30 @@ class QodexRound6NoticeCooldownSourceTests(ThreeLegRelay, unittest.TestCase):
                                  "notice-only response labelled airplanes.live carried the adsb.fi cooldown: %r" % (result,))
 
     def test_airplanes_live_quota_rejection_keeps_its_own_retry_after(self):
-        # airplanes.live itself returned 429 with notices, adsb.fi fails with 502: hold stays.
+        # v35 round 9 (Qodex PR #21): airplanes.live returned 429 with notices, but the primary
+        # and adsb.fi failed with 502 and can be retried, so no browser-wide Retry-After.
         notice_quota = HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"},
                                  io.BytesIO(json.dumps({"ac": [{"hex": "AAA001", "dbFlags": 1}]}).encode()))
         result, _ = self.relay(urllib.error.URLError("down"), notice_quota, urllib.error.URLError("down"))
         self.assertNotIsInstance(result, server.Bad, result)
         self.assertEqual((result[0], result[3]), (200, "airplanes.live"), result)
-        self.assertEqual(result[4] if len(result) > 4 else None, "31", result)
-        # Both backups quota limited, labelled airplanes.live: airplanes.live's own hold stays.
+        self.assertIn(b"AAA001", result[2])
+        self.assertEqual(len(result), 4,
+                         "notice-only response carried a Retry-After while 502 providers can be retried: %r" % (result,))
+        # Primary 502 can be retried even though both backups are quota limited: no Retry-After.
         server._provider_quota_until.clear()
         server._provider_quota_notices.clear()
         result, _ = self.relay(urllib.error.URLError("down"),
+                               HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"},
+                                         io.BytesIO(json.dumps({"ac": [{"hex": "AAA001", "dbFlags": 1}]}).encode())),
+                               quota("opendata.adsb.fi", "90"))
+        self.assertEqual((result[0], result[3]), (200, "airplanes.live"), result)
+        self.assertEqual(len(result), 4,
+                         "notice-only response carried a Retry-After while the primary 502 can be retried: %r" % (result,))
+        # Every relay provider quota limited: airplanes.live's own hold stays on the response.
+        server._provider_quota_until.clear()
+        server._provider_quota_notices.clear()
+        result, _ = self.relay(quota("api.adsb.lol", "300"),
                                HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"},
                                          io.BytesIO(json.dumps({"ac": [{"hex": "AAA001", "dbFlags": 1}]}).encode())),
                                quota("opendata.adsb.fi", "90"))
@@ -375,6 +388,93 @@ class QodexRound8SurgicalTests(ThreeLegRelay, unittest.TestCase):
             with self.assertRaises(server.Bad) as cm:
                 server.api_adsb({"lat": ["32.0"], "lon": ["-111.0"], "dist": ["40"]})
         self.assertEqual((cm.exception.status, cm.exception.detail), (429, "inflight cap"))
+
+
+
+class QodexRound9SurgicalTests(ThreeLegRelay, unittest.TestCase):
+    """Round-9 fixes 1, 2 and 4 (Qodex PR #21 + full-diff audit HTTP 500)."""
+
+    URL = "https://api.adsb.lol/v2/lat/32.0000/lon/-111.0000/dist/40"
+
+    @staticmethod
+    def _notice_quota(host, retry, body, content_length=None):
+        headers = {"Retry-After": retry}
+        if content_length is not None:
+            headers["Content-Length"] = str(content_length)
+        return HTTPError("https://%s/" % host, 429, "quota", headers, io.BytesIO(body))
+
+    def setUp(self):
+        super().setUp()
+        with server._cache_lock:
+            server._cache["aircraft"].clear()
+            server._cache_bytes["aircraft"] = 0
+        server._provider_quota_until.clear()
+        server._provider_quota_notices.clear()
+        self.addCleanup(server._provider_quota_until.clear)
+        self.addCleanup(server._provider_quota_notices.clear)
+
+    def _fetch_quota(self, err):
+        token = server._cache_group.set("aircraft")
+        try:
+            with patch.object(server, "_open_upstream", side_effect=err):
+                with self.assertRaises(server.Bad) as cm:
+                    server.fetch(self.URL, ttl=0, honor_quota=True)
+        finally:
+            server._cache_group.reset(token)
+        return cm.exception
+
+    def test_bad_initializes_privacy_notices(self):
+        self.assertIsNone(server.Bad("too many requests", 429, "aircraft provider quota").privacy_notices)
+
+    def test_quota_notice_extraction_failure_does_not_raise(self):
+        body = json.dumps({"ac": [{"hex": "aaa001", "dbFlags": 8}]}).encode()
+        with patch.object(server, "_privacy_notices", side_effect=RuntimeError("boom")):
+            err = self._fetch_quota(self._notice_quota("api.adsb.lol", "30", body))
+        self.assertEqual(err.status, 429)
+        self.assertIsNone(getattr(err, "privacy_notices", None))
+        self.assertGreater(server._provider_quota_remaining(self.URL), 0, "quota hold lost")
+
+    def test_quota_notice_store_failure_does_not_raise(self):
+        body = json.dumps({"ac": [{"hex": "aaa001", "dbFlags": 8}]}).encode()
+        with patch.object(server, "_store_provider_notices", side_effect=RuntimeError("boom")):
+            err = self._fetch_quota(self._notice_quota("api.adsb.lol", "30", body))
+        self.assertEqual(err.status, 429)
+
+    def test_truncated_quota_body_is_ignored_but_hold_kept(self):
+        body = json.dumps({"ac": [{"hex": "aaa001", "dbFlags": 8}]}).encode()
+        err = self._fetch_quota(self._notice_quota("api.adsb.lol", "30", body, len(body) + 40))
+        self.assertEqual(err.status, 429)
+        self.assertFalse(getattr(err, "privacy_notices", None),
+                         "notices accepted from a quota body shorter than Content-Length")
+        self.assertIsNone(server._cooldown_provider_notices(self.URL))
+        self.assertGreater(server._provider_quota_remaining(self.URL), 0, "quota hold lost")
+
+    def test_complete_quota_body_with_content_length_keeps_notices(self):
+        body = json.dumps({"ac": [{"hex": "aaa001", "dbFlags": 8}]}).encode()
+        err = self._fetch_quota(self._notice_quota("api.adsb.lol", "30", body, len(body)))
+        self.assertEqual(err.status, 429)
+        self.assertTrue(getattr(err, "privacy_notices", None), "complete quota body notices lost")
+        stored = server._cooldown_provider_notices(self.URL)
+        self.assertTrue(stored and any(n["hex"].lower() == "aaa001" for n in stored))
+
+    def test_notice_only_primary_hold_not_sent_when_backups_502(self):
+        body = json.dumps({"ac": [{"hex": "aaa001", "dbFlags": 8}]}).encode()
+        result, _ = self.relay(self._notice_quota("api.adsb.lol", "300", body),
+                               urllib.error.URLError("down"), urllib.error.URLError("down"))
+        self.assertNotIsInstance(result, server.Bad, result)
+        self.assertEqual(result[0], 200, result)
+        self.assertIn(b"aaa001", result[2])
+        self.assertEqual(len(result), 4,
+                         "notice-only response turned the primary hold into a browser Retry-After: %r" % (result,))
+        self.assertGreater(server._provider_quota_remaining(self.URL), 0, "relay lost the primary hold")
+
+    def test_notice_only_keeps_retry_after_when_every_provider_quota_held(self):
+        body = json.dumps({"ac": [{"hex": "aaa001", "dbFlags": 8}]}).encode()
+        result, _ = self.relay(self._notice_quota("api.adsb.lol", "300", body),
+                               quota("api.airplanes.live", "120"), quota("opendata.adsb.fi", "44"))
+        self.assertNotIsInstance(result, server.Bad, result)
+        self.assertEqual((result[0], result[3]), (200, "adsb.lol"), result)
+        self.assertEqual(result[4] if len(result) > 4 else None, "300", result)
 
 
 if __name__ == "__main__":
