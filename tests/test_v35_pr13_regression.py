@@ -22,12 +22,15 @@ def quota_with_body(host, retry, body):
 class HttpDateCooldownTests(unittest.TestCase):
     def setUp(self):
         server._provider_quota_until.clear()
+        server._provider_quota_notices.clear()
         self.addCleanup(server._provider_quota_until.clear)
+        self.addCleanup(server._provider_quota_notices.clear)
 
     def test_http_date_delay_keeps_fractional_seconds(self):
         deadline = STAMP + 100
         header = formatdate(deadline, usegmt=True)
-        with patch.object(server.time, "time", return_value=deadline - 10.4):
+        with patch.object(server.time, "time", return_value=deadline - 10.4), \
+                patch.object(server.time, "monotonic", return_value=1000.0):
             self.assertAlmostEqual(server._retry_after_seconds(header), 10.4, places=3)
             mono = server.time.monotonic()
             server._note_provider_quota("https://api.adsb.lol/v2/lat/1/lon/2/dist/3", header)
@@ -87,6 +90,104 @@ class PrimaryQuotaNoticeTests(ThreeLegRelay, unittest.TestCase):
 def urllib_down():
     import urllib.error
     return urllib.error.URLError("down")
+
+
+
+
+class QodexRound4QuotaNoticeTests(ThreeLegRelay, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        server._provider_quota_until.clear()
+        server._provider_quota_notices.clear()
+        self.addCleanup(server._provider_quota_until.clear)
+        self.addCleanup(server._provider_quota_notices.clear)
+
+    def scan(self, *rows):
+        return lambda: _Response(json.dumps({"ac": list(rows), "now": STAMP * 1000}).encode())
+
+    def rows(self, result):
+        self.assertNotIsInstance(result, server.Bad, getattr(result, "detail", result))
+        return json.loads(result[2])["ac"]
+
+    def test_overlapping_429_notices_merge_and_preserve_overflow(self):
+        url = "https://api.adsb.lol/v2/lat/32.0000/lon/-111.0000/dist/40"
+        with patch.object(server.time, "monotonic", return_value=1000.0):
+            server._note_provider_quota(url, "60")
+            first = server._PrivacyNotices([{"hex": "aaa001", "dbFlags": 8}])
+            first.overflow = True
+            server._store_provider_notices(url, first)
+            second = server._PrivacyNotices([{"hex": "bbb002", "dbFlags": 8}])
+            second.overflow = False
+            server._store_provider_notices(url, second)
+            merged = server._cooldown_provider_notices(url)
+        self.assertIsNotNone(merged)
+        hexes = {n["hex"].lower() for n in merged}
+        self.assertEqual(hexes, {"aaa001", "bbb002"})
+        self.assertTrue(merged.overflow, "overflow flag lost when merging concurrent 429 notices")
+
+    def test_new_bodyless_429_does_not_revive_expired_notices(self):
+        url = "https://api.adsb.lol/v2/lat/32.0000/lon/-111.0000/dist/40"
+        with patch.object(server.time, "monotonic", return_value=1000.0):
+            server._note_provider_quota(url, "10")
+            server._store_provider_notices(url, server._PrivacyNotices([{"hex": "aaa001", "dbFlags": 8}]))
+        with patch.object(server.time, "monotonic", return_value=1020.0):
+            server._note_provider_quota(url, "60")
+            revived = server._cooldown_provider_notices(url)
+        self.assertIsNone(revived, f"expired restriction notices revived by new cooldown: {revived!r}")
+
+    def test_cached_primary_scan_does_not_bypass_cooldown_notices(self):
+        # Prime primary cache for query A with an unrestricted row for aaa001.
+        primary_responses = [
+            _Response(json.dumps({"ac": [{"hex": "aaa001", "lat": 32.0, "lon": -111.0, "seen_pos": 0}],
+                                  "now": STAMP * 1000}).encode()),
+            quota_with_body("api.adsb.lol", "60", json.dumps({"ac": [{"hex": "aaa001", "dbFlags": 8}]}).encode()),
+        ]
+
+        def fake_open(req, timeout=None):
+            host = server._provider_key(req.full_url)
+            if host == "api.adsb.lol":
+                nxt = primary_responses.pop(0)
+                if isinstance(nxt, Exception):
+                    raise nxt
+                return nxt
+            return _Response(json.dumps({"ac": [{"hex": "aaa001", "lat": 32.0, "lon": -111.0, "seen_pos": 0}],
+                                         "now": STAMP * 1000}).encode())
+
+        with patch.object(server, "_open_upstream", side_effect=fake_open),                 patch.object(server.time, "time", return_value=STAMP):
+            r1 = server.api_adsb({"lat": ["32.0"], "lon": ["-111.0"], "dist": ["40"]})
+            self.assertEqual(r1[3], "adsb.lol")
+            # Different query B hits primary 429 with restriction notice for aaa001.
+            r2 = server.api_adsb({"lat": ["33.0"], "lon": ["-111.0"], "dist": ["40"]})
+            self.assertEqual(r2[3], "airplanes.live")
+            # Repeat query A within TTL=3s: must NOT return stale primary cache hit without notice.
+            r3 = server.api_adsb({"lat": ["32.0"], "lon": ["-111.0"], "dist": ["40"]})
+        rows = self.rows(r3)
+        restricted = [r for r in rows if r.get("hex", "").lower() == "aaa001" and (r.get("dbFlags", 0) & 13)]
+        self.assertTrue(restricted, f"cached primary scan bypassed cooldown restriction notice: {rows!r}")
+
+    def test_429_cooldown_registered_before_reading_body(self):
+        url = "https://api.adsb.lol/v2/lat/32.0000/lon/-111.0000/dist/40"
+        observed = []
+
+        class ObservingStream(io.BytesIO):
+            def read(self, *args, **kwargs):
+                observed.append(server._provider_quota_remaining(url))
+                return super().read(*args, **kwargs)
+
+        err = HTTPError(url, 429, "quota", {"Retry-After": "45"},
+                        ObservingStream(json.dumps({"ac": [{"hex": "aaa001", "dbFlags": 8}]}).encode()))
+
+        token = server._cache_group.set("aircraft")
+        try:
+            with patch.object(server, "_open_upstream", side_effect=err):
+                with self.assertRaises(server.Bad) as cm:
+                    server.fetch(url, ttl=0, honor_quota=True)
+        finally:
+            server._cache_group.reset(token)
+        self.assertEqual(cm.exception.status, 429)
+        self.assertTrue(observed, "429 body stream was never read")
+        self.assertGreater(observed[0], 0,
+                           f"cooldown was not registered before reading 429 body: remaining={observed!r}")
 
 
 if __name__ == "__main__":

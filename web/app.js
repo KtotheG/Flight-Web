@@ -959,23 +959,20 @@ function poll(ticket) {
   if (ticket === undefined) ticket = ++pollGeneration;
   if (ticket !== pollGeneration || mapGestureInProgress() || document.visibilityState === 'hidden') return;
   var now = Date.now();
-  var retryAt = Math.max(adsbRetryUntil, aircraftRetryAt);
   /* v35: a Retry-After hold delivered alongside a successful fallback scan must not
      block the FREE MAP rescan after the user pans/zooms away from the last search;
       the relay itself fails over between providers. Failure backoff still applies.
       v35 review: an HTTP 429 rejection (possibly from a superseded request, which
       leaves feedOk/aircraftRetryAt unchanged) is a hard hold a gesture cannot bypass. */
-  /* v35 Qodex PR #13: an eligible forced gesture scan waits only for the hard hold
-     and failure backoff, never the longer fallback hold, and stays pending until it starts. */
-  if (forcedViewportScan && now >= aircraftRetryAt) {
-    if (now >= adsbHardHoldUntil) { retryAt = 0; forcedViewportScan = false; }
-    else retryAt = Math.max(adsbHardHoldUntil, aircraftRetryAt);
-  }
+  /* v35 Qodex PR #13/#16: a pending forced gesture scan waits only for the hard hold
+     and failure backoff, never the longer fallback hold, and clears only when it starts. */
+  var retryAt = Math.max(forcedViewportScan ? adsbHardHoldUntil : adsbRetryUntil, aircraftRetryAt);
   if (now < retryAt) {
     releasePendingMapWeather();
     schedule(retryAt - now);
     return;
   }
+  forcedViewportScan = false;
   var c = followHex ? (aircraft[followHex] || view) : (freeMap ? view : home());
   var lat = c.lat.toFixed(4), lon = c.lon.toFixed(4);
   /* v30: Follow searches at least the whole visible viewport, so zoomed-in
@@ -2094,7 +2091,7 @@ function recoverUnscannedViewport() {
   if (replay || document.visibilityState === 'hidden' || mapGestureInProgress()) return;
   if (!trafficCoverageNotice() || viewportAircraftRequest) return;
   var now = Date.now();
-  if (now < Math.max(adsbRetryUntil, aircraftRetryAt)) return;
+  if (now < Math.max(forcedViewportScan ? adsbHardHoldUntil : adsbRetryUntil, aircraftRetryAt)) return;
   /* v35 review: the 4 s grace belongs to the current poll timer. A fired or replaced
      timer (or no timer) restarts it, so a fresh timer is never cancelled early. */
   if (pollTimer == null) { pollTimerStaleSince = 0; pollTimerObserved = null; }
@@ -3757,25 +3754,6 @@ setInterval(updateChrome, 2000);
   var vv = window.visualViewport, app = $('app');
   if (!vv || !app || !document.body || !document.body.classList) return;
   var pending = false;
-  function fullScreenGap(layoutH) {
-    try {
-      var scr = window.screen;
-      if (!scr || !(layoutH > 0)) return 0;
-      var standalone = (window.navigator && window.navigator.standalone === true) ||
-        (window.matchMedia && (window.matchMedia('(display-mode: standalone)').matches || window.matchMedia('(display-mode: fullscreen)').matches));
-      var portraitNow = window.innerHeight >= window.innerWidth;
-      var screenH = portraitNow ? Math.max(scr.width || 0, scr.height || 0) : Math.min(scr.width || 0, scr.height || 0);
-      var gap = screenH - layoutH;
-      if (!(gap > 1) || gap > 120) return 0;
-      /* In a browser tab the missing height is the browser toolbar, which is drawn
-         there; only extend when the page owns the whole screen, or when the gap is
-         no larger than the bottom safe-area inset (home indicator area). */
-      /* v35 Qodex PR #13: standalone is not proof the whole screen is visible (system UI
-         can reserve height). Never extend #app to screen.height; the measured visual
-         viewport bottom above is the only extension target. */
-      return 0;
-    } catch (e) { return 0; }
-  }
   function apply() {
     pending = false;
     var zoomed = vv.scale > 1.01 && vv.width > 0 && vv.width < window.innerWidth - 1;
@@ -3791,14 +3769,10 @@ setInterval(updateChrome, 2000);
          next event and the gap returned. */
       if (visibleBottom > layoutH + 1) {
         st.bottom = 'auto'; st.height = Math.round(visibleBottom) + 'px';
-      } else {
-        /* v35: iPhone standalone / translucent-status presentations can report a layout
-           viewport shorter than the physical screen, leaving a dead black strip below
-           the footer. Extend #app to the screen edge when the gap is a plausible
-           safe-area/toolbar-sized inset (<= 120 px) and no browser chrome is visible. */
-        var screenGap = fullScreenGap(layoutH);
-        if (screenGap > 1) { st.bottom = 'auto'; st.height = Math.round(layoutH + screenGap) + 'px'; }
-        else if (st.height && !st.width) { st.height = ''; st.bottom = ''; }
+      } else if (st.height && !st.width) {
+        /* v35 Qodex PR #13: never extend #app to screen.height; only the measured
+           visual viewport bottom above is an extension target. */
+        st.height = ''; st.bottom = '';
       }
     } else {
       st.right = 'auto'; st.bottom = 'auto';

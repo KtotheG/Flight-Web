@@ -4,9 +4,9 @@
 // Then set window.FLIGHT_WEB_CONFIG = { apiBase: "https://<worker>.workers.dev" } in web/config.js.
 
 const UA = "Flight-Web/1.0 (personal Airspace Personal PWA; github.com/KtotheG/Flight-Web)";
-// v35: no wildcard origin. Responses reflect the request Origin only when it is
-// allowed. Configure ALLOWED_ORIGINS (comma-separated) in the Worker settings;
-// the default allows only the published Airspace Personal origin.
+// v35: no wildcard CORS origin. Access-Control-Allow-Origin reflects the request
+// Origin only when listed in ALLOWED_ORIGINS (comma-separated; default: published
+// Airspace Personal origin). CORS governs browser cross-origin reads, not non-browser requests.
 const DEFAULT_ALLOWED_ORIGINS = "https://airspace-personal.apps.grok.bot";
 const CORS = {
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",

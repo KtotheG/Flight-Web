@@ -554,10 +554,10 @@ async function reviewRegressions(browser) {
       if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
       if (mode === 'prefix' && u.pathname === '/app.js') {
         let src = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
-        const a = 'if (forcedViewportScan && feedOk) quotaHoldUntil = Math.min(quotaHoldUntil, adsbHardHoldUntil);';
-        const b = 'else retryAt = Math.max(adsbHardHoldUntil, aircraftRetryAt);';
+        const a = 'if (forcedViewportScan) quotaHoldUntil = Math.min(quotaHoldUntil, adsbHardHoldUntil);';
+        const b = 'var retryAt = Math.max(forcedViewportScan ? adsbHardHoldUntil : adsbRetryUntil, aircraftRetryAt);';
         assert.ok(src.includes(a) && src.includes(b), 'PR #13 #3 fix markers missing');
-        src = src.replace(a, '').replace(b, '');
+        src = src.replace(a, '').replace(b, 'var retryAt = Math.max(adsbRetryUntil, aircraftRetryAt);');
         return r.fulfill({ contentType: 'application/javascript', body: src });
       }
       const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);

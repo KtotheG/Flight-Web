@@ -539,6 +539,7 @@ def _provider_quota_remaining(url):
         left = until - time.monotonic()
         if left <= 0:
             _provider_quota_until.pop(key, None)
+            _provider_quota_notices.pop(key, None)
             return 0
         return left
 
@@ -551,10 +552,17 @@ def _note_provider_quota(url, retry_after):
     # one day would let later scans contact the provider before its deadline.
     seconds = max(1, seconds)
     key = _provider_key(url)
-    until = time.monotonic() + seconds
+    now = time.monotonic()
+    until = now + seconds
     with _provider_quota_lock:
-        if until > _provider_quota_until.get(key, 0):
+        prev_until = _provider_quota_until.get(key, 0)
+        if prev_until <= now:
+            _provider_quota_notices.pop(key, None)
+        if until > prev_until:
             _provider_quota_until[key] = until
+            item = _provider_quota_notices.get(key)
+            if item is not None:
+                _provider_quota_notices[key] = (max(item[0], until), item[1])
 
 
 def _store_provider_notices(url, notices):
@@ -562,17 +570,31 @@ def _store_provider_notices(url, notices):
     compact = _PrivacyNotices()
     compact.extend([dict(n) for n in (notices or [])][:512])
     compact.overflow = bool(getattr(notices, "overflow", False))
+    now = time.monotonic()
     with _provider_quota_lock:
-        _provider_quota_notices[key] = (_provider_quota_until.get(key, 0), compact)
+        deadline = _provider_quota_until.get(key, 0)
+        if deadline <= now:
+            _provider_quota_notices.pop(key, None)
+            return
+        existing = _provider_quota_notices.get(key)
+        if existing is not None and existing[0] > now:
+            prior = _PrivacyNotices([dict(n) for n in existing[1]])
+            prior.overflow = bool(getattr(existing[1], "overflow", False))
+            merged = _merge_privacy_notices(prior, compact)
+        else:
+            merged = compact
+        if merged or merged.overflow:
+            _provider_quota_notices[key] = (deadline, merged)
 
 
 def _cooldown_provider_notices(url):
     key = _provider_key(url)
+    now = time.monotonic()
     with _provider_quota_lock:
         item = _provider_quota_notices.get(key)
         if item is None:
             return None
-        if time.monotonic() >= _provider_quota_until.get(key, 0):
+        if now >= _provider_quota_until.get(key, 0) or now >= item[0]:
             _provider_quota_notices.pop(key, None)
             return None
         return item[1]
@@ -583,11 +605,6 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
     group = _cache_group.get()
     max_bytes = min(max_bytes, BODY_CAP.get(group, MAX_BYTES))
     now = time.monotonic()
-    if ttl and group is not None:
-        key = hashlib.sha256(url.encode() + b"\0" + (b"G" if data is None else b"P" + data)).digest()
-        hit = _cache_get(group, key, now)
-        if hit is not None:
-            return hit
     if honor_quota:
         held = _provider_quota_remaining(url)
         if held > 0:
@@ -596,6 +613,11 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
             if held_notices is not None:
                 held_error.privacy_notices = held_notices
             raise held_error
+    if ttl and group is not None:
+        key = hashlib.sha256(url.encode() + b"\0" + (b"G" if data is None else b"P" + data)).digest()
+        hit = _cache_get(group, key, now)
+        if hit is not None:
+            return hit
     if not _acquire():
         raise Bad("too many requests", 429, "inflight cap")
     # Reserve body staging and final-copy allowances before reading. A
@@ -647,35 +669,34 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                 _remaining(TIMEOUT)
             completed_body = True
     except urllib.error.HTTPError as e:
-        quota_body = None
-        if e.code == 429 and honor_quota and group == "aircraft":
-            # v35 Qodex PR #13: read the 429 body before closing it, within the same
-            # size and deadline limits as a normal body.
-            try:
-                parts429, count429 = [], 0
-                while True:
-                    _remaining(TIMEOUT)
-                    chunk = e.read(min(64 * KiB, max_bytes + 1 - count429))
-                    _remaining(TIMEOUT)
-                    if not chunk:
-                        break
-                    parts429.append(chunk)
-                    count429 += len(chunk)
-                    if count429 > max_bytes:
-                        parts429 = []
-                        break
-                quota_body = b"".join(parts429)
-                parts429 = []
-                del parts429
-            except Exception:
-                quota_body = None
-        e.close()
         if e.code == 429 and honor_quota:
             retry = (e.headers.get("Retry-After", "") if e.headers else "").strip()
             if not re.fullmatch(r"(?:[0-9]{1,9}|[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT)", retry):
                 retry = "60"
-            if honor_quota:
-                _note_provider_quota(url, retry)
+            _note_provider_quota(url, retry)
+            quota_body = None
+            if group == "aircraft":
+                # v35 Qodex PR #13: read the 429 body before closing it, within the same
+                # size and deadline limits as a normal body.
+                try:
+                    parts429, count429 = [], 0
+                    while True:
+                        _remaining(TIMEOUT)
+                        chunk = e.read(min(64 * KiB, max_bytes + 1 - count429))
+                        _remaining(TIMEOUT)
+                        if not chunk:
+                            break
+                        parts429.append(chunk)
+                        count429 += len(chunk)
+                        if count429 > max_bytes:
+                            parts429 = []
+                            break
+                    quota_body = b"".join(parts429)
+                    parts429 = []
+                    del parts429
+                except Exception:
+                    quota_body = None
+            e.close()
             quota = Bad("too many requests", 429, "aircraft provider quota", retry)
             if quota_body:
                 # v35 Qodex PR #13: attach only validated restriction notices so
@@ -687,6 +708,7 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                 _store_provider_notices(url, quota.privacy_notices)
             quota_body = None
             raise quota from None
+        e.close()
         if e.code == 204 and group != "aircraft":
             result = (204, "application/json", b"")
         elif e.code == 204:
