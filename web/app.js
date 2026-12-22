@@ -3673,10 +3673,6 @@ setInterval(updateChrome, 2000);
          can reserve height). Never extend #app to screen.height; the measured visual
          viewport bottom above is the only extension target. */
       return 0;
-      /* v35 Qodex round 2: only a confirmed standalone/fullscreen display extends #app
-         to the screen height. In a regular browser tab always use the measured visible
-         viewport, so the footer is never pushed below the page. */
-      return 0;
     } catch (e) { return 0; }
   }
   function apply() {
