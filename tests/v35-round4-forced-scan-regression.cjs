@@ -66,7 +66,7 @@ function loadApp(extraGlobals) {
   assert.ok(boot >= 0, 'boot marker missing in web/app.js');
   const harness = [
     'window.__t = {',
-    '  poll, schedule, recoverUnscannedViewport, layout, startFollow, ingest, returnHome, finishMapGesture,',
+    '  poll, schedule, recoverUnscannedViewport, layout, startFollow, stopFollow, ingest, returnHome, centerMap, applyHome, setRange, enterReplay, leaveReplay, finishMapGesture,',
     '  setGesture(d, p) { downAt = d; pinch = p; },',
     '  hudObstacleSignature, observeHudObstacles,',
     "  get controlsOpen() { return document.body.classList.contains('controls-open'); },",
@@ -252,6 +252,94 @@ function loadApp(extraGlobals) {
   g.t.setGesture({ panning: true, moved: true }, null);
   g.t.finishMapGesture();
   assert.equal(g.t.forced, true, 'Free Map pan no longer forces the viewport scan');
+}
+
+// --- Round-7 checks 11-12 (Qodex PR #19 finding 3 + whole viewport-replacement class):
+// Every viewport-replacing path clears forcedViewportScan via clearForcedViewportScan(),
+// and a static guard ensures no viewport-replacing path can regress.
+{
+  const paths = [
+    ['applyHome', h => h.t.applyHome(33.5, -112.0, 'Phoenix')],
+    ['centerMap', h => h.t.centerMap({ lat: 33.5, lon: -112.0 }, true)],
+    ['stopFollow', h => { h.t.ingest([{ hex: 'abc123', flight: 'N1', lat: 32.01, lon: -111, seen_pos: 1, dbFlags: 0 }], 'adsb.lol', h.now()); h.t.startFollow('abc123'); h.t.forced = true; h.t.stopFollow(); }],
+    ['setRange', h => h.t.setRange(80)],
+    ['enterReplay', h => h.t.enterReplay()],
+    ['leaveReplay', h => { h.t.enterReplay(); h.t.forced = true; h.t.leaveReplay(); }],
+  ];
+  for (const [name, invoke] of paths) {
+    const h = loadApp();
+    h.t.setViewportOutOfCoverage();
+    h.t.retryUntil = h.now() + 300000;   // successful-response fallback hold
+    h.t.hardHoldUntil = 0;
+    h.t.aircraftRetryAt = 0;
+    h.t.forced = true;                   // pending gesture scan
+    invoke(h);
+    assert.equal(h.t.forced, false, name + ' left forcedViewportScan set after replacing viewport');
+    if (name !== 'enterReplay') {
+      h.advance(200);
+      h.t.poll();
+      assert.equal(h.network.filter(n => n.url.startsWith('/api/adsb')).length, 0,
+        name + ' poll bypassed the successful-response hold through carried-over forcedViewportScan');
+    }
+  }
+
+  function checkViewportGuards(source) {
+    assert.match(source, /function clearForcedViewportScan\s*\(/,
+      'missing unified clearForcedViewportScan helper');
+    assert.equal(/forcedViewportScan\s*=\s*true\b/.test(source), false,
+      'direct forcedViewportScan = true assignment is forbidden');
+
+    const extractBody = (fnName) => {
+      const re = new RegExp('function\\s+' + fnName + '\\s*\\([^)]*\\)\\s*\\{');
+      const m = re.exec(source);
+      assert(m, 'missing function ' + fnName);
+      let depth = 0, i = m.index + m[0].length - 1;
+      for (; i < source.length; i++) {
+        if (source[i] === '{') depth++;
+        else if (source[i] === '}') {
+          depth--;
+          if (depth === 0) return source.slice(m.index, i + 1);
+        }
+      }
+      throw new Error('unclosed function ' + fnName);
+    };
+
+    const mustClear = [
+      'startFollow', 'stopFollow', 'returnHome', 'centerMap',
+      'applyHome', 'setRange', 'enterReplay', 'leaveReplay',
+    ];
+    for (const fn of mustClear) {
+      const body = extractBody(fn);
+      assert.match(body, /\bclearForcedViewportScan\s*\(/,
+        'viewport-replacing function ' + fn + ' does not call clearForcedViewportScan()');
+    }
+    const fmg = extractBody('finishMapGesture');
+    assert.match(fmg, /forcedViewportScan\s*=\s*freeMap\s*&&\s*!followHex\s*;/,
+      'finishMapGesture must gate forcedViewportScan on freeMap && !followHex');
+
+    const allowedScheduleFns = new Set([
+      'poll', 'schedule', 'recoverUnscannedViewport', 'wakeLive', 'finishMapGesture',
+      'startFollow', 'stopFollow', 'centerMap', 'applyHome', 'setRange',
+    ]);
+    const srcLines = source.split('\n');
+    let cur = '<top>';
+    for (let i = 0; i < srcLines.length; i++) {
+      const fm = srcLines[i].match(/^\s*function\s+([A-Za-z0-9_$]+)\s*\(/);
+      if (fm) cur = fm[1];
+      if (/\bschedule\s*\(/.test(srcLines[i])) {
+        assert(allowedScheduleFns.has(cur),
+          'unclassified schedule() call at line ' + (i + 1) + ' in function ' + cur);
+      }
+    }
+  }
+
+  checkViewportGuards(appSrc);
+
+  // Negative control: removing clearForcedViewportScan('applyHome') must fail the static guard.
+  const brokenApplyHome = appSrc.replace("  clearForcedViewportScan('applyHome');\n", '');
+  assert.notEqual(brokenApplyHome, appSrc, 'negative control anchor missing in applyHome');
+  assert.throws(() => checkViewportGuards(brokenApplyHome), /applyHome/,
+    'static viewport guard failed to catch missing clearForcedViewportScan in applyHome');
 }
 
 // --- Round-5 checks 7-8 (Qodex PR #17 findings 4-5): worker deploy recipe and warning dedupe limit

@@ -99,15 +99,16 @@ class V29RelayTests(TestCase):
         self.assertEqual(doc["ac"], [{"hex": "AAA001", "dbFlags": 8}])
 
     def test_backup_quota_is_preserved_with_notices(self):
+        # v35 Qodex PR #19: primary-only notices (502) labelled adsb.lol deliver the
+        # revocation without attaching a bare airplanes.live 429 Retry-After (kept in relay cooldown).
         quota = HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"}, None)
         result, _ = self.relay(244, lambda: _Response(RESTRICTION_ONLY), quota)
-        # v30: the backup quota no longer drops the primary restriction. The
-        # revocation is delivered (untimed) and the quota hold rides Retry-After.
         self.assertNotIsInstance(result, server.Bad)
-        self.assertEqual(result[0], 200)
+        self.assertEqual((result[0], result[3]), (200, "adsb.lol"))
         self.assertEqual(json.loads(result[2])["ac"], [{"hex": "AAA001", "dbFlags": 8}])
         self.assertNotIn("now", json.loads(result[2]))
-        self.assertEqual(result[4], "31")
+        self.assertEqual(len(result), 4, result)
+        self.assertGreater(server._provider_quota_remaining("https://api.airplanes.live/v2/point/0/0/1"), 0)
 
     def test_primary_204_uses_current_backup(self):
         for dist, primary in ((245, lambda: _Response(b"", 204)),

@@ -462,15 +462,16 @@ def _merge_privacy_notices(*groups):
         if getattr(group, "overflow", False):
             merged.overflow = True
         for notice in group or []:
-            key = notice["hex"].lower()
+            copy = dict(notice)
+            key = copy["hex"].lower()
             if key in seen:
-                _combine_privacy_notice(seen[key], notice)
+                _combine_privacy_notice(seen[key], copy)
                 continue
-            seen[key] = notice
             if len(merged) >= 512:
                 merged.overflow = True
                 continue
-            merged.append(notice)
+            seen[key] = copy
+            merged.append(copy)
     return merged
 
 
@@ -601,6 +602,102 @@ def _cooldown_provider_notices(url):
         notices = _PrivacyNotices(dict(notice) for notice in item[1])
         notices.overflow = item[1].overflow
         return notices
+
+
+_ADSB_PROVIDER_BY_HOST = {
+    "api.adsb.lol": "adsb.lol",
+    "api.airplanes.live": "airplanes.live",
+    "opendata.adsb.fi": "adsb.fi",
+}
+_ADSB_NOTICE_SOURCE_ORDER = ("airplanes.live", "adsb.fi", "adsb.lol")
+
+
+def _active_provider_notices_by_name():
+    """Return fresh copies of all non-expired stored provider notices keyed by provider name."""
+    now = time.monotonic()
+    active = {}
+    with _provider_quota_lock:
+        for key, item in list(_provider_quota_notices.items()):
+            if now >= _provider_quota_until.get(key, 0) or now >= item[0]:
+                _provider_quota_notices.pop(key, None)
+                continue
+            copy = _PrivacyNotices(dict(notice) for notice in item[1])
+            copy.overflow = bool(getattr(item[1], "overflow", False))
+            if copy or copy.overflow:
+                active[_ADSB_PROVIDER_BY_HOST.get(key, key)] = copy
+    return active
+
+
+def _provider_quota_retry(err):
+    """Return provider's own Retry-After iff err is a provider quota 429 (not local capacity)."""
+    if err is None or getattr(err, "status", None) != 429:
+        return None
+    if getattr(err, "detail", None) in LOCAL_CAPACITY_DETAILS:
+        return None
+    return err.retry_after or "60"
+
+
+def _finalize_adsb_response(scan_result=None, source=None, notices=None,
+                            provider_errors=None, final_error=None):
+    """Unified api_adsb response finalizer for all paths (scan, notice-only, all-failed).
+
+    Invariants:
+    1. Every active stored provider notice is gathered independently of provider selection
+       and merged as fresh copies into every 200 response (scan or notice-only).
+    2. Retry-After on a 200 response is attached ONLY when the provider named in source
+       itself returned a provider quota rejection (429), using that provider's own cooldown.
+    3. When all legs fail without notices, raise local-capacity 429 directly if that stopped
+       failover, otherwise surface the longest provider quota 429 or final_error.
+    """
+    errors = provider_errors or {}
+    active_by_provider = _active_provider_notices_by_name()
+    all_notices = _merge_privacy_notices(notices or [], *active_by_provider.values())
+
+    if scan_result is not None:
+        delivered = _with_privacy_notices(scan_result, all_notices)
+        hold = _provider_quota_retry(errors.get(source))
+        if hold is not None:
+            return (*delivered[:3], source, hold)
+        return (*delivered[:3], source)
+
+    if all_notices or all_notices.overflow:
+        def _supplied_notices(provider):
+            err = errors.get(provider)
+            err_n = getattr(err, "privacy_notices", None)
+            if err_n or getattr(err_n, "overflow", False):
+                return True
+            return provider in active_by_provider
+
+        chosen = None
+        for provider in _ADSB_NOTICE_SOURCE_ORDER:
+            if _supplied_notices(provider) and _provider_quota_retry(errors.get(provider)) is not None:
+                chosen = provider
+                break
+        if chosen is None:
+            for provider in _ADSB_NOTICE_SOURCE_ORDER:
+                if _supplied_notices(provider):
+                    chosen = provider
+                    break
+        if chosen is None:
+            chosen = source or "adsb.lol"
+
+        body = _privacy_payload(all_notices)
+        hold = _provider_quota_retry(errors.get(chosen))
+        if hold is not None:
+            return (200, "application/json", body, chosen, hold)
+        return (200, "application/json", body, chosen)
+
+    if final_error is not None and getattr(final_error, "status", None) == 429 and             getattr(final_error, "detail", None) in LOCAL_CAPACITY_DETAILS:
+        raise final_error
+
+    longest_hold = None
+    for err in list(errors.values()) + ([final_error] if final_error is not None else []):
+        retry = _provider_quota_retry(err)
+        if retry is not None:
+            longest_hold = retry if longest_hold is None else _longer_retry_after(longest_hold, retry)
+    if longest_hold is not None:
+        raise Bad("too many requests", 429, "aircraft provider quota", longest_hold)
+    raise final_error
 
 
 def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=False):
@@ -805,12 +902,17 @@ def api_adsb(p):
         primary_deadline = min(now + ADSB_PRIMARY_TIMEOUT, now + (total_deadline - now) * (ADSB_PRIMARY_TIMEOUT / ADSB_TOTAL_TIMEOUT))
         leg_token = _request_deadline.set(primary_deadline)
         notices = _PrivacyNotices()
-        primary_error = None
+        provider_errors = {}
         try:
             primary_result = fetch(primary, ttl=3, honor_quota=True)
             if primary_result[0] != 204:
-                return (*primary_result, "adsb.lol")
+                return _finalize_adsb_response(
+                    scan_result=primary_result, source="adsb.lol",
+                    notices=notices, provider_errors=provider_errors)
             # Defensive: a bodyless aircraft response is never a scan.
+            primary_error = Bad("upstream unavailable", 502, "bodyless aircraft response")
+            primary_error.provider = "adsb.lol"
+            provider_errors["adsb.lol"] = primary_error
         except Bad as e:
             # v35: a primary provider quota rejection (429) or any other primary
             # failure must still fail over to airplanes.live and adsb.fi instead
@@ -822,9 +924,9 @@ def api_adsb(p):
             # same shared capacity on backup legs.
             if e.status == 429 and e.detail in LOCAL_CAPACITY_DETAILS:
                 raise
-            primary_error = e
-            primary_error.provider = "adsb.lol"
-            notices = getattr(e, "privacy_notices", None) or notices
+            e.provider = "adsb.lol"
+            provider_errors["adsb.lol"] = e
+            notices = _merge_privacy_notices(notices, getattr(e, "privacy_notices", None) or [])
         finally:
             _request_deadline.reset(leg_token)
         remaining = total_deadline - time.monotonic()
@@ -838,18 +940,16 @@ def api_adsb(p):
                 raise Bad("upstream unavailable", 502, "bodyless aircraft response")
         except Bad as backup_error:
             backup_error.provider = "airplanes.live"
-            if backup_error.status == 429 and backup_error.detail in LOCAL_CAPACITY_DETAILS:
-                _request_deadline.reset(secondary_token)
-                # v35 Qodex round 2: stop failover on a local capacity rejection, but
-                # still deliver restriction notices already collected from the primary.
-                notices = _merge_privacy_notices(notices, getattr(backup_error, "privacy_notices", None) or [])
-                if notices or notices.overflow:
-                    return (200, "application/json", _privacy_payload(notices), "adsb.lol")
-                raise
+            provider_errors["airplanes.live"] = backup_error
+            notices = _merge_privacy_notices(notices, getattr(backup_error, "privacy_notices", None) or [])
             _request_deadline.reset(secondary_token)
             secondary_token = None
+            if backup_error.status == 429 and backup_error.detail in LOCAL_CAPACITY_DETAILS:
+                # v35 Qodex round 2: stop failover on a local capacity rejection, but
+                # still deliver restriction notices already collected.
+                return _finalize_adsb_response(
+                    notices=notices, provider_errors=provider_errors, final_error=backup_error)
             # v31: tertiary free ADS-B source (adsb.fi) before reporting aircraft unavailable.
-            notices = _merge_privacy_notices(notices, getattr(backup_error, "privacy_notices", None) or [])
             try:
                 third = fetch("https://opendata.adsb.fi/api/v2/lat/%.4f/lon/%.4f/dist/%d" % (lat, lon, dist),
                               ttl=3, honor_quota=True)
@@ -858,93 +958,19 @@ def api_adsb(p):
                 third = _adsbfi_as_ac(third)
             except Bad as third_error:
                 third_error.provider = "adsb.fi"
-                if third_error.status == 429 and third_error.detail in LOCAL_CAPACITY_DETAILS:
-                    # v35 Qodex round 2: deliver collected restriction notices instead
-                    # of losing them to the local capacity 429 (no further failover).
-                    notices = _merge_privacy_notices(notices, getattr(third_error, "privacy_notices", None) or [])
-                    if notices or notices.overflow:
-                        source = "adsb.lol" if not getattr(backup_error, "privacy_notices", None) else "airplanes.live"
-                        body = _privacy_payload(notices)
-                        if source == "airplanes.live" and getattr(backup_error, "status", None) == 429:
-                            return (200, "application/json", body, source, backup_error.retry_after or "60")
-                        return (200, "application/json", body, source)
-                    raise
-                e = third_error
-                notices = _merge_privacy_notices(notices, getattr(e, "privacy_notices", None) or [])
-                if getattr(backup_error, "status", None) == 429 and e.status != 429:
-                    e = backup_error
-                elif getattr(backup_error, "status", None) == 429 and e.status == 429:
-                    # v33 follow-up: both backups are quota-limited; keep the longer
-                    # hold (300 s then 10 s stays 300 s), never shorten a backoff.
-                    e.retry_after = _longer_retry_after(backup_error.retry_after, e.retry_after)
+                provider_errors["adsb.fi"] = third_error
+                notices = _merge_privacy_notices(notices, getattr(third_error, "privacy_notices", None) or [])
+                return _finalize_adsb_response(
+                    notices=notices, provider_errors=provider_errors, final_error=third_error)
             else:
-                delivered = _with_privacy_notices(third, notices)
-                hold = None
-                if getattr(backup_error, "status", None) == 429:
-                    # v31 HOLD: the secondary provider's quota hold survives a
-                    # successful tertiary scan; the browser honours Retry-After.
-                    hold = backup_error.retry_after or "60"
-                # v35 Qodex round 2: the primary's quota hold stays in the relay's
-                # per-provider cooldown (_provider_quota_until skips it on later
-                # scans); attaching it here would stall browser polling while the
-                # healthy tertiary keeps serving.
-                if hold is not None:
-                    return (*delivered[:3], "adsb.fi", hold)
-                return (*delivered, "adsb.fi")
-            # v30: revocations are collected from both legs independently of
-            # which leg failed, so a backup restriction without a source time
-            # still revokes Replay identities.
-            if notices or notices.overflow:
-                body = _privacy_payload(notices)
-                if e.status == 429 and getattr(e, "privacy_notices", None):
-                    source = getattr(e, "provider", "airplanes.live")
-                elif getattr(backup_error, "privacy_notices", None):
-                    source = "airplanes.live"
-                elif getattr(e, "privacy_notices", None):
-                    source = getattr(e, "provider", "adsb.fi")
-                else:
-                    source = "adsb.lol"
-                # v35 Qodex round 2: a primary quota hold is kept only in the relay's
-                # per-provider cooldown, never as a global Retry-After on a
-                # privacy-only 200, so panning can rescan a recovered backup.
-                if e.status == 429:
-                    # Deliver the revocations, but keep the backup provider quota
-                    # backoff: the browser honours Retry-After on this 200.
-                    # Qodex PR #15 round 3: when both backups are quota limited, e.retry_after is
-                    # the longer of the two backup holds. If the privacy-only response is labelled
-                    # airplanes.live and airplanes.live itself returned the 429, report only
-                    # airplanes.live's own hold, never a longer adsb.fi hold. Every other
-                    # labelled source keeps the existing hold.
-                    hold = e.retry_after or "60"
-                    if (source == "airplanes.live" and getattr(e, "provider", None) != "airplanes.live"
-                            and getattr(backup_error, "status", None) == 429):
-                        hold = backup_error.retry_after or "60"
-                    # v35 Qodex PR #18: a notice-only 200 labelled airplanes.live (airplanes.live
-                    # returned notices with a 502) must not carry a bare adsb.fi 429 cooldown;
-                    # attach Retry-After only when airplanes.live itself returned the quota rejection.
-                    if source == "airplanes.live" and getattr(backup_error, "status", None) != 429:
-                        return (200, "application/json", body, source)
-                    return (200, "application/json", body, source, hold)
-                if e.status == 502:
-                    # Neither leg has a usable scan, but a leg carried
-                    # restriction notices. Deliver them without a source time so
-                    # the browser revokes privacy-restricted identities.
-                    return (200, "application/json", body, source)
-            if getattr(backup_error, "status", None) == 429 and e.status == 429:
-                e.retry_after = _longer_retry_after(backup_error.retry_after, e.retry_after)
-            if primary_error is not None and primary_error.status == 429:
-                # v35: every provider failed and the primary was quota limited;
-                # surface the quota hold so the browser backs off instead of hammering.
-                if e.status != 429:
-                    e = Bad("too many requests", 429, "aircraft provider quota", primary_error.retry_after or "60")
-                else:
-                    e.retry_after = _longer_retry_after(primary_error.retry_after, e.retry_after)
-            # v31 HOLD: a bare raise here re-raised the secondary's error; report
-            # the chosen final error (a tertiary 429 keeps its Retry-After).
-            raise e
+                return _finalize_adsb_response(
+                    scan_result=third, source="adsb.fi",
+                    notices=notices, provider_errors=provider_errors)
         if secondary_token is not None:
             _request_deadline.reset(secondary_token)
-        return (*_with_privacy_notices(backup, notices), "airplanes.live")
+        return _finalize_adsb_response(
+            scan_result=backup, source="airplanes.live",
+            notices=notices, provider_errors=provider_errors)
     finally:
         _cache_group.reset(group_token)
         _request_deadline.reset(total_token)

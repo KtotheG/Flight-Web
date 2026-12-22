@@ -119,19 +119,23 @@ class QuotaTests(ThreeLegRelay, unittest.TestCase):
         self.assertEqual(calls, ["api.adsb.lol", "api.airplanes.live", "opendata.adsb.fi"])
 
     def test_secondary_502_tertiary_429_with_notices_keeps_retry_after(self):
+        # v35 Qodex PR #19: primary-only notices (502) must NOT carry bare adsb.fi 429 Retry-After.
         result, _ = self.relay(untimed({"hex": "AAA001", "dbFlags": 8}), lambda: _Response(b"", 204),
                                quota("opendata.adsb.fi", "44"))
         self.assertNotIsInstance(result, server.Bad)
-        self.assertEqual((result[0], result[4]), (200, "44"))
+        self.assertEqual((result[0], result[3]), (200, "adsb.lol"))
+        self.assertEqual(len(result), 4, result)
 
     def test_secondary_429_tertiary_success_carries_quota_hold(self):
+        # v35 round 7: airplanes.live 429 lives in relay per-provider cooldown; healthy adsb.fi
+        # serves cleanly without attaching airplanes.live's Retry-After to an adsb.fi response.
         ok = lambda: _Response(b'{"aircraft":[{"hex":"abc777"}],"now":%d}' % STAMP)
         result, calls = self.relay(lambda: _Response(b"", 204), quota("api.airplanes.live", "31"), ok)
         self.assertNotIsInstance(result, server.Bad)
         self.assertEqual((result[0], result[3]), (200, "adsb.fi"))
         self.assertEqual(json.loads(result[2])["ac"], [{"hex": "abc777"}])
-        self.assertEqual(len(result), 5, "successful tertiary scan must carry the secondary Retry-After")
-        self.assertEqual(result[4], "31")
+        self.assertEqual(len(result), 4, result)
+        self.assertGreater(server._provider_quota_remaining("https://api.airplanes.live/v2/point/0/0/1"), 0)
         self.assertEqual(calls, ["api.adsb.lol", "api.airplanes.live", "opendata.adsb.fi"])
 
     def test_secondary_429_tertiary_502_still_429(self):
@@ -152,7 +156,8 @@ class QuotaTests(ThreeLegRelay, unittest.TestCase):
                 self.assertIn('opendata.adsb.fi', calls)
                 self.assertIsInstance(result, server.Bad)
                 self.assertEqual((result.status, result.retry_after), (429, "300"))
-        # Same with restriction notices delivered on a 200.
+        # v35 Qodex PR #19: when only adsb.lol supplies notices (502) and backups return bare
+        # 429s, the notice-only 200 is labelled adsb.lol and omits backup Retry-After.
         for second, third in (("300", "10"), ("10", "300")):
             with self.subTest(notices=True, second=second, third=third):
                 server._provider_quota_until.clear()
@@ -162,7 +167,8 @@ class QuotaTests(ThreeLegRelay, unittest.TestCase):
                 self.assertIn('api.airplanes.live', calls)
                 self.assertIn('opendata.adsb.fi', calls)
                 self.assertNotIsInstance(result, server.Bad)
-                self.assertEqual((result[0], result[4]), (200, "300"))
+                self.assertEqual((result[0], result[3]), (200, "adsb.lol"))
+                self.assertEqual(len(result), 4, result)
 
     def test_no_quota_success_has_no_retry_after(self):
         ok = lambda: _Response(b'{"aircraft":[{"hex":"abc777"}],"now":%d}' % STAMP)
@@ -336,11 +342,12 @@ class V35ReviewRegressionTests(ThreeLegRelay, unittest.TestCase):
     def test_tertiary_success_does_not_carry_primary_quota_hold(self):
         # Qodex round 2: the primary hold lives in the relay cooldown, not in a global
         # Retry-After on a healthy adsb.fi scan (which would stall browser polling).
-        # Primary 429/300, secondary 429/10, tertiary data -> only the secondary hold (10).
+        # Primary 429/300, secondary 429/10, tertiary data -> healthy adsb.fi carries no Retry-After
+        # (both primary and secondary holds stay in per-provider relay cooldowns).
         result, calls = self.hosts(quota("api.adsb.lol", "300"), quota("api.airplanes.live", "10"), self.ok_fi())
         self.assertNotIsInstance(result, server.Bad)
         self.assertEqual(result[3], "adsb.fi")
-        self.assertEqual(result[4] if len(result) > 4 else None, "10", result)
+        self.assertEqual(len(result), 4, result)
         # Primary 429/300, secondary 502, tertiary data -> no Retry-After at all.
         server._provider_quota_until.clear()
         result, calls = self.hosts(quota("api.adsb.lol", "300"), urllib.error.URLError("down"), self.ok_fi())

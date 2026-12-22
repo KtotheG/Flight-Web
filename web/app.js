@@ -113,6 +113,9 @@ var pendingAircraft = new Map(), adsbRetryUntil = 0, lastAircraftCoverage = null
    fallback scan, a gesture rescan never bypasses it. */
 var adsbHardHoldUntil = 0;
 var forcedViewportScan = false;
+/* v35 Qodex round 7: unified viewport-replacement helper so no viewport/mode
+   transition can carry a pending gesture forcedViewportScan into a new view. */
+function clearForcedViewportScan(reason) { forcedViewportScan = false; return reason; }
 var pollTimer = null, pollGeneration = 0, lastFrame = 0, sweepPhase = 0;
 var controlsOpen = false, wxTab = 'metar', station = '';
 var banner = null;
@@ -2400,9 +2403,8 @@ function startFollow(hex) {
   selected = hex;
   if (followHex !== hex) { followTrail = a.trail.slice(-TRAIL_POINTS); }
   panWeatherPending = false;
-  /* v35 Qodex PR #17: follow mode supersedes a pending forced gesture scan; do not
-     carry its quota-hold bypass into the follow query. */
-  forcedViewportScan = false;
+  /* v35 Qodex PR #17 / round 7: follow mode supersedes a pending forced gesture scan. */
+  clearForcedViewportScan('startFollow');
   followHex = hex;
   freeMap = false;
   followLocked = false; acquireStart = Date.now(); acquireFrom = { lat: view.lat, lon: view.lon };
@@ -2413,6 +2415,7 @@ function startFollow(hex) {
 function stopFollow(deferPoll) {
   if (!deferPoll) endMapGestureForModeChange();
   else cancelMapHold();
+  clearForcedViewportScan('stopFollow');
   var oldHex = followHex;
   followHex = '';
   if (oldHex) freeMap = true;
@@ -2434,13 +2437,12 @@ function stopFollow(deferPoll) {
 }
 function returnHome() {
   endMapGestureForModeChange();
-  /* v35 Qodex PR #18: returning Home replaces a pending gesture scan; do not carry
-     its successful-response hold bypass into the Home query. */
-  forcedViewportScan = false;
+  clearForcedViewportScan('returnHome');
   centerMap(home(), false);
 }
 function centerMap(point, temporary) {
   stopFollow(true);
+  clearForcedViewportScan('centerMap');
   freeMap = temporary;
   radarAnchor = temporary ? point : null;
   view.lat = point.lat; view.lon = point.lon;
@@ -2782,6 +2784,7 @@ function applyHome(lat, lon, label) {
   panWeatherPending = true;
   setHomeStatus('Home set: ' + S.homeLabel);
   notice = '';
+  clearForcedViewportScan('applyHome');
   schedule(50);
   updateChrome();
 }
@@ -2875,6 +2878,7 @@ function resetRangeLayers() {
 }
 function setRange(r) {
   cancelMapHold();
+  clearForcedViewportScan('setRange');
   S.range = validRange(r);
   invalidateGestureRequests();
   resetRangeLayers();
@@ -3640,6 +3644,7 @@ function refreshReplay() {
 function enterReplay() {
   if (replay || mapGestureInProgress()) return;
   endMapGestureForModeChange();
+  clearForcedViewportScan('enterReplay');
   hitBoxes = []; labelHitBoxes = [];
   replay = { when: null, pick: null, shown: null, lat: view.lat, lon: view.lon, radarAnchor: radarAnchor || home() };
   document.body.classList.toggle('replaying', true);
@@ -3650,6 +3655,7 @@ function enterReplay() {
 }
 function leaveReplay() {
   if (!replay) return;
+  clearForcedViewportScan('leaveReplay');
   if (replay) { replay.shown = replay.pick = null; refreshReplayPicker(); }
   replay = null; replayPointer = null; replayHits = [];
   document.body.classList.toggle('replaying', false);

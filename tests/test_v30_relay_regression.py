@@ -80,12 +80,15 @@ class V30RelayTests(TestCase):
                 self.assertNotIn("lat", rows[0])
 
     def test_backup_quota_keeps_primary_restriction_and_retry_after(self):
+        # v35 Qodex PR #19: primary-only notices (502) labelled adsb.lol omit bare
+        # airplanes.live 429 Retry-After (held per-provider in relay cooldown).
         quota = HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"}, None)
         result = self.relay(208, untimed({"hex": "AAA001", "dbFlags": 8}), quota)
         self.assertNotIsInstance(result, server.Bad)
-        self.assertEqual(result[0], 200)
+        self.assertEqual((result[0], result[3]), (200, "adsb.lol"))
         self.assertEqual(ids(result), ["AAA001"])
-        self.assertEqual(result[4], "31")
+        self.assertEqual(len(result), 4, result)
+        self.assertGreater(server._provider_quota_remaining("https://api.airplanes.live/v2/point/0/0/1"), 0)
 
     def test_backup_quota_without_notices_is_still_429(self):
         quota = HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"}, None)
