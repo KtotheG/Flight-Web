@@ -107,6 +107,10 @@ var view = { lat: 0, lon: 0 };           /* camera centre */
 var followLocked = false, acquireStart = 0, acquireFrom = null, freeMap = false;
 var provider = '', lastUpdate = 0, lastSourceLagMs = 0, feedOk = false, feedFails = 0;
 var pendingAircraft = new Map(), adsbRetryUntil = 0, lastAircraftCoverage = null;
+/* v35 review: deadline of the latest HTTP 429 aircraft rejection (every provider
+   limited or relay capacity). Unlike a Retry-After delivered with a successful
+   fallback scan, a gesture rescan never bypasses it. */
+var adsbHardHoldUntil = 0;
 var forcedViewportScan = false;
 var pollTimer = null, pollGeneration = 0, lastFrame = 0, sweepPhase = 0;
 var controlsOpen = false, wxTab = 'metar', station = '';
@@ -565,9 +569,11 @@ function trafficCoverageNotice() {
 }
 function updateCoverageReadout() {
   var parts = [];
-  if (S.photo && photoViewport && photoViewport.missing > 0) {
+  /* v35 review: chart mode also draws the satellite base under the Sectional, so report its gaps too. */
+  var satelliteBase = S.photo || !!(S.layers & 32);
+  if (satelliteBase && photoViewport && photoViewport.missing > 0) {
     parts.push(photoViewport.loading ? 'Satellite coverage incomplete (loading)' : 'Satellite coverage incomplete (unavailable)');
-  } else if (S.photo && photoViewport && photoViewport.lower > 0) parts.push('Satellite: lower detail');
+  } else if (satelliteBase && photoViewport && photoViewport.lower > 0) parts.push('Satellite: lower detail');
   else if (S.photo && photoViewport && photoViewport.detailLimited) parts.push('Satellite detail limit');
   var traffic = trafficCoverageNotice();
   if (traffic) parts.push(traffic);
@@ -909,7 +915,7 @@ function requestAircraft(path) {
         privacyEligible: sameOrigin && (source === 'adsb.lol' || source === 'airplanes.live' || source === 'adsb.fi') };
     });
   }).catch(function (error) {
-    if (error && error.status === 429) noteAdsbQuota(error.retryAfter, Date.now());
+    if (error && error.status === 429) { noteAdsbQuota(error.retryAfter, Date.now()); adsbHardHoldUntil = Math.max(adsbHardHoldUntil, adsbRetryUntil); }
     throw error;
   }).finally(function () { pendingAircraft.delete(path); });
   pendingAircraft.set(path, promise);
@@ -942,8 +948,10 @@ function poll(ticket) {
   var retryAt = Math.max(adsbRetryUntil, aircraftRetryAt);
   /* v35: a Retry-After hold delivered alongside a successful fallback scan must not
      block the FREE MAP rescan after the user pans/zooms away from the last search;
-     the relay itself fails over between providers. Failure backoff still applies. */
-  if (forcedViewportScan && feedOk && now >= aircraftRetryAt) { retryAt = 0; forcedViewportScan = false; }
+      the relay itself fails over between providers. Failure backoff still applies.
+      v35 review: an HTTP 429 rejection (possibly from a superseded request, which
+      leaves feedOk/aircraftRetryAt unchanged) is a hard hold a gesture cannot bypass. */
+  if (forcedViewportScan && feedOk && now >= aircraftRetryAt && now >= adsbHardHoldUntil) { retryAt = 0; forcedViewportScan = false; }
   if (now < retryAt) {
     releasePendingMapWeather();
     schedule(retryAt - now);
@@ -1520,6 +1528,10 @@ function sectionalDetailFade() {
 function drawSectional() {
   if (!(S.layers & 32)) { sectionalFade = 1; return; }
   sectionalFade = sectionalDetailFade();
+  /* v35 review: never fade the chart out where the satellite base is missing or
+     still loading; otherwise the basemap shows dark gaps until imagery arrives. */
+  if (sectionalFade < 1 && !(photoViewport && photoViewport.missing === 0 &&
+      (photoViewport.ready + photoViewport.lower) > 0)) sectionalFade = 1;
   if (sectionalFade <= 0.01) return;
   ctx.save();
   drawTileLayer('sec', function (z, x, y) { return API + '/tiles/sectional/' + z + '/' + y + '/' + x; }, 8, 12, (S.photo ? 0.72 : 0.85) * sectionalFade, null);
@@ -1809,9 +1821,13 @@ function drawAircraft() {
     var fl = items[m];
     followedSpot = choose(fl, true) || choose(fl, false);
     if (!followedSpot) {
-      var fb = candidates(fl)[0];
-      var fbox = { x: fb.x - fl.tw / 2 - 2, y: fb.y - 10, w: fl.tw + 4, h: 20 };
-      if (rectInsideFrame(fbox, frame)) followedSpot = { x: fb.x, y: fb.y, box: fbox };
+      /* v35 review: the fallback may overlap other labels but never a HUD control. */
+      var hudRects = hudObstacleRects();
+      var fcs = candidates(fl);
+      for (var fc = 0; fc < fcs.length && !followedSpot; fc++) {
+        var fbc = { x: fcs[fc].x - fl.tw / 2 - 2, y: fcs[fc].y - 10, w: fl.tw + 4, h: 20 };
+        if (rectInsideFrame(fbc, frame) && !labelsOverlap(fbc, hudRects)) followedSpot = { x: fcs[fc].x, y: fcs[fc].y, box: fbc };
+      }
     }
     if (followedSpot) placed.push(followedSpot.box);
   }
@@ -1965,14 +1981,18 @@ function recoverUnscannedViewport() {
   if (!trafficCoverageNotice() || viewportAircraftRequest) return;
   var now = Date.now();
   if (now < Math.max(adsbRetryUntil, aircraftRetryAt)) return;
-  if (pollTimer != null && !pollTimerStaleSince) { pollTimerStaleSince = now; return; }
-  if (pollTimer != null && now - pollTimerStaleSince < 4000) return;
+  /* v35 review: the 4 s grace belongs to the current poll timer. A fired or replaced
+     timer (or no timer) restarts it, so a fresh timer is never cancelled early. */
+  if (pollTimer == null) { pollTimerStaleSince = 0; pollTimerObserved = null; }
+  else if (pollTimerObserved !== pollTimer || !pollTimerStaleSince) {
+    pollTimerObserved = pollTimer; pollTimerStaleSince = now; return;
+  } else if (now - pollTimerStaleSince < 4000) return;
   if (now - lastCoverageRecoveryAt < 3000) return;
   lastCoverageRecoveryAt = now;
   panWeatherPending = true;
   schedule(0);
 }
-var pollTimerStaleSince = 0;
+var pollTimerStaleSince = 0, pollTimerObserved = null;
 
 function visibleCount(now) {
   var n = 0, frame = mapFrameBounds(), span = aircraftSpan();
@@ -3613,10 +3633,13 @@ setInterval(updateChrome, 2000);
          there; only extend when the page owns the whole screen, or when the gap is
          no larger than the bottom safe-area inset (home indicator area). */
       if (standalone) return gap;
-      /* Browser tab without detectable chrome (e.g. installed web app opened in a
-         full-height view): a gap no bigger than a home-indicator inset is safe to fill. */
+      /* v35 review: in a browser tab a gap of up to 60 px can be browser chrome, and
+         extending #app by it pushed the footer below the visible page. Only fill a gap
+         that is within the bottom safe-area inset (home-indicator area). */
       var vvH = vv && vv.height > 0 && vv.scale <= 1.01 ? vv.height + vv.offsetTop : layoutH;
-      return gap <= 60 && Math.abs(vvH - layoutH) <= 1 ? gap : 0;
+      var sab = 0;
+      try { sab = parseFloat(window.getComputedStyle(document.documentElement).getPropertyValue('--sab')) || 0; } catch (e2) { sab = 0; }
+      return sab > 0 && gap <= sab + 1 && Math.abs(vvH - layoutH) <= 1 ? gap : 0;
     } catch (e) { return 0; }
   }
   function apply() {

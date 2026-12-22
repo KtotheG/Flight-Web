@@ -73,6 +73,19 @@ def upstream(req, timeout):
 
 
 server._open_upstream = upstream
+
+
+# v35 review: each request in this helper is an independent stubbed scenario keyed by
+# dist, so start every request outside provider quota cooldowns recorded earlier.
+_helper_handle = server.Handler.handle
+
+
+def _isolated_handle(self):
+    server._provider_quota_until.clear()
+    return _helper_handle(self)
+
+
+server.Handler.handle = _isolated_handle
 httpd = server.make_server("127.0.0.1", 0)
 print(httpd.server_address[1], flush=True)
 httpd.serve_forever()

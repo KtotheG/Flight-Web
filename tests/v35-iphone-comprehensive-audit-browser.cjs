@@ -1,9 +1,10 @@
 'use strict';
 /* v35 comprehensive real-Chromium iPhone/iPad audit (Keith's Dec 21 v34 iPhone portrait screenshots + 13 s recording).
  * Viewports: 375x812 DPR3, 390x844 DPR3, 844x390 DPR3, 932x430 DPR3, 768x1024 DPR2.
- *  1. Layout fill: map canvas starts at the top-bar bottom and the footer ends at the viewport bottom
- *     (|map top - topbar bottom| <= 1, |viewport height - footer bottom| <= 1) at rest, after a real touch
- *     pinch + pan, and after an orientation change.
+ *  1. Layout fill: the full-viewport map canvas starts at the viewport top underneath the top bar
+ *     (map top <= 1 and |map top - top bar top| <= 1) and the footer ends at the viewport bottom
+ *     (|viewport height - footer bottom| <= 1) at rest, after a synthetic touch-pointer
+ *     pinch (PointerEvents with pointerType 'touch' dispatched to the canvas) + pan, and after an orientation change.
  *  2. Footer/top-bar text: zero truncation (scrollWidth <= clientWidth + 1) in Online, Retrying,
  *     Feed stale and Offline states; top-bar buttons never clipped or overlapping.
  *  3. Tile sharpness: photo mode at 9.9 NM and chart mode at 45 NM request DPR-aware tile zooms
@@ -62,6 +63,7 @@ async function open(browser, vp, settings, opts = {}) {
       reqs.adsb.push(q);
       return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: fleet(q, opts.planes ?? 30) } });
     }
+    if (u.pathname.startsWith('/tiles/eox/') && opts.satFail) { reqs.eox.push(u.pathname); return r.fulfill({ status: 502, body: '' }); }
     if (u.pathname.startsWith('/tiles/eox/')) { reqs.eox.push(u.pathname); return r.fulfill({ contentType: 'image/png', body: SATELLITE }); }
     if (u.pathname.startsWith('/tiles/sectional/')) { reqs.sectional.push(u.pathname); return r.fulfill({ contentType: 'image/png', body: CHART }); }
     if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
@@ -93,7 +95,8 @@ const hits = (a, b) => a.x < b.r - 0.5 && a.x + a.w > b.l + 0.5 && a.y < b.b - 0
 const overlapR = (a, b) => a.l < b.r - 0.5 && a.r > b.l + 0.5 && a.t < b.b - 0.5 && a.b > b.t + 0.5;
 
 function checkFill(g, label, phase) {
-  assert.ok(Math.abs(g.canvas.t - g.topbar.t) <= 1 || g.canvas.t <= 1, label + ' ' + phase + ' canvas anchored at top');
+  assert.ok(g.canvas.t <= 1, label + ' ' + phase + ' canvas anchored at viewport top: ' + g.canvas.t);
+  assert.ok(Math.abs(g.canvas.t - g.topbar.t) <= 1, label + ' ' + phase + ' canvas top aligned with top bar top (map sits under the top bar): canvas ' + g.canvas.t + ' topbar ' + g.topbar.t);
   assert.ok(g.topbar.t <= 1, label + ' ' + phase + ' top bar at viewport top: ' + g.topbar.t);
   assert.ok(Math.abs(g.vh - g.bottom.b) <= 1, label + ' ' + phase + ' footer flush with viewport bottom (dead band ' + (g.vh - g.bottom.b).toFixed(1) + ' px)');
   assert.ok(Math.abs(g.vh - g.app.b) <= 1 && g.app.t <= 1, label + ' ' + phase + ' #app fills viewport: ' + JSON.stringify(g.app) + ' vh=' + g.vh);
@@ -282,6 +285,121 @@ async function panels(browser, vp) {
   } finally { await context.close(); }
 }
 
+// ---- v35 review regressions (Graphify + Qodex findings on PR #12) ----
+async function reviewRegressions(browser) {
+  const vp = { width: 375, height: 812, dpr: 3 };
+  // Finding 5: a browser tab whose layout viewport is up to 60 px shorter than the screen
+  // (browser chrome) must not extend #app past the visible page.
+  for (const standalone of [false, true]) {
+    const context = await browser.newContext({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const page = await context.newPage();
+    await page.addInitScript(sa => {
+      Object.defineProperty(window.screen, 'height', { get: () => 852 });
+      Object.defineProperty(window.screen, 'width', { get: () => 375 });
+      if (sa) Object.defineProperty(window.navigator, 'standalone', { get: () => true });
+      localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32.12, lon: -110.94 }, range: 300, photo: false, layers: 32 }));
+    }, standalone);
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url());
+      if (u.origin !== 'https://v35.test') return r.abort();
+      if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+      if (u.pathname.startsWith('/tiles/')) return r.fulfill({ contentType: 'image/png', body: CHART });
+      if (u.pathname.startsWith('/api/')) return r.fulfill({ status: 404, body: '' });
+      const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+      return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+    });
+    await page.goto('https://v35.test/index.html', { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(1500);
+    const m = await page.evaluate(() => ({ app: document.getElementById('app').getBoundingClientRect().bottom, foot: document.getElementById('bottom').getBoundingClientRect().bottom, ih: innerHeight }));
+    if (!standalone) assert.ok(m.foot <= m.ih + 1 && m.app <= m.ih + 1, 'browser tab: footer pushed below the visible viewport ' + JSON.stringify(m));
+    else assert.ok(Math.abs(m.foot - 852) <= 1, 'standalone: footer still extends to the screen edge ' + JSON.stringify(m));
+    await context.close();
+  }
+  passes.push('review #5 browser-tab screen gap of 40 px keeps footer inside the viewport; standalone still fills the screen');
+
+  // Finding 6: footer fitter shrinks portrait spans (which inherit the fitted size) instead of clipping.
+  {
+    const { context, page, errors } = await open(browser, vp, { home: HOME, range: 300, photo: false, layers: 32 });
+    try {
+      // Long status wording that compact portrait text cannot fit; survives the 2 s updateChrome pass.
+      await page.evaluate(() => {
+        const long = parts => parts.filter(p => p.type === 'timeZoneName').map(p => ({ ...p, value: 'Mountain Standard Time (Arizona, USA)' }));
+        const orig = Intl.DateTimeFormat.prototype.formatToParts;
+        Intl.DateTimeFormat.prototype.formatToParts = function (...a) { return long(orig.apply(this, a)); };
+      });
+      await page.waitForTimeout(2300);
+      const fit = await page.evaluate(() => {
+        const bar = document.getElementById('bottom'), spans = [...bar.querySelectorAll('span')];
+        return { clock: document.getElementById('btm-clock').textContent, spanSize: parseFloat(getComputedStyle(spans[2]).fontSize),
+          bar: bar.style.fontSize, over: spans.filter(s => s.scrollWidth > s.clientWidth + 1).map(s => s.id) };
+      });
+      assert.ok(/Arizona/.test(fit.clock), 'long clock text not applied: ' + JSON.stringify(fit));
+      assert.ok(fit.bar && parseFloat(fit.bar) < 11, 'footer fitter did not engage: ' + JSON.stringify(fit));
+      assert.ok(Math.abs(fit.spanSize - parseFloat(fit.bar)) < 0.01, 'portrait footer spans did not follow the fitted size: ' + JSON.stringify(fit));
+      assert.deepEqual(fit.over, [], 'footer text still clipped after fitting: ' + JSON.stringify(fit));
+      assert.deepEqual(errors, []);
+    
+  // Finding 4: with satellite tiles unavailable, the Sectional must not fade out at high overzoom.
+  for (const satOk of [false, true]) {
+    const { context, page, errors } = await open(browser, vp, { home: HOME, range: 5, photo: false, layers: 32 }, { satFail: !satOk });
+    try {
+      await page.waitForTimeout(3000);
+      const px = await page.evaluate(() => {
+        const c = document.getElementById('radar'), g = c.getContext('2d');
+        const d = g.getImageData(Math.round(c.width * 0.5), Math.round(c.height * 0.62), 1, 1).data;
+        return [d[0], d[1], d[2]];
+      });
+      const chartish = px[0] > 120 && px[1] > 110;
+      if (!satOk) assert.ok(chartish, 'Sectional faded out while satellite tiles were unavailable; basemap pixel ' + JSON.stringify(px));
+      assert.deepEqual(errors, []);
+      passes.push('review #4 range 0.5 NM chart mode, satellite ' + (satOk ? 'available' : 'unavailable') + ': centre pixel ' + JSON.stringify(px));
+    } finally { await context.close(); }
+  }
+
+  // Finding 8: a superseded request's HTTP 429 hold cannot be bypassed by the next gesture rescan.
+  {
+    const origin = 'https://v35.test';
+    const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: vp.dpr, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const page = await context.newPage(), log = [];
+    const ctl = { hold: false, release: null, n: 0 };
+    await page.clock.install();
+    await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), { home: HOME, range: 300, photo: false, layers: 32 });
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url());
+      if (u.origin !== origin) return r.abort();
+      if (u.pathname === '/api/adsb') {
+        const i = ++ctl.n;
+        log.push({ i, t: Date.now(), q: u.search });
+        if (ctl.hold && i === 2) { await new Promise(res => { ctl.release = res; }); log.push({ i, done: Date.now(), status: 429 }); return r.fulfill({ status: 429, headers: { 'Retry-After': '120' }, json: { error: 'too many requests' } }); }
+        return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+      }
+      if (u.pathname.startsWith('/tiles/')) return r.fulfill({ contentType: 'image/png', body: CHART });
+      if (u.pathname.startsWith('/api/')) return r.fulfill({ status: 404, body: '' });
+      const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+      return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+    });
+    try {
+      await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+      await page.clock.runFor(3000);
+      ctl.hold = true;
+      for (let k = 0; k < 40 && ctl.n < 2; k++) await page.clock.runFor(500);
+      assert.equal(ctl.n, 2, 'second aircraft request did not start: ' + JSON.stringify(log));
+      // Pan while request #2 is in flight: it becomes superseded.
+      await pan(page, vp.width * 0.8, vp.height * 0.5, -vp.width * 0.5, 0);
+      ctl.release(); ctl.hold = false;
+      await page.clock.runFor(1000);
+      // Gesture again: its forced rescan must respect the 120 s hold from the superseded 429.
+      await pan(page, vp.width * 0.7, vp.height * 0.5, -vp.width * 0.4, 0);
+      await page.clock.runFor(5000);
+      assert.equal(ctl.n, 2, 'gesture bypassed the superseded 429 hold: ' + JSON.stringify(log));
+      passes.push('review #8 gesture rescan respects a superseded request\'s HTTP 429 Retry-After hold');
+    } finally { await context.close(); }
+  }
+  passes.push('review #6 portrait footer spans inherit and shrink with the fitted font size ' + JSON.stringify(fit));
+    } finally { await context.close(); }
+  }
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || undefined, args: ['--no-sandbox'] });
   try {
@@ -304,6 +422,7 @@ async function panels(browser, vp) {
       viewportResults.push('VIEWPORT ' + label + ' PASS elapsed=' + secs() + 's (' + passes.filter(p => p.startsWith(label + ' ')).length + ' check groups)');
     }));
     for (const line of viewportResults) console.log(line);
+    await reviewRegressions(browser);
     const failed = results.find(r => r.status === 'rejected');
     if (failed) throw failed.reason;
   } finally { await browser.close(); }

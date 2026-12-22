@@ -22,3 +22,36 @@ now += 11000;
 ctx.__allow('fresh', 'api');
 assert.ok(ctx.__buckets.size < 10, 'expired windows are pruned, size ' + ctx.__buckets.size);
 console.log('PASS v30 proxy rate-limit table evicts expired/oldest windows without resetting active clients');
+
+// ---- v35 review regressions (Graphify + Qodex on PR #12) ----
+(async () => {
+  const wctx = { Date, Response, Request, Headers, URL, URLSearchParams, console, caches: { default: { match: async () => undefined, put: async () => {} } },
+    fetch: async (u) => { fetched.push(String(u && u.url || u)); return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { status: 200, headers: { 'Content-Type': 'image/jpeg' } }); } };
+  const fetched = [];
+  vm.createContext(wctx);
+  vm.runInContext(src.replace(/^export default/m, 'const __default =') + '\nthis.__worker = __default;', wctx);
+  const call = (path, origin, env, method = 'GET') => wctx.__worker.fetch(new Request('https://worker.test' + path, { method, headers: origin ? { Origin: origin } : {} }), env);
+  // Finding 7: configured origins with uppercase letters match the lowercase browser Origin.
+  let res = await call('/healthz', 'https://airspace-personal.apps.grok.bot', { ALLOWED_ORIGINS: 'https://Airspace-Personal.apps.grok.bot/' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://airspace-personal.apps.grok.bot', 'uppercase configured origin');
+  res = await call('/healthz', 'https://airspace-personal.apps.grok.bot', {}, 'OPTIONS');
+  assert.equal(res.status, 204);
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://airspace-personal.apps.grok.bot', 'preflight for default origin');
+  // Negative control: an unlisted origin (e.g. GitHub Pages without ALLOWED_ORIGINS) gets no allow header.
+  res = await call('/healthz', 'https://ktotheg.github.io', {});
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'unlisted origin stays disallowed');
+  res = await call('/healthz', 'https://ktotheg.github.io', { ALLOWED_ORIGINS: 'https://airspace-personal.apps.grok.bot,https://KtotheG.github.io' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://ktotheg.github.io', 'configured GitHub Pages origin');
+  res = await call('/healthz', 'https://evil.example', { ALLOWED_ORIGINS: 'https://Airspace-Personal.apps.grok.bot' });
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'other origins stay disallowed');
+  // Finding 3: valid zoom-17 photo tiles with six-digit coordinates reach the upstream.
+  for (const p of ['/tiles/eox/17/100000/131071.jpg', '/tiles/eox/17/131071/100000.jpg']) {
+    fetched.length = 0;
+    res = await call(p, null, {});
+    assert.notEqual(res.status, 404, p + ' rejected by the route pattern');
+    assert.ok(fetched.length >= 1, p + ' never reached an upstream');
+  }
+  res = await call('/tiles/eox/17/131072/5.jpg', null, {});
+  assert.equal(res.status, 400, 'coordinate outside 2^17 stays out of range');
+  console.log('PASS v35 review worker regressions: case-insensitive ALLOWED_ORIGINS, preflight, unlisted origin denied, z17 six-digit photo tiles routed');
+})().catch(e => { console.error(e); process.exit(1); });

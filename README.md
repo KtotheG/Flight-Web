@@ -72,6 +72,11 @@ it does not provide verified aircraft-source attribution or the Python readiness
 1. Create a free Cloudflare Worker and paste in `worker.js` (same `/api/*` and `/tiles/*` endpoints).
 2. Host `web/` on GitHub Pages (Settings → Pages → deploy from `main`, folder `/web` via a workflow or `gh-pages` branch).
 3. Edit `web/config.js`: `window.FLIGHT_WEB_CONFIG = { apiBase: "https://<your-worker>.workers.dev" };`
+4. Allow the GitHub Pages origin on the Worker: in the Worker settings add the variable
+   `ALLOWED_ORIGINS` = `https://airspace-personal.apps.grok.bot,https://<your-account>.github.io`
+   (exact scheme + host, no path). Without it the Worker answers only the published
+   Airspace Personal origin, and the browser blocks the GitHub Pages app from reading
+   the Worker responses. This legacy recipe is optional; the Python server is the audited runtime.
 
 ## Data sources (free, no key)
 adsb.lol aircraft · RainViewer rain radar · FAA VFR Sectional (ArcGIS, same tiles as the 7B) ·

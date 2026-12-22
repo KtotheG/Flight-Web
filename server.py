@@ -517,6 +517,43 @@ def _validate_adsb_json(body):
         raise Bad("upstream unavailable", 502, "invalid aircraft response") from None
 
 
+# v35 review: per-provider quota cooldowns. When an ADS-B provider answers 429,
+# remember its Retry-After deadline so later scans skip that provider (without
+# contacting it) until the hold expires, while healthy providers keep serving.
+_provider_quota_until = {}
+_provider_quota_lock = threading.Lock()
+LOCAL_CAPACITY_DETAILS = ("inflight cap", "active body budget")
+
+
+def _provider_key(url):
+    return urllib.parse.urlsplit(url).hostname or url
+
+
+def _provider_quota_remaining(url):
+    key = _provider_key(url)
+    with _provider_quota_lock:
+        until = _provider_quota_until.get(key)
+        if until is None:
+            return 0
+        left = until - time.monotonic()
+        if left <= 0:
+            _provider_quota_until.pop(key, None)
+            return 0
+        return left
+
+
+def _note_provider_quota(url, retry_after):
+    seconds = _retry_after_seconds(retry_after)
+    if seconds is None:
+        seconds = 60
+    seconds = max(1, min(seconds, 86400))
+    key = _provider_key(url)
+    until = time.monotonic() + seconds
+    with _provider_quota_lock:
+        if until > _provider_quota_until.get(key, 0):
+            _provider_quota_until[key] = until
+
+
 def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=False):
     """GET (or POST if data) with a small in-memory TTL cache. Returns (status, ctype, body)."""
     group = _cache_group.get()
@@ -527,6 +564,10 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
         hit = _cache_get(group, key, now)
         if hit is not None:
             return hit
+    if honor_quota:
+        held = _provider_quota_remaining(url)
+        if held > 0:
+            raise Bad("too many requests", 429, "aircraft provider quota", str(int(math.ceil(held))))
     if not _acquire():
         raise Bad("too many requests", 429, "inflight cap")
     # Reserve body staging and final-copy allowances before reading. A
@@ -583,6 +624,8 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
             retry = (e.headers.get("Retry-After", "") if e.headers else "").strip()
             if not re.fullmatch(r"(?:[0-9]{1,9}|[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT)", retry):
                 retry = "60"
+            if honor_quota:
+                _note_provider_quota(url, retry)
             raise Bad("too many requests", 429, "aircraft provider quota", retry) from None
         if e.code == 204 and group != "aircraft":
             result = (204, "application/json", b"")
@@ -687,6 +730,11 @@ def api_adsb(p):
             # of reporting the aircraft feed unavailable while backups are healthy.
             if e.status not in (502, 429):
                 raise
+            # v35 review: a local relay capacity rejection (in-flight cap / body
+            # budget) is not a provider failure; return it instead of spending the
+            # same shared capacity on backup legs.
+            if e.status == 429 and e.detail in LOCAL_CAPACITY_DETAILS:
+                raise
             primary_error = e
             notices = getattr(e, "privacy_notices", None) or notices
         finally:
@@ -701,6 +749,9 @@ def api_adsb(p):
             if backup[0] == 204:
                 raise Bad("upstream unavailable", 502, "bodyless aircraft response")
         except Bad as backup_error:
+            if backup_error.status == 429 and backup_error.detail in LOCAL_CAPACITY_DETAILS:
+                _request_deadline.reset(secondary_token)
+                raise
             _request_deadline.reset(secondary_token)
             secondary_token = None
             # v31: tertiary free ADS-B source (adsb.fi) before reporting aircraft unavailable.
@@ -712,6 +763,8 @@ def api_adsb(p):
                     raise Bad("upstream unavailable", 502, "bodyless aircraft response")
                 third = _adsbfi_as_ac(third)
             except Bad as third_error:
+                if third_error.status == 429 and third_error.detail in LOCAL_CAPACITY_DETAILS:
+                    raise
                 e = third_error
                 notices = _merge_privacy_notices(notices, getattr(e, "privacy_notices", None) or [])
                 if getattr(backup_error, "status", None) == 429 and e.status != 429:
@@ -722,10 +775,18 @@ def api_adsb(p):
                     e.retry_after = _longer_retry_after(backup_error.retry_after, e.retry_after)
             else:
                 delivered = _with_privacy_notices(third, notices)
+                hold = None
                 if getattr(backup_error, "status", None) == 429:
                     # v31 HOLD: the secondary provider's quota hold survives a
                     # successful tertiary scan; the browser honours Retry-After.
-                    return (*delivered[:3], "adsb.fi", backup_error.retry_after or "60")
+                    hold = backup_error.retry_after or "60"
+                # v35 review: a primary quota hold also survives a successful
+                # tertiary scan; report the longest applicable hold.
+                if primary_error is not None and primary_error.status == 429:
+                    primary_hold = primary_error.retry_after or "60"
+                    hold = primary_hold if hold is None else _longer_retry_after(primary_hold, hold)
+                if hold is not None:
+                    return (*delivered[:3], "adsb.fi", hold)
                 return (*delivered, "adsb.fi")
             # v30: revocations are collected from both legs independently of
             # which leg failed, so a backup restriction without a source time
@@ -733,14 +794,24 @@ def api_adsb(p):
             if notices or notices.overflow:
                 body = _privacy_payload(notices)
                 source = "adsb.lol" if not getattr(e, "privacy_notices", None) else "airplanes.live"
+                # v35 review: a primary quota hold survives a privacy-only 200
+                # as well; merge it with any backup hold (longest wins).
+                primary_hold = None
+                if primary_error is not None and primary_error.status == 429:
+                    primary_hold = primary_error.retry_after or "60"
                 if e.status == 429:
                     # Deliver the revocations, but keep the provider quota
                     # backoff: the browser honours Retry-After on this 200.
-                    return (200, "application/json", body, source, e.retry_after or "60")
+                    hold = e.retry_after or "60"
+                    if primary_hold is not None:
+                        hold = _longer_retry_after(primary_hold, hold)
+                    return (200, "application/json", body, source, hold)
                 if e.status == 502:
                     # Neither leg has a usable scan, but a leg carried
                     # restriction notices. Deliver them without a source time so
                     # the browser revokes privacy-restricted identities.
+                    if primary_hold is not None:
+                        return (200, "application/json", body, source, primary_hold)
                     return (200, "application/json", body, source)
             if getattr(backup_error, "status", None) == 429 and e.status == 429:
                 e.retry_after = _longer_retry_after(backup_error.retry_after, e.retry_after)
@@ -1720,7 +1791,7 @@ API_ROUTES = {
 
 # ---------------------------------------------------------------- tiles
 TILE_PATTERNS = [
-    (re.compile(r"^/tiles/eox/(\d{1,2})/(\d{1,5})/(\d{1,5})\.jpg$"),
+    (re.compile(r"^/tiles/eox/(\d{1,2})/(\d{1,6})/(\d{1,6})\.jpg$"),  # v35 review: z17 tiles have 6-digit coordinates
      "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/%s/%s/%s.jpg", 19),
     (re.compile(r"^/tiles/lights/(\d{1,2})/(\d{1,5})/(\d{1,5})\.png$"),
      "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/"

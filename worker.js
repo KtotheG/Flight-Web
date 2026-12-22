@@ -14,13 +14,16 @@ const CORS = {
 };
 function allowedOrigins(env) {
   const raw = env && typeof env.ALLOWED_ORIGINS === "string" && env.ALLOWED_ORIGINS.trim() ? env.ALLOWED_ORIGINS : DEFAULT_ALLOWED_ORIGINS;
-  return raw.split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+  // v35 review: URL schemes and hosts are case-insensitive and browsers send a
+  // lowercase Origin, so compare configured origins case-insensitively.
+  return raw.split(",").map((s) => s.trim().replace(/\/+$/, "").toLowerCase()).filter(Boolean);
 }
 function corsHeadersFor(request, env) {
   const origin = (request.headers.get("Origin") || "").trim();
+  const originKey = origin.toLowerCase();
   const list = allowedOrigins(env);
   const h = { ...CORS };
-  if (origin && (list.indexOf("*") >= 0 || list.indexOf(origin) >= 0)) h["Access-Control-Allow-Origin"] = origin;
+  if (origin && (list.indexOf("*") >= 0 || list.indexOf(originKey) >= 0)) h["Access-Control-Allow-Origin"] = origin;
   return h;
 }
 function applyCors(resp, cors) {
@@ -195,7 +198,7 @@ function wxVars(raw, name) {
 }
 
 const TILES = [
-  [/^\/tiles\/eox\/(\d{1,2})\/(\d{1,5})\/(\d{1,5})\.jpg$/, (z, y, x) => "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/" + z + "/" + y + "/" + x + ".jpg", 19, "image/jpeg"],
+  [/^\/tiles\/eox\/(\d{1,2})\/(\d{1,6})\/(\d{1,6})\.jpg$/, (z, y, x) => "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/" + z + "/" + y + "/" + x + ".jpg", 19, "image/jpeg"],
   [/^\/tiles\/lights\/(\d{1,2})\/(\d{1,5})\/(\d{1,5})\.png$/, (z, y, x) => "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/GoogleMapsCompatible_Level8/" + z + "/" + y + "/" + x + ".png", 8, "image/png"],
   [/^\/tiles\/sectional\/(\d{1,2})\/(\d{1,5})\/(\d{1,5})$/, (z, y, x) => "https://tiles.arcgis.com/tiles/ssFJjBXIUyZDrSYZ/arcgis/rest/services/VFR_Sectional/MapServer/tile/" + z + "/" + y + "/" + x, 12, null],
 ];
@@ -259,7 +262,6 @@ async function weather(p) {
 }
 
 async function handleRequest(request) {
-    if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
     if (request.method !== "GET" && request.method !== "HEAD") return bad("method not allowed", 405);
     const url = new URL(request.url);
     const p = url.searchParams;

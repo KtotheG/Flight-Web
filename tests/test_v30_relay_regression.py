@@ -18,6 +18,9 @@ def ids(result):
 
 class V30RelayTests(TestCase):
     def setUp(self):
+        # v35 review: provider quota cooldowns are process-wide; isolate each test.
+        server._provider_quota_until.clear()
+        self.addCleanup(server._provider_quota_until.clear)
         clock = patch.object(server.time, "time", return_value=STAMP + 1)
         clock.start()
         self.addCleanup(clock.stop)

@@ -16,6 +16,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 import server
+
+real_monotonic = server.time.monotonic
 from test_v29_relay_regression import _Response, STAMP, query
 
 LONG_TYPE = "masked_" + "x" * 30
@@ -33,6 +35,9 @@ class ThreeLegRelay:
     dist = 150
 
     def setUp(self):
+        # v35 review: provider quota cooldowns are process-wide; isolate each test.
+        server._provider_quota_until.clear()
+        self.addCleanup(server._provider_quota_until.clear)
         clock = patch.object(server.time, "time", return_value=STAMP + 1)
         clock.start()
         self.addCleanup(clock.stop)
@@ -245,6 +250,129 @@ class BlueMarbleCropTests(unittest.TestCase):
     def test_zoom_above_16_skips_blue_marble(self):
         status, _ = self.get("/tiles/eox/17/%d/%d.jpg" % (5, 5))
         self.assertEqual(status, 502)
+
+class V35ReviewRegressionTests(ThreeLegRelay, unittest.TestCase):
+    """v35 review (Graphify + Qodex on PR #12): provider quota cooldowns, local
+    capacity rejections, and six-digit zoom-17 photo tile coordinates."""
+
+    @staticmethod
+    def ok():
+        return _Response(json.dumps({"ac": [], "now": STAMP}).encode())
+
+    @staticmethod
+    def ok_fi():
+        return _Response(json.dumps({"aircraft": [], "now": STAMP}).encode())
+
+    def hosts(self, primary, secondary, tertiary):
+        result, calls = self.relay(primary, secondary, tertiary)
+        return result, calls
+
+    def test_primary_quota_cooldown_skips_primary_on_later_scans(self):
+        # Negative control: without the cooldown the second scan contacts adsb.lol again.
+        result, calls = self.hosts(quota("api.adsb.lol", "300"), self.ok(), self.ok())
+        self.assertNotIsInstance(result, server.Bad)
+        self.assertEqual(result[3], "airplanes.live")
+        self.assertIn("api.adsb.lol", calls)
+        result, calls = self.hosts(self.ok(), self.ok(), self.ok())
+        self.assertNotIsInstance(result, server.Bad)
+        self.assertEqual(result[3], "airplanes.live")
+        self.assertNotIn("api.adsb.lol", calls, calls)
+        self.assertEqual(calls, ["api.airplanes.live"])
+
+    def test_cooldown_expires_and_primary_is_retried(self):
+        self.hosts(quota("api.adsb.lol", "30"), self.ok(), self.ok())
+        with patch.object(server.time, "monotonic", side_effect=lambda: real_monotonic() + 31):
+            result, calls = self.hosts(self.ok(), self.ok(), self.ok())
+        self.assertEqual(result[3], "adsb.lol")
+        self.assertEqual(calls, ["api.adsb.lol"])
+
+    def test_tertiary_success_after_secondary_quota_then_secondary_skipped_while_held(self):
+        result, calls = self.hosts(quota("api.adsb.lol", "300"), quota("api.airplanes.live", "120"), self.ok_fi())
+        self.assertNotIsInstance(result, server.Bad)
+        self.assertEqual(result[3], "adsb.fi")
+        result, calls = self.hosts(self.ok(), self.ok(), self.ok_fi())
+        self.assertEqual(result[3], "adsb.fi")
+        self.assertEqual(calls, ["opendata.adsb.fi"], calls)
+
+    def test_all_providers_held_returns_429_with_remaining_hold_without_contacting_them(self):
+        self.hosts(quota("api.adsb.lol", "300"), quota("api.airplanes.live", "200"), quota("opendata.adsb.fi", "100"))
+        result, calls = self.hosts(self.ok(), self.ok(), self.ok_fi())
+        self.assertIsInstance(result, server.Bad)
+        self.assertEqual(result.status, 429)
+        self.assertEqual(calls, [])
+        # The longest remaining provider hold is reported so the browser waits for it.
+        self.assertTrue(290 <= int(result.retry_after) <= 300, result.retry_after)
+
+    def test_held_primary_skipped_when_backups_fail_too(self):
+        # Primary 429, then both backups unavailable: the next scan must not re-hit the held primary.
+        self.hosts(quota("api.adsb.lol", "300"), urllib.error.URLError("down"), urllib.error.URLError("down"))
+        result, calls = self.hosts(self.ok(), urllib.error.URLError("down"), urllib.error.URLError("down"))
+        self.assertNotIn("api.adsb.lol", calls, calls)
+        self.assertEqual(calls, ["api.airplanes.live", "opendata.adsb.fi"], calls)
+
+    def test_local_capacity_rejection_does_not_fail_over(self):
+        for detail in ("inflight cap", "active body budget"):
+            with self.subTest(detail=detail):
+                server._provider_quota_until.clear()
+                result, calls = self.hosts(server.Bad("too many requests", 429, detail), self.ok(), self.ok())
+                self.assertIsInstance(result, server.Bad)
+                self.assertEqual(result.status, 429)
+                self.assertEqual(calls, ["api.adsb.lol"], calls)
+                self.assertEqual(server._provider_quota_until, {}, "local capacity is not a provider quota")
+
+    @staticmethod
+    def invalid_with_notice():
+        # 200 body without a source time: rejected as 502 but keeps the restriction notice.
+        return lambda: _Response(json.dumps({"ac": [{"hex": "AAA001", "dbFlags": 1}]}).encode())
+
+    def test_tertiary_success_keeps_longest_primary_quota_hold(self):
+        # Graphify: primary 429/300, secondary 429/10, tertiary data -> Retry-After must be 300, not 10.
+        result, calls = self.hosts(quota("api.adsb.lol", "300"), quota("api.airplanes.live", "10"), self.ok_fi())
+        self.assertNotIsInstance(result, server.Bad)
+        self.assertEqual(result[3], "adsb.fi")
+        self.assertEqual(len(result), 5, result)
+        self.assertEqual(result[4], "300")
+        # Primary 429/300, secondary 502, tertiary data -> the primary hold is reported too.
+        server._provider_quota_until.clear()
+        result, calls = self.hosts(quota("api.adsb.lol", "300"), urllib.error.URLError("down"), self.ok_fi())
+        self.assertEqual(result[3], "adsb.fi")
+        self.assertEqual(result[4] if len(result) > 4 else None, "300", result)
+
+    def test_privacy_only_response_keeps_primary_quota_hold(self):
+        # Graphify + Qodex minor: primary 429/300, backups unusable but carrying notices ->
+        # the privacy-only 200 must still carry the primary Retry-After.
+        result, calls = self.hosts(quota("api.adsb.lol", "300"), self.invalid_with_notice(), self.invalid_with_notice())
+        self.assertNotIsInstance(result, server.Bad)
+        self.assertEqual(result[0], 200)
+        self.assertIn(b"AAA001", result[2])
+        self.assertEqual(result[4] if len(result) > 4 else None, "300", result)
+        # Primary 429/300, secondary 429/10 with notices, tertiary unusable -> longest hold (300).
+        server._provider_quota_until.clear()
+        result, calls = self.hosts(quota("api.adsb.lol", "300"), self.invalid_with_notice(), self.invalid_with_notice())
+        self.assertEqual(result[4] if len(result) > 4 else None, "300", result)
+
+    def test_zoom_17_six_digit_photo_tile_is_routed(self):
+        # Negative control: the old five-digit route pattern rejected y/x >= 100000 with 404.
+        seen = []
+
+        def upstream(req, timeout):
+            seen.append(req.full_url)
+            raise urllib.error.URLError("stub")
+        for path in ("/tiles/eox/17/100000/131071.jpg", "/tiles/eox/17/131071/5.jpg"):
+            with self.subTest(path=path):
+                seen.clear()
+                with patch.object(server, "_open_upstream", side_effect=upstream):
+                    try:
+                        server.tile_route(path)
+                    except server.Bad as exc:
+                        self.assertNotEqual(exc.status, 404, path)
+                self.assertTrue(seen, path + " never reached an upstream tier")
+        with self.assertRaises(server.Bad) as bad:
+            server.tile_route("/tiles/eox/17/131072/5.jpg")
+        self.assertEqual(bad.exception.status, 400)
+        with self.assertRaises(server.Bad) as bad:
+            server.tile_route("/tiles/eox/17/1234567/5.jpg")
+        self.assertEqual(bad.exception.status, 404)
 
 
 if __name__ == "__main__":

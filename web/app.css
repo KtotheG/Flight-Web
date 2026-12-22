@@ -355,7 +355,8 @@ body.portrait #weather-panel input { width: 0; flex: 1 1 0; }
 body.vv-narrow.portrait .topbtns { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.55fr) minmax(0, 1.5fr);
   gap: 2px; padding-left: calc(3px + var(--sal)); padding-right: calc(3px + var(--sar)); }
 body.vv-narrow.portrait .tb { min-width: 0; padding: 0; font-size: 12px; letter-spacing: -0.2px; }
-body.vv-narrow.portrait #bottom span { min-width: 0; padding: 0 3px; font-size: 11px; }
+body.vv-narrow.portrait #bottom { font-size: 11px; }
+body.vv-narrow.portrait #bottom span { min-width: 0; padding: 0 3px; font-size: inherit; }
 body.vv-narrow.portrait #weather-panel .btn.small, body.vv-narrow.portrait #weather-panel .btn { padding-left: 8px; padding-right: 8px; }
 
 /* v32: MSI/Linux font metrics render top-bar labels ~2px wider; keep a little slack. */
@@ -366,9 +367,12 @@ body.vv-narrow.portrait .tb { letter-spacing: -0.2px; }
 
 /* v35: iPhone portrait footer — every status fits without ellipsis. Items size to
    their content and share the row; compact wording is chosen in app.js. */
-body.portrait #bottom { justify-content: space-between; }
-body.portrait #bottom span { flex: 0 1 auto; min-width: 0; padding: 0 6px; text-overflow: clip; }
+body.portrait #bottom { justify-content: space-between; font-size: 12px; }
+/* v35 review: spans inherit the footer's fitted font size so fitFooterText can shrink
+   them; if text still overflows at the minimum size, show an ellipsis, never a mid-word clip. */
+body.portrait #bottom span { flex: 0 1 auto; min-width: 0; padding: 0 6px; font-size: inherit; text-overflow: ellipsis; }
 body.portrait #btm-range { margin-left: auto; }
 @media (max-width: 430px) and (orientation: portrait) {
-  body.portrait #bottom span { padding: 0 5px; font-size: 11px; }
+  body.portrait #bottom { font-size: 11px; }
+  body.portrait #bottom span { padding: 0 5px; }
 }

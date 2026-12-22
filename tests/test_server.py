@@ -134,6 +134,8 @@ class ServerTests(unittest.TestCase):
 
     def test_adsb_provider_quota_fails_over_then_surfaces_when_all_limited(self):
         for header, expected in (("60", "60"), ("Sun, 20 Dec 2026 07:27:00 GMT", "Sun, 20 Dec 2026 07:27:00 GMT"), ("unavailable", "60")):
+            # v35 review: each header case starts outside any earlier provider cooldown.
+            server._provider_quota_until.clear()
             source_headers = Message()
             source_headers["Retry-After"] = header
             calls = []

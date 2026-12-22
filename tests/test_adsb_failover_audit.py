@@ -21,6 +21,9 @@ def _query(dist):
 
 class AdsbFailoverAuditTests(TestCase):
     def setUp(self):
+        # v35 review: provider quota cooldowns are process-wide; isolate each test.
+        server._provider_quota_until.clear()
+        self.addCleanup(server._provider_quota_until.clear)
         clock = patch.object(server.time, "time", return_value=1797465601)
         clock.start()
         self.addCleanup(clock.stop)
