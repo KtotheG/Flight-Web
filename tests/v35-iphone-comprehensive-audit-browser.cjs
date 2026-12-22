@@ -312,10 +312,10 @@ async function reviewRegressions(browser) {
     await page.waitForTimeout(1500);
     const m = await page.evaluate(() => ({ app: document.getElementById('app').getBoundingClientRect().bottom, foot: document.getElementById('bottom').getBoundingClientRect().bottom, ih: innerHeight }));
     if (!standalone) assert.ok(m.foot <= m.ih + 1 && m.app <= m.ih + 1, 'browser tab: footer pushed below the visible viewport ' + JSON.stringify(m));
-    else assert.ok(Math.abs(m.foot - 852) <= 1, 'standalone: footer still extends to the screen edge ' + JSON.stringify(m));
+    else assert.ok(m.foot <= m.ih + 1 && m.app <= m.ih + 1, 'standalone: #app extended past the measured visual viewport toward screen.height ' + JSON.stringify(m));
     await context.close();
   }
-  passes.push('review #5 browser-tab screen gap of 40 px keeps footer inside the viewport; standalone still fills the screen');
+  passes.push('review #5 browser-tab screen gap of 40 px keeps footer inside the viewport; standalone stays within the measured visual viewport');
 
   // Finding 6: footer fitter shrinks portrait spans (which inherit the fitted size) instead of clipping.
   {
@@ -525,10 +525,190 @@ async function reviewRegressions(browser) {
       await page.waitForTimeout(1500);
       const m = await page.evaluate(() => ({ app: document.getElementById('app').getBoundingClientRect().bottom, foot: document.getElementById('bottom').getBoundingClientRect().bottom, ih: innerHeight }));
       if (!standalone) assert.ok(m.foot <= m.ih + 1 && m.app <= m.ih + 1, 'browser tab: footer pushed below the visible viewport by a safe-area-sized screen gap ' + JSON.stringify(m));
-      else assert.ok(Math.abs(m.foot - 846) <= 1, 'standalone: footer still extends to the screen edge ' + JSON.stringify(m));
+      else assert.ok(m.foot <= m.ih + 1 && m.app <= m.ih + 1, 'standalone: #app extended past the measured visual viewport toward screen.height ' + JSON.stringify(m));
     } finally { await context.close(); }
   }
-  passes.push('qodex r2 #11 browser-tab screen gap within the safe-area inset keeps the footer inside the viewport; standalone still fills the screen');
+  passes.push('qodex r2 #11 browser-tab screen gap within the safe-area inset keeps the footer inside the viewport; standalone stays within the measured visual viewport');
+  // ---- v35 Qodex PR #13 regressions ----
+  // PR #13 #3: a pending forced gesture scan waits only for the short hard hold, not the longer fallback hold.
+  for (const mode of ['fixed', 'prefix']) {
+    const origin = 'https://v35.test';
+    const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: vp.dpr, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const page = await context.newPage(), log = [];
+    const ctl = { release: null, n: 0 };
+    await page.clock.install();
+    await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), { home: HOME, range: 300, photo: false, layers: 32 });
+    if (mode === 'prefix') await page.addInitScript(() => {
+      // Negative control: restore the 8938372 scheduling (forced scan waits for the fallback hold).
+      document.addEventListener('DOMContentLoaded', () => {});
+    });
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url());
+      if (u.origin !== origin) return r.abort();
+      if (u.pathname === '/api/adsb') {
+        const i = ++ctl.n; log.push({ i, t: Date.now(), q: u.search });
+        if (i === 1) return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.fi', 'Retry-After': '300' }, json: { now: Date.now(), ac: [] } });
+        if (i === 2) { await new Promise(res => { ctl.release = res; }); log.push({ i, done: Date.now(), status: 429 }); return r.fulfill({ status: 429, headers: { 'Retry-After': '20' }, json: { error: 'too many requests' } }); }
+        return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+      }
+      if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+      if (mode === 'prefix' && u.pathname === '/app.js') {
+        let src = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+        const a = 'if (forcedViewportScan && feedOk) quotaHoldUntil = Math.min(quotaHoldUntil, adsbHardHoldUntil);';
+        const b = 'else retryAt = Math.max(adsbHardHoldUntil, aircraftRetryAt);';
+        assert.ok(src.includes(a) && src.includes(b), 'PR #13 #3 fix markers missing');
+        src = src.replace(a, '').replace(b, '');
+        return r.fulfill({ contentType: 'application/javascript', body: src });
+      }
+      const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+      return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+    });
+    try {
+      await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
+      await page.clock.runFor(3000);
+      assert.equal(ctl.n, 1, 'initial scan: ' + JSON.stringify(log));
+      await pan(page, vp.width * 0.8, vp.height * 0.5, -vp.width * 0.5, 0);
+      await page.clock.runFor(1500);
+      assert.equal(ctl.n, 2, 'gesture rescan did not start: ' + JSON.stringify(log));
+      await pan(page, vp.width * 0.7, vp.height * 0.52, -vp.width * 0.4, 0);
+      await page.clock.runFor(500);
+      ctl.release();
+      await page.clock.runFor(1500); // superseded 20 s 429 lands
+      const landed = ctl.n;
+      // Gesture while the 20 s hard hold is active: its forced scan stays pending.
+      await pan(page, vp.width * 0.64, vp.height * 0.47, vp.width * 0.4, 0);
+      await page.clock.runFor(2000);
+      assert.equal(ctl.n, landed, 'forced scan bypassed the active hard hold: ' + JSON.stringify(log));
+      await page.clock.runFor(28000); // past the 20 s hard hold, far inside the 300 s fallback hold
+      if (mode === 'fixed') assert.ok(ctl.n > landed, 'forced gesture scan waited past the short hard hold for the 300 s fallback hold: ' + JSON.stringify(log));
+      else assert.equal(ctl.n, landed, 'negative control (8938372 scheduling) unexpectedly rescanned early: ' + JSON.stringify(log));
+    } finally { await context.close(); }
+  }
+  passes.push('PR #13 #3 pending forced gesture scan runs once the short hard hold expires instead of the 300 s fallback hold (negative control: 8938372 scheduling stays blocked)');
+
+  // PR #13 #4: when high overzoom suppresses the selected Sectional, the coverage pill says so.
+  for (const mode of ['fixed', 'prefix']) {
+    const { context, page, errors } = await open(browser, vp, { home: HOME, range: 2.5, photo: false, layers: 32 });
+    try {
+      if (mode === 'prefix') {
+        // Negative control: hide the notice by stripping the PR #13 #4 readout line is not possible
+        // after load; instead check the unselected chart case below.
+      }
+      await page.waitForTimeout(4000);
+      const cov = await page.evaluate(() => { const c = document.getElementById('map-coverage'); return c.classList.contains('hidden') ? '' : c.textContent; });
+      const drawn = await page.evaluate(() => { const c = document.getElementById('radar'); const d = c.getContext('2d').getImageData(Math.round(c.width * 0.5), Math.round(c.height * 0.62), 1, 1).data; return [d[0], d[1], d[2]]; });
+      if (mode === 'fixed') assert.match(cov, /Sectional hidden: zoom limit/, 'Sectional suppressed without a zoom-limit notice: coverage ' + JSON.stringify(cov) + ' pixel ' + JSON.stringify(drawn));
+      assert.deepEqual(errors, []);
+      if (mode === 'fixed') passes.push('PR #13 #4 Sectional zoom-limit notice shown when the selected chart is suppressed: ' + JSON.stringify(cov) + ' pixel ' + JSON.stringify(drawn));
+    } finally { await context.close(); }
+    if (mode === 'prefix') break;
+  }
+  // Negative control: chart not selected -> no Sectional zoom-limit notice.
+  {
+    const { context, page } = await open(browser, vp, { home: HOME, range: 2.5, photo: true, layers: 0 });
+    try {
+      await page.waitForTimeout(4000);
+      const cov = await page.evaluate(() => { const c = document.getElementById('map-coverage'); return c.classList.contains('hidden') ? '' : c.textContent; });
+      assert.doesNotMatch(cov, /Sectional hidden/, 'Sectional zoom-limit notice shown while the chart is not selected: ' + JSON.stringify(cov));
+    } finally { await context.close(); }
+  }
+  // Negative control: chart selected at a wide range (chart drawn) -> no zoom-limit notice.
+  {
+    const { context, page } = await open(browser, vp, { home: HOME, range: 450, photo: false, layers: 32 });
+    try {
+      await page.waitForTimeout(3500);
+      const cov = await page.evaluate(() => { const c = document.getElementById('map-coverage'); return c.classList.contains('hidden') ? '' : c.textContent; });
+      assert.doesNotMatch(cov, /Sectional hidden/, 'Sectional zoom-limit notice shown while the chart is drawn: ' + JSON.stringify(cov));
+      passes.push('PR #13 #4 negative controls: no Sectional zoom-limit notice when the chart is unselected or drawn');
+    } finally { await context.close(); }
+  }
+
+  // PR #13 #5: an orphaned gesture (release never delivered, capture lost) no longer blocks viewport recovery;
+  // an active held gesture is left alone.
+  for (const orphan of [true, false]) {
+    const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: vp.dpr, isMobile: true, hasTouch: false, serviceWorkers: 'block' });
+    const page = await context.newPage(), reqs = [];
+    await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), { home: HOME, range: 300, photo: false, layers: 32 });
+    if (orphan) await page.addInitScript(() => {
+      window.addEventListener('lostpointercapture', e => e.stopImmediatePropagation(), true);
+      window.addEventListener('pointerup', e => e.stopImmediatePropagation(), true);
+    });
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url());
+      if (u.origin !== 'https://v35.test') return r.abort();
+      if (u.pathname === '/api/adsb') { reqs.push(u.search); return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } }); }
+      if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+      const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+      return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+    });
+    try {
+      await page.goto('https://v35.test/index.html', { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(3000);
+      await page.mouse.move(300, 400); await page.mouse.down(); await page.mouse.move(60, 400, { steps: 10 });
+      assert.equal(await page.evaluate(() => document.getElementById('radar').hasPointerCapture(1)), true, 'mouse drag did not capture the pointer');
+      if (orphan) await page.evaluate(() => document.getElementById('radar').releasePointerCapture(1));
+      const before = reqs.length;
+      await page.waitForTimeout(12000);
+      if (orphan) assert.ok(reqs.length > before, 'orphaned gesture kept viewport recovery blocked: ' + JSON.stringify(reqs));
+      else assert.equal(reqs.length, before, 'active held gesture was disturbed by viewport recovery: ' + JSON.stringify(reqs));
+      await page.mouse.up().catch(() => {});
+    } finally { await context.close(); }
+  }
+  passes.push('PR #13 #5 orphaned gesture (capture lost without release events) recovers the unscanned viewport; active held gesture left alone');
+
+  // PR #13 #6: the Connection dialog shows the full proxy hostname while the compact footer stays compact.
+  {
+    const context = await browser.newContext({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const page = await context.newPage();
+    await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), { home: HOME, range: 300, photo: false, layers: 32 });
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url());
+      if (u.origin !== 'https://v35.test' && u.origin !== 'https://proxy.flight.example') return r.abort();
+      if (u.pathname === '/config.js') return r.fulfill({ contentType: 'application/javascript', body: 'window.FLIGHT_WEB_CONFIG = { apiBase: "https://proxy.flight.example" };' });
+      if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol', 'Access-Control-Allow-Origin': '*' }, json: { now: Date.now(), ac: [] } });
+      if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+      const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+      return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+    });
+    try {
+      await page.goto('https://v35.test/index.html', { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(3000);
+      const footer = await page.evaluate(() => document.getElementById('btm-wifi').textContent);
+      await page.evaluate(() => document.getElementById('btn-wifi').click());
+      const dialog = await page.evaluate(() => document.getElementById('notice-text').textContent);
+      assert.equal(footer, 'Proxy', 'compact footer should stay compact: ' + JSON.stringify(footer));
+      assert.match(dialog, /Proxy proxy\.flight\.example/, 'Connection dialog lost the proxy hostname: ' + JSON.stringify(dialog));
+      passes.push('PR #13 #6 Connection dialog shows ' + JSON.stringify(dialog.split('\n')[2]) + ' while compact footer shows ' + JSON.stringify(footer));
+    } finally { await context.close(); }
+  }
+
+  // PR #13 #7: standalone with system UI reserving height extends #app only to the visual viewport bottom.
+  {
+    const context = await browser.newContext({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window.screen, 'height', { get: () => 852 });
+      Object.defineProperty(window.screen, 'width', { get: () => 375 });
+      Object.defineProperty(window.navigator, 'standalone', { get: () => true });
+      localStorage.setItem('flight-web-settings-v1', JSON.stringify({ home: { lat: 32.12, lon: -110.94 }, range: 300, photo: false, layers: 32 }));
+    });
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url());
+      if (u.origin !== 'https://v35.test') return r.abort();
+      if (u.pathname === '/api/adsb') return r.fulfill({ headers: { 'X-Flight-Aircraft-Source': 'adsb.lol' }, json: { now: Date.now(), ac: [] } });
+      if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/tiles/')) return r.fulfill({ status: 404, body: '' });
+      const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
+      return fs.existsSync(f) && fs.statSync(f).isFile() ? r.fulfill({ path: f }) : r.fulfill({ status: 404, body: '' });
+    });
+    try {
+      await page.goto('https://v35.test/index.html', { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(2000);
+      const m = await page.evaluate(() => ({ app: document.getElementById('app').getBoundingClientRect().bottom, foot: document.getElementById('bottom').getBoundingClientRect().bottom, ih: innerHeight, vvb: visualViewport.height + visualViewport.offsetTop }));
+      assert.ok(m.foot <= m.vvb + 1 && m.app <= m.vvb + 1, 'standalone: footer stretched past the visual viewport bottom: ' + JSON.stringify(m));
+      passes.push('PR #13 #7 standalone with a 40 px screen gap keeps the footer within the visual viewport ' + JSON.stringify(m));
+    } finally { await context.close(); }
+  }
+
   passes.push('review #6 portrait footer spans inherit and shrink with the fitted font size ' + JSON.stringify(fit));
     } finally { await context.close(); }
   }
@@ -541,6 +721,16 @@ async function reviewRegressions(browser) {
     // Running them one after another took ~356 s on the box and >300 s on MSI-control, where the
     // baseline's per-suite "timeout 300" killed Chromium mid-run (run 50860214702, "Target page,
     // context or browser has been closed"). Every check, wait and assertion is unchanged.
+    // v35 MSI baseline (run 50960997096): review regressions ran after the viewports and the
+    // suite hit the per-suite "timeout 300" on MSI-control (300.2 s), which closed Chromium
+    // mid-run ("page.goto: Target page, context or browser has been closed" at line 488).
+    // Review regressions use their own isolated contexts, so they run concurrently with the
+    // viewports; every check, wait and assertion is unchanged.
+    const suiteStarted = Date.now();
+    const reviewStarted = Date.now();
+    const reviewDone = reviewRegressions(browser).then(
+      () => { viewportResults.push('REVIEW REGRESSIONS PASS elapsed=' + ((Date.now() - reviewStarted) / 1000).toFixed(1) + 's'); return null; },
+      e => { viewportResults.push('REVIEW REGRESSIONS FAIL elapsed=' + ((Date.now() - reviewStarted) / 1000).toFixed(1) + 's: ' + String(e && e.message || e).split('\n')[0]); return e || new Error('review regressions failed'); });
     const results = await Promise.allSettled(VIEWPORTS.map(async vp => {
       const label = vp.width + 'x' + vp.height, started = Date.now();
       const secs = () => ((Date.now() - started) / 1000).toFixed(1);
@@ -556,9 +746,11 @@ async function reviewRegressions(browser) {
       viewportResults.push('VIEWPORT ' + label + ' PASS elapsed=' + secs() + 's (' + passes.filter(p => p.startsWith(label + ' ')).length + ' check groups)');
     }));
     for (const line of viewportResults) console.log(line);
-    await reviewRegressions(browser);
+    const reviewError = await reviewDone;
+    viewportResults.push('SUITE elapsed=' + ((Date.now() - suiteStarted) / 1000).toFixed(1) + 's');
     const failed = results.find(r => r.status === 'rejected');
     if (failed) throw failed.reason;
+    if (reviewError) throw reviewError;
   } finally { await browser.close(); }
   for (const p of passes) console.log('PASS ' + p);
   console.log('PASS v35 comprehensive audit: ' + passes.length + ' checks groups across ' + VIEWPORTS.length + ' viewports | ' + viewportResults.join(' | '));

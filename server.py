@@ -621,6 +621,26 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                 _remaining(TIMEOUT)
             completed_body = True
     except urllib.error.HTTPError as e:
+        quota_body = None
+        if e.code == 429 and honor_quota and group == "aircraft":
+            # v35 Qodex PR #13: read the 429 body before closing it, within the same
+            # size and deadline limits as a normal body.
+            try:
+                parts429, count429 = [], 0
+                while True:
+                    _remaining(TIMEOUT)
+                    chunk = e.read(min(64 * KiB, max_bytes + 1 - count429))
+                    _remaining(TIMEOUT)
+                    if not chunk:
+                        break
+                    parts429.append(chunk)
+                    count429 += len(chunk)
+                    if count429 > max_bytes:
+                        parts429 = []
+                        break
+                quota_body = b"".join(parts429)
+            except Exception:
+                quota_body = None
         e.close()
         if e.code == 429 and honor_quota:
             retry = (e.headers.get("Retry-After", "") if e.headers else "").strip()
@@ -628,7 +648,15 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                 retry = "60"
             if honor_quota:
                 _note_provider_quota(url, retry)
-            raise Bad("too many requests", 429, "aircraft provider quota", retry) from None
+            quota = Bad("too many requests", 429, "aircraft provider quota", retry)
+            if quota_body:
+                # v35 Qodex PR #13: attach only validated restriction notices so
+                # api_adsb keeps them across backup failover.
+                try:
+                    quota.privacy_notices = _privacy_notices(quota_body)
+                except Exception:
+                    pass
+            raise quota from None
         if e.code == 204 and group != "aircraft":
             result = (204, "application/json", b"")
         elif e.code == 204:
@@ -681,7 +709,9 @@ def _retry_after_seconds(value):
     try:
         from email.utils import parsedate_to_datetime
         moment = parsedate_to_datetime(text)
-        return max(0, int(moment.timestamp() - time.time()))
+        # v35 Qodex PR #13: keep fractional seconds; truncating let the relay contact a
+        # quota-limited provider up to ~1 s before its HTTP-date deadline.
+        return max(0.0, moment.timestamp() - time.time())
     except Exception:
         return None
 

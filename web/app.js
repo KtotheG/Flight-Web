@@ -575,6 +575,8 @@ function updateCoverageReadout() {
     parts.push(photoViewport.loading ? 'Satellite coverage incomplete (loading)' : 'Satellite coverage incomplete (unavailable)');
   } else if (satelliteBase && photoViewport && photoViewport.lower > 0) parts.push('Satellite: lower detail');
   else if (satelliteBase && photoViewport && photoViewport.detailLimited) parts.push('Satellite detail limit');
+  /* v35 Qodex PR #13: say so whenever the selected Sectional is suppressed at high overzoom. */
+  if ((S.layers & 32) && sectionalFade <= 0.01) parts.push('Sectional hidden: zoom limit (satellite shown)');
   var traffic = trafficCoverageNotice();
   if (traffic) parts.push(traffic);
   var label = $('map-coverage');
@@ -960,7 +962,12 @@ function poll(ticket) {
       the relay itself fails over between providers. Failure backoff still applies.
       v35 review: an HTTP 429 rejection (possibly from a superseded request, which
       leaves feedOk/aircraftRetryAt unchanged) is a hard hold a gesture cannot bypass. */
-  if (forcedViewportScan && feedOk && now >= aircraftRetryAt && now >= adsbHardHoldUntil) { retryAt = 0; forcedViewportScan = false; }
+  /* v35 Qodex PR #13: an eligible forced gesture scan waits only for the hard hold
+     and failure backoff, never the longer fallback hold, and stays pending until it starts. */
+  if (forcedViewportScan && feedOk && now >= aircraftRetryAt) {
+    if (now >= adsbHardHoldUntil) { retryAt = 0; forcedViewportScan = false; }
+    else retryAt = Math.max(adsbHardHoldUntil, aircraftRetryAt);
+  }
   if (now < retryAt) {
     releasePendingMapWeather();
     schedule(retryAt - now);
@@ -1023,7 +1030,12 @@ function poll(ticket) {
 function schedule(ms) {
   var ticket = ++pollGeneration;
   clearTimeout(pollTimer);
-  if (!panWeatherPending) ms = Math.max(ms, adsbRetryUntil - Date.now());
+  if (!panWeatherPending) {
+    var quotaHoldUntil = adsbRetryUntil;
+    /* v35 Qodex PR #13: a pending eligible forced scan is not postponed to the fallback hold. */
+    if (forcedViewportScan && feedOk) quotaHoldUntil = Math.min(quotaHoldUntil, adsbHardHoldUntil);
+    ms = Math.max(ms, quotaHoldUntil - Date.now());
+  }
   // Browsers clamp oversized timer values to a short delay. Keep long provider
   // holds intact by waking at a bounded interval and rechecking in poll().
   pollTimer = setTimeout(function () { pollTimer = null; poll(ticket); }, Math.min(ms, 86400000));
@@ -1986,6 +1998,7 @@ function updateDynamicText() {
    failed request whose retry was cancelled), schedule a rescan centred on the view. */
 var lastCoverageRecoveryAt = 0;
 function recoverUnscannedViewport() {
+  clearOrphanedMapGesture();
   if (replay || document.visibilityState === 'hidden' || mapGestureInProgress()) return;
   if (!trafficCoverageNotice() || viewportAircraftRequest) return;
   var now = Date.now();
@@ -2832,7 +2845,10 @@ $('btn-wifi').addEventListener('click', function () {
   else if (Date.now() - lastUpdate + lastSourceLagMs > 60000) aircraftStatus = 'stale';
   else if (provider === 'adsb.lol' || provider === 'airplanes.live' || provider === 'adsb.fi') aircraftStatus = provider + ' via proxy';
   else aircraftStatus = 'responding (provider unverified)';
-  $('notice-text').textContent = 'Connection\n\n' + $('btm-wifi').textContent + '\nAircraft feed: ' + aircraftStatus +
+  /* v35 Qodex PR #13: full status (proxy hostname) even when the compact footer shortens it. */
+  var dialogApi = typeof API === 'string' ? API : '';
+  var dialogStatus = navigator.onLine === false ? 'Offline' : !feedOk && typeof feedFails !== 'undefined' && feedFails ? 'Live feed retrying...' : (dialogApi ? 'Proxy ' + dialogApi.replace(/^https?:\/\//, '') : 'Online');
+  $('notice-text').textContent = 'Connection\n\n' + dialogStatus + '\nAircraft feed: ' + aircraftStatus +
     '\n\nOn the 7B this button opens Wi-Fi setup. On iPhone and iPad, Wi-Fi is managed in iOS Settings.';
   show($('notice'), true);
 });
@@ -2973,6 +2989,18 @@ canvas.addEventListener('click', function (e) {
   e.preventDefault();
   e.stopImmediatePropagation();
 }, true);
+/* v35 Qodex PR #13: a gesture whose release was never delivered keeps downAt.panning
+   set and blocks viewport recovery. If the canvas captured that pointer and no longer
+   holds it, the contact has ended: finish the orphaned gesture. A captured pointer that
+   is still held (active gesture) is left alone, as is a gesture without capture. */
+function clearOrphanedMapGesture() {
+  if (!downAt || !downAt.captured || typeof canvas.hasPointerCapture !== 'function') return;
+  try {
+    if (canvas.hasPointerCapture(downAt.id)) return;
+    if (pinch && canvas.hasPointerCapture(pinch.id)) return;
+  } catch (e) { return; }
+  finishMapGesture();
+}
 function mapGestureInProgress() {
   return !!((downAt && downAt.panning) || (pinch && pinch.changed));
 }
@@ -3028,7 +3056,7 @@ canvas.addEventListener('pointerdown', function (e) {
                cx: e.clientX, cy: e.clientY, px: e.clientX, py: e.clientY, moved: false, panning: false };
     if (e.pointerType === 'touch') armMapHold(downAt);
   }
-  if (canvas.setPointerCapture) { try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* synthetic or released pointer */ } }
+  if (canvas.setPointerCapture) { try { canvas.setPointerCapture(e.pointerId); if (downAt && downAt.id === e.pointerId && canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) downAt.captured = true; } catch (err) { /* synthetic or released pointer */ } }
 });
 function movePinch(e) {
   if (pinch.firstUp || pinch.secondUp) return;
@@ -3641,7 +3669,10 @@ setInterval(updateChrome, 2000);
       /* In a browser tab the missing height is the browser toolbar, which is drawn
          there; only extend when the page owns the whole screen, or when the gap is
          no larger than the bottom safe-area inset (home indicator area). */
-      if (standalone) return gap;
+      /* v35 Qodex PR #13: standalone is not proof the whole screen is visible (system UI
+         can reserve height). Never extend #app to screen.height; the measured visual
+         viewport bottom above is the only extension target. */
+      return 0;
       /* v35 Qodex round 2: only a confirmed standalone/fullscreen display extends #app
          to the screen height. In a regular browser tab always use the measured visible
          viewport, so the footer is never pushed below the page. */
