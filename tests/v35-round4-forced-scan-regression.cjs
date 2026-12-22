@@ -66,7 +66,8 @@ function loadApp(extraGlobals) {
   assert.ok(boot >= 0, 'boot marker missing in web/app.js');
   const harness = [
     'window.__t = {',
-    '  poll, schedule, recoverUnscannedViewport, layout, startFollow, ingest,',
+    '  poll, schedule, recoverUnscannedViewport, layout, startFollow, ingest, returnHome, finishMapGesture,',
+    '  setGesture(d, p) { downAt = d; pinch = p; },',
     '  hudObstacleSignature, observeHudObstacles,',
     "  get controlsOpen() { return document.body.classList.contains('controls-open'); },",
     "  setControlsOpen(v) { document.body.classList.toggle('controls-open', v); },",
@@ -200,6 +201,57 @@ function loadApp(extraGlobals) {
   const h = loadApp({ MutationObserver: class { observe() {} disconnect() {} }, ResizeObserver: class { constructor(cb) { this.cb = cb; } observe(el) { observed.push(el); } disconnect() {} } });
   h.t.observeHudObstacles();
   assert.ok(observed.includes(h.el('sheet')), 'controls sheet #sheet is not observed by the HUD ResizeObserver');
+}
+
+
+// --- Round-6 check 9 (Qodex PR #18 finding 2): returning Home clears a pending forced gesture scan
+{
+  const h = loadApp();
+  h.t.setViewportOutOfCoverage();
+  h.t.retryUntil = h.now() + 300000;   // successful-response fallback hold
+  h.t.hardHoldUntil = 0;
+  h.t.aircraftRetryAt = 0;
+  h.t.forced = true;                   // gesture scan still pending
+  h.t.returnHome();
+  assert.equal(h.t.forced, false, 'returnHome left forcedViewportScan set from the replaced pending gesture scan');
+  h.advance(200);
+  h.t.poll();
+  assert.equal(h.network.filter(n => n.url.startsWith('/api/adsb')).length, 0,
+    'Home query bypassed the successful-response hold through a carried-over forcedViewportScan');
+}
+
+// --- Round-6 check 10 (Qodex PR #18 finding 3): a changed Follow pinch does not force a viewport scan
+{
+  const h = loadApp();
+  h.t.ingest([{ hex: 'abc123', flight: 'N1', lat: 32.01, lon: -111, seen_pos: 1, dbFlags: 0 }], 'adsb.lol', h.now());
+  h.t.setViewportOutOfCoverage();
+  h.t.startFollow('abc123');
+  h.t.retryUntil = h.now() + 300000;   // successful-response fallback hold
+  h.t.hardHoldUntil = 0;
+  h.t.aircraftRetryAt = 0;
+  h.t.forced = false;
+  h.t.setGesture({ panning: false, moved: true }, { changed: true, initialRange: 40 });
+  h.t.finishMapGesture();
+  assert.equal(h.t.forced, false, 'changed Follow pinch set forcedViewportScan');
+  h.advance(200);
+  h.t.poll();
+  assert.equal(h.network.filter(n => n.url.startsWith('/api/adsb')).length, 0,
+    'Follow pinch poll bypassed the successful-response hold');
+
+  // Preserved: a changed Free Map pinch (no Follow target) still forces the viewport scan.
+  const f = loadApp();
+  f.t.setViewportOutOfCoverage();
+  f.t.forced = false;
+  f.t.setGesture({ panning: false, moved: true }, { changed: true, initialRange: 40 });
+  f.t.finishMapGesture();
+  assert.equal(f.t.forced, true, 'changed Free Map pinch no longer forces the viewport scan');
+  // Preserved: a Free Map pan still forces the viewport scan.
+  const g = loadApp();
+  g.t.setViewportOutOfCoverage();
+  g.t.forced = false;
+  g.t.setGesture({ panning: true, moved: true }, null);
+  g.t.finishMapGesture();
+  assert.equal(g.t.forced, true, 'Free Map pan no longer forces the viewport scan');
 }
 
 // --- Round-5 checks 7-8 (Qodex PR #17 findings 4-5): worker deploy recipe and warning dedupe limit

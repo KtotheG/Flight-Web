@@ -366,11 +366,13 @@ class V35ReviewRegressionTests(ThreeLegRelay, unittest.TestCase):
         # A backup quota hold on a privacy-only 200 is still reported (backup leg limited).
         server._provider_quota_until.clear()
 
-        # Secondary invalid-with-notice, tertiary quota 429/45 -> the backup hold is reported.
+        # Secondary invalid-with-notice, tertiary quota 429/45 -> labelled airplanes.live, which
+        # was not quota rejected: v35 Qodex PR #18 drops the mismatched adsb.fi hold.
         result, calls = self.hosts(quota("api.adsb.lol", "300"), self.invalid_with_notice(), quota("opendata.adsb.fi", "45"))
         self.assertEqual(result[0], 200)
         self.assertIn(b"AAA001", result[2])
-        self.assertEqual(result[4] if len(result) > 4 else None, "45", result)
+        self.assertEqual(result[3], "airplanes.live", result)
+        self.assertEqual(result[4] if len(result) > 4 else None, None, result)
 
     def test_backup_capacity_rejection_still_delivers_primary_notices(self):
         # Qodex round 2: a local capacity 429 on a backup leg must not drop restriction

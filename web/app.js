@@ -2434,6 +2434,9 @@ function stopFollow(deferPoll) {
 }
 function returnHome() {
   endMapGestureForModeChange();
+  /* v35 Qodex PR #18: returning Home replaces a pending gesture scan; do not carry
+     its successful-response hold bypass into the Home query. */
+  forcedViewportScan = false;
   centerMap(home(), false);
 }
 function centerMap(point, temporary) {
@@ -3216,7 +3219,8 @@ function finishMapGesture() {
   if (resized) updateChrome();
   if (resized || (gesture.panning && freeMap && !followHex)) {
     panWeatherPending = true;
-    forcedViewportScan = true;
+    /* v35 Qodex PR #18: a changed Follow pinch keeps the successful-response hold. */
+    forcedViewportScan = freeMap && !followHex;
     if (document.visibilityState === 'hidden') gestureRefreshOnResume = true;
     else schedule(200); /* pan/zoom settled: rescan ADS-B centred on the new view (radius covers the viewport, <= 250 NM) */
   }

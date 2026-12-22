@@ -919,6 +919,11 @@ def api_adsb(p):
                     if (source == "airplanes.live" and getattr(e, "provider", None) != "airplanes.live"
                             and getattr(backup_error, "status", None) == 429):
                         hold = backup_error.retry_after or "60"
+                    # v35 Qodex PR #18: a notice-only 200 labelled airplanes.live (airplanes.live
+                    # returned notices with a 502) must not carry a bare adsb.fi 429 cooldown;
+                    # attach Retry-After only when airplanes.live itself returned the quota rejection.
+                    if source == "airplanes.live" and getattr(backup_error, "status", None) != 429:
+                        return (200, "application/json", body, source)
                     return (200, "application/json", body, source, hold)
                 if e.status == 502:
                     # Neither leg has a usable scan, but a leg carried

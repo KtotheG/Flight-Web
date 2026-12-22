@@ -8,11 +8,12 @@ import json
 import unittest
 from email.utils import formatdate
 from unittest.mock import patch
+import urllib.error
 from urllib.error import HTTPError
 
 import server
 from test_v29_relay_regression import _Response, STAMP
-from test_v31_hold_regression import ThreeLegRelay
+from test_v31_hold_regression import ThreeLegRelay, quota, untimed
 
 
 def quota_with_body(host, retry, body):
@@ -224,6 +225,54 @@ class QodexRound5CooldownNoticeCopyTests(unittest.TestCase):
                          "mutating returned cooldown notices mutated the stored notices")
         self.assertTrue(again.overflow, "overflow flag lost or mutated through a returned copy")
         self.assertIsNot(again, first)
+
+
+
+
+
+class QodexRound6NoticeCooldownSourceTests(ThreeLegRelay, unittest.TestCase):
+    """Qodex PR #18 finding 1: a privacy-only 200 labelled airplanes.live carries Retry-After
+    only when airplanes.live itself returned the quota rejection."""
+
+    def setUp(self):
+        super().setUp()
+        server._provider_quota_notices.clear()
+        self.addCleanup(server._provider_quota_notices.clear)
+
+    @staticmethod
+    def _invalid_with_notice():
+        # 200 body without a source time: rejected as 502 but keeps the restriction notice.
+        return lambda: _Response(json.dumps({"ac": [{"hex": "AAA001", "dbFlags": 1}]}).encode())
+
+    def test_airplanes_live_notice_502_with_bare_adsbfi_429_has_no_retry_after(self):
+        for primary in (untimed({"hex": "BBB002", "dbFlags": 8}), quota("api.adsb.lol", "300")):
+            with self.subTest(primary=primary):
+                server._provider_quota_until.clear()
+                server._provider_quota_notices.clear()
+                result, _ = self.relay(primary, self._invalid_with_notice(), quota("opendata.adsb.fi", "44"))
+                self.assertNotIsInstance(result, server.Bad, result)
+                self.assertEqual((result[0], result[3]), (200, "airplanes.live"), result)
+                self.assertIn(b"AAA001", result[2])
+                self.assertEqual(len(result), 4,
+                                 "notice-only response labelled airplanes.live carried the adsb.fi cooldown: %r" % (result,))
+
+    def test_airplanes_live_quota_rejection_keeps_its_own_retry_after(self):
+        # airplanes.live itself returned 429 with notices, adsb.fi fails with 502: hold stays.
+        notice_quota = HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"},
+                                 io.BytesIO(json.dumps({"ac": [{"hex": "AAA001", "dbFlags": 1}]}).encode()))
+        result, _ = self.relay(urllib.error.URLError("down"), notice_quota, urllib.error.URLError("down"))
+        self.assertNotIsInstance(result, server.Bad, result)
+        self.assertEqual((result[0], result[3]), (200, "airplanes.live"), result)
+        self.assertEqual(result[4] if len(result) > 4 else None, "31", result)
+        # Both backups quota limited, labelled airplanes.live: airplanes.live's own hold stays.
+        server._provider_quota_until.clear()
+        server._provider_quota_notices.clear()
+        result, _ = self.relay(urllib.error.URLError("down"),
+                               HTTPError("https://api.airplanes.live/", 429, "quota", {"Retry-After": "31"},
+                                         io.BytesIO(json.dumps({"ac": [{"hex": "AAA001", "dbFlags": 1}]}).encode())),
+                               quota("opendata.adsb.fi", "90"))
+        self.assertEqual((result[0], result[3]), (200, "airplanes.live"), result)
+        self.assertEqual(result[4] if len(result) > 4 else None, "31", result)
 
 
 if __name__ == "__main__":
