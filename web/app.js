@@ -2000,7 +2000,17 @@ function hudObstacleSignature() {
       var r = el.getBoundingClientRect();
       parts.push(hidden ? 'h' : [Math.round(r.left * 2), Math.round(r.top * 2), Math.round(r.width * 2), Math.round(r.height * 2)].join(','));
     }
-    parts.push(document.body && document.body.classList ? String(document.body.classList.contains('controls-open')) : '');
+    var controlsOpen = !!(document.body && document.body.classList && document.body.classList.contains('controls-open'));
+    parts.push(String(controlsOpen));
+    /* v35 Qodex PR #17: label placement also avoids the open portrait controls sheet,
+       so its bounds belong in the signature even when no tracked control moves. */
+    if (controlsOpen && portrait) {
+      var sheet = document.getElementById('sheet');
+      if (sheet && sheet.getBoundingClientRect) {
+        var sr = sheet.getBoundingClientRect();
+        parts.push(['sheet', Math.round(sr.left * 2), Math.round(sr.top * 2), Math.round(sr.width * 2), Math.round(sr.height * 2)].join(','));
+      }
+    }
   } catch (e) { return null; }
   return parts.join('|');
 }
@@ -2046,6 +2056,8 @@ function observeHudObstacles() {
       var e2 = document.getElementById(HUD_OBSTACLE_IDS[j]);
       if (e2) ro.observe(e2);
     }
+    var sheetEl = document.getElementById('sheet'); /* v35 Qodex PR #17 */
+    if (sheetEl) ro.observe(sheetEl);
   }
 }
 observeHudObstacles();
@@ -2388,6 +2400,9 @@ function startFollow(hex) {
   selected = hex;
   if (followHex !== hex) { followTrail = a.trail.slice(-TRAIL_POINTS); }
   panWeatherPending = false;
+  /* v35 Qodex PR #17: follow mode supersedes a pending forced gesture scan; do not
+     carry its quota-hold bypass into the follow query. */
+  forcedViewportScan = false;
   followHex = hex;
   freeMap = false;
   followLocked = false; acquireStart = Date.now(); acquireFrom = { lat: view.lat, lon: view.lon };

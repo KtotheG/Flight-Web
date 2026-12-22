@@ -21,12 +21,12 @@ const auditSrc = fs.readFileSync(auditPath, 'utf8');
   assert.ok(ma && mb, 'negative-control marker declarations missing from browser audit');
   assert.ok(appSrc.includes(ma[1]), 'browser audit marker a missing from web/app.js: ' + ma[1]);
   assert.ok(appSrc.includes(mb[1]), 'browser audit marker b missing from web/app.js: ' + mb[1]);
-  const mutated = appSrc.replace(ma[1], '').replace(mb[1], 'var retryAt = Math.max(adsbRetryUntil, aircraftRetryAt);');
+  const mutated = appSrc.replace(ma[1], 'if (forcedViewportScan && feedOk) quotaHoldUntil = Math.min(quotaHoldUntil, adsbHardHoldUntil);').replace(mb[1], 'var retryAt = Math.max(adsbRetryUntil, aircraftRetryAt);\n  if (forcedViewportScan && feedOk && now >= aircraftRetryAt && now >= adsbHardHoldUntil) { retryAt = 0; forcedViewportScan = false; }');
   assert.doesNotThrow(() => new vm.Script(mutated), 'mutated negative-control app.js failed syntax parse');
 }
 
 // Helper to instantiate app.js before boot with controllable clock and timers
-function loadApp() {
+function loadApp(extraGlobals) {
   let now = Date.UTC(2026, 11, 22, 16, 0, 0);
   const elements = new Map(), schedules = [], network = [];
   let nextTimer = 1;
@@ -37,6 +37,7 @@ function loadApp() {
     const el = {
       textContent: '', innerHTML: '', events, offsetHeight: 20, offsetTop: 0,
       style: { setProperty() {} },
+      rect: { left: 0, top: 0, width: 10, height: 10 }, getBoundingClientRect() { return this.rect; }, parentElement: null,
       addEventListener(k, f) { events.set(k, f); },
       classList: {
         toggle(k, on) { if (on) classes.add(k); else classes.delete(k); },
@@ -46,6 +47,7 @@ function loadApp() {
       setAttribute() {}, getAttribute() { return 0; }, appendChild() {}, focus() {}, blur() {}, setPointerCapture() {}
     };
     elements.set(id, el);
+    el.id = id;
     return el;
   }
   const doc = {
@@ -64,7 +66,10 @@ function loadApp() {
   assert.ok(boot >= 0, 'boot marker missing in web/app.js');
   const harness = [
     'window.__t = {',
-    '  poll, schedule, recoverUnscannedViewport, layout,',
+    '  poll, schedule, recoverUnscannedViewport, layout, startFollow, ingest,',
+    '  hudObstacleSignature, observeHudObstacles,',
+    "  get controlsOpen() { return document.body.classList.contains('controls-open'); },",
+    "  setControlsOpen(v) { document.body.classList.toggle('controls-open', v); },",
     '  get forced() { return forcedViewportScan; },',
     '  set forced(v) { forcedViewportScan = v; },',
     '  get pollTimer() { return pollTimer; },',
@@ -90,11 +95,12 @@ function loadApp() {
     localStorage: { getItem: () => null, setItem() {} },
     setTimeout(fn, ms) { const id = nextTimer++; schedules.push({ id, ms, fn }); return id; },
     clearTimeout() {}, setInterval() {},
-    fetch(url) { return new Promise(resolve => network.push({ url, resolve })); }
+    fetch(url) { return new Promise(resolve => network.push({ url, resolve })); },
+    ...(extraGlobals || {})
   });
   win.__t.layout();
   return {
-    t: win.__t, schedules, network,
+    t: win.__t, schedules, network, el: node,
     now: () => now,
     advance: ms => { now += ms; }
   };
@@ -150,4 +156,77 @@ function loadApp() {
   assert.equal(h2.schedules.length, 0, 'recoverUnscannedViewport bypassed an active hard hold');
 }
 
-console.log('PASS v35 round-4 forced-scan poll, recovery, and browser-audit negative-control markers');
+
+// --- Round-5 check 4 (Qodex PR #17 finding 2): startFollow supersedes a pending forced viewport scan
+{
+  const h = loadApp();
+  h.t.ingest([{ hex: 'abc123', flight: 'N1', lat: 32.01, lon: -111, seen_pos: 1, dbFlags: 0 }], 'adsb.lol', h.now());
+  h.t.setViewportOutOfCoverage();
+  h.t.retryUntil = h.now() + 300000;   // successful-response fallback hold
+  h.t.hardHoldUntil = 0;
+  h.t.aircraftRetryAt = h.now() + 4000; // failure backoff
+  h.t.panWeatherPending = false;
+  h.t.forced = true;                   // gesture scan still pending during failure backoff
+  h.t.startFollow('abc123');
+  assert.equal(h.t.forced, false, 'startFollow left forcedViewportScan set after superseding the pending viewport scan');
+
+  // Once failure backoff expires, the follow poll must still honor the fallback hold.
+  h.advance(4000);
+  h.t.poll();
+  assert.equal(h.network.filter(n => n.url.startsWith('/api/adsb')).length, 0,
+    'follow poll bypassed the successful-response hold through a carried-over forcedViewportScan');
+}
+
+// --- Round-5 check 5 (Qodex PR #17 finding 3): repaint signature includes the open portrait controls sheet bounds
+{
+  const h = loadApp();
+  const sheet = h.el('sheet');
+  h.t.setControlsOpen(true);
+  sheet.rect = { left: 0, top: 500, width: 390, height: 344 };
+  const before = h.t.hudObstacleSignature();
+  assert.ok(before !== null, 'hudObstacleSignature unavailable in harness');
+  sheet.rect = { left: 0, top: 420, width: 390, height: 424 }; // sheet grows without moving a tracked control
+  const after = h.t.hudObstacleSignature();
+  assert.notEqual(after, before, 'repaint signature ignored the open portrait controls sheet bounds');
+  h.t.setControlsOpen(false);
+  const closedA = h.t.hudObstacleSignature();
+  sheet.rect = { left: 0, top: 800, width: 390, height: 44 };
+  assert.equal(h.t.hudObstacleSignature(), closedA, 'closed controls sheet bounds changed the repaint signature');
+}
+
+// --- Round-5 check 6 (Qodex PR #17 finding 3): the controls sheet is observed for size changes
+{
+  const observed = [];
+  const h = loadApp({ MutationObserver: class { observe() {} disconnect() {} }, ResizeObserver: class { constructor(cb) { this.cb = cb; } observe(el) { observed.push(el); } disconnect() {} } });
+  h.t.observeHudObstacles();
+  assert.ok(observed.includes(h.el('sheet')), 'controls sheet #sheet is not observed by the HUD ResizeObserver');
+}
+
+// --- Round-5 checks 7-8 (Qodex PR #17 findings 4-5): worker deploy recipe and warning dedupe limit
+(async () => {
+  const workerSrc = fs.readFileSync(path.join(__dirname, '../worker.js'), 'utf8');
+  const header = workerSrc.split('\n').slice(0, 12).filter(l => l.startsWith('//')).join('\n');
+  assert.ok(/ALLOWED_ORIGINS/.test(header) && /README/.test(header),
+    'inline Worker deploy recipe does not mention ALLOWED_ORIGINS / README setup');
+
+  const warnings = [];
+  const wctx = {
+    Date, Response, Request, Headers, URL, URLSearchParams,
+    console: { log() {}, error() {}, warn: (...a) => warnings.push(a.join(' ')) },
+    caches: { default: { match: async () => undefined, put: async () => {} } },
+    fetch: async () => new Response('')
+  };
+  vm.createContext(wctx);
+  vm.runInContext(workerSrc.replace(/^export default/m, 'const __default =') + '\nthis.__worker = __default;', wctx);
+  const invalid = Array.from({ length: 70 }, (_, i) => 'bad-entry-' + i).join(',');
+  const call = () => wctx.__worker.fetch(new Request('https://worker.test/healthz', { headers: { Origin: 'https://airspace-personal.apps.grok.bot' } }), { ALLOWED_ORIGINS: invalid });
+  await call();
+  const firstPass = warnings.length;
+  assert.equal(firstPass, 64, 'expected 64 warnings for the first 64 distinct invalid entries, got ' + firstPass);
+  await call();
+  await call();
+  assert.equal(warnings.length, firstPass,
+    'invalid ALLOWED_ORIGINS entries beyond the 64-entry dedupe limit were warned again on later requests: total ' + warnings.length);
+
+  console.log('PASS v35 round-4/5 forced-scan, startFollow, controls-sheet signature, and worker regressions');
+})().catch(e => { console.error(e); process.exit(1); });

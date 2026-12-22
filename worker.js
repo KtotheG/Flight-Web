@@ -2,6 +2,9 @@
 // Same endpoints as server.py so the static PWA (e.g. on GitHub Pages) works from anywhere.
 // Deploy: paste into a new Worker at dash.cloudflare.com (Workers & Pages -> Create -> Worker).
 // Then set window.FLIGHT_WEB_CONFIG = { apiBase: "https://<worker>.workers.dev" } in web/config.js.
+// For GitHub Pages, also add the Worker variable ALLOWED_ORIGINS listing the Pages origin, e.g.
+// https://airspace-personal.apps.grok.bot,https://<your-account>.github.io (see README.md, Legacy static
+// hosting setup); otherwise the browser blocks the GitHub Pages app from reading Worker responses.
 
 const UA = "Flight-Web/1.0 (personal Airspace Personal PWA; github.com/KtotheG/Flight-Web)";
 // v35: no wildcard CORS origin. Access-Control-Allow-Origin reflects the request
@@ -14,8 +17,8 @@ const CORS = {
 };
 const warnedInvalidOrigins = new Set();
 function warnInvalidOrigin(entry) {
-  if (warnedInvalidOrigins.has(entry)) return;
-  if (warnedInvalidOrigins.size < 64) warnedInvalidOrigins.add(entry);
+  if (warnedInvalidOrigins.has(entry) || warnedInvalidOrigins.size >= 64) return;
+  warnedInvalidOrigins.add(entry);
   console.warn("worker: ignoring invalid ALLOWED_ORIGINS entry (expected http:// or https:// origin):", entry);
 }
 function allowedOrigins(env) {

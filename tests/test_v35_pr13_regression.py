@@ -190,5 +190,41 @@ class QodexRound4QuotaNoticeTests(ThreeLegRelay, unittest.TestCase):
                            f"cooldown was not registered before reading 429 body: remaining={observed!r}")
 
 
+
+
+class QodexRound5CooldownNoticeCopyTests(unittest.TestCase):
+    """Qodex PR #17 finding 1: cooldown notice lookups return copies, never stored dicts."""
+
+    def setUp(self):
+        server._provider_quota_until.clear()
+        server._provider_quota_notices.clear()
+        self.addCleanup(server._provider_quota_until.clear)
+        self.addCleanup(server._provider_quota_notices.clear)
+
+    def test_mutating_returned_cooldown_notices_does_not_mutate_stored_notices(self):
+        url = "https://api.adsb.lol/v2/lat/32.0000/lon/-111.0000/dist/40"
+        with patch.object(server.time, "monotonic", return_value=1000.0):
+            server._note_provider_quota(url, "60")
+            stored = server._PrivacyNotices([{"hex": "aaa001", "dbFlags": 8}])
+            stored.overflow = True
+            server._store_provider_notices(url, stored)
+            first = server._cooldown_provider_notices(url)
+            self.assertIsNotNone(first)
+            self.assertEqual([n["hex"] for n in first], ["aaa001"])
+            self.assertTrue(first.overflow, "overflow flag lost on cooldown notice lookup")
+            # A failover merge (or any caller) mutating the returned notices...
+            first[0]["dbFlags"] = 0
+            first[0]["hex"] = "bbb002"
+            first.append({"hex": "ccc003", "dbFlags": 8})
+            first.overflow = False
+            # ...must not change what later scans replay from the held provider.
+            again = server._cooldown_provider_notices(url)
+        self.assertIsNotNone(again)
+        self.assertEqual([dict(n) for n in again], [{"hex": "aaa001", "dbFlags": 8}],
+                         "mutating returned cooldown notices mutated the stored notices")
+        self.assertTrue(again.overflow, "overflow flag lost or mutated through a returned copy")
+        self.assertIsNot(again, first)
+
+
 if __name__ == "__main__":
     unittest.main()

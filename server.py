@@ -597,7 +597,10 @@ def _cooldown_provider_notices(url):
         if now >= _provider_quota_until.get(key, 0) or now >= item[0]:
             _provider_quota_notices.pop(key, None)
             return None
-        return item[1]
+        # v35 Qodex PR #17: return copies so failover merging cannot mutate stored notices.
+        notices = _PrivacyNotices(dict(notice) for notice in item[1])
+        notices.overflow = item[1].overflow
+        return notices
 
 
 def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=False):

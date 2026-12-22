@@ -557,7 +557,8 @@ async function reviewRegressions(browser) {
         const a = 'if (forcedViewportScan) quotaHoldUntil = Math.min(quotaHoldUntil, adsbHardHoldUntil);';
         const b = 'var retryAt = Math.max(forcedViewportScan ? adsbHardHoldUntil : adsbRetryUntil, aircraftRetryAt);';
         assert.ok(src.includes(a) && src.includes(b), 'PR #13 #3 fix markers missing');
-        src = src.replace(a, '').replace(b, 'var retryAt = Math.max(adsbRetryUntil, aircraftRetryAt);');
+        // Negative control = 8938372 scheduling: keep the retryAt declaration, restore the feedOk-gated bypass.
+        src = src.replace(a, 'if (forcedViewportScan && feedOk) quotaHoldUntil = Math.min(quotaHoldUntil, adsbHardHoldUntil);').replace(b, 'var retryAt = Math.max(adsbRetryUntil, aircraftRetryAt);\n  if (forcedViewportScan && feedOk && now >= aircraftRetryAt && now >= adsbHardHoldUntil) { retryAt = 0; forcedViewportScan = false; }');
         return r.fulfill({ contentType: 'application/javascript', body: src });
       }
       const f = path.join(root, u.pathname === '/' ? 'index.html' : u.pathname);
