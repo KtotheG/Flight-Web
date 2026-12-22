@@ -187,6 +187,7 @@ function layout() {
   portrait = H > W;
   document.body.classList.toggle('portrait', portrait);
   document.body.classList.toggle('landscape', !portrait);
+  if (typeof updateConnectionText === "function") updateConnectionText();
   if (downAt && (W !== oldW || H !== oldH)) finishMapGesture();
 }
 window.addEventListener('resize', layout);
@@ -2177,6 +2178,14 @@ function updateTrafficText() {
   else if (trafficCoverageNotice()) status = 'Aircraft coverage not confirmed';
   if ($('traffic').textContent !== status) $('traffic').textContent = status;
 }
+function updateConnectionText() {
+  var el = $("btm-wifi");
+  if (!el) return;
+  var online = navigator.onLine !== false;
+  el.textContent = !online ? "Offline" : !feedOk && feedFails ? (compactFooter() ? "Retrying" : "Live feed retrying...") : (API ? (compactFooter() ? "Proxy" : "Proxy " + API.replace(/^https?:\/\//, "")) : "Online");
+  fitFooterText();
+}
+
 function updateChrome() {
   updateRangeReadouts();
   $('btn-home').textContent = S.home ? 'Home' : 'Set home location';
@@ -2186,9 +2195,7 @@ function updateChrome() {
   $('btn-wx').classList.toggle('on', !!S.rain);
   $('btn-rain').innerHTML = !S.rain ? 'Weather radar<br>Off' : S.rain === 1 ? 'Weather radar<br>On (45%)' : 'Weather radar<br>On (75%)';
   $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
-  var online = navigator.onLine !== false;
-  $('btm-wifi').textContent = !online ? 'Offline' : !feedOk && feedFails ? (compactFooter() ? 'Retrying' : 'Live feed retrying...') : (API ? (compactFooter() ? 'Proxy' : 'Proxy ' + API.replace(/^https?:\/\//, '')) : 'Online');
-  fitFooterText();
+  updateConnectionText();
   var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
   $('home-current').textContent = 'Current home: ' + homeLine;
   $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
@@ -3196,8 +3203,9 @@ function finishMapGesture() {
   if (resized) updateChrome();
   if (resized || (gesture.panning && freeMap && !followHex)) {
     panWeatherPending = true;
+    forcedViewportScan = true;
     if (document.visibilityState === 'hidden') gestureRefreshOnResume = true;
-    else { forcedViewportScan = true; schedule(200); } /* pan/zoom settled: rescan ADS-B centred on the new view (radius covers the viewport, <= 250 NM) */
+    else schedule(200); /* pan/zoom settled: rescan ADS-B centred on the new view (radius covers the viewport, <= 250 NM) */
   }
   return gesture.moved;
 }

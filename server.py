@@ -654,8 +654,8 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                 # api_adsb keeps them across backup failover.
                 try:
                     quota.privacy_notices = _privacy_notices(quota_body)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print("privacy notice extraction failed:", type(exc).__name__, file=sys.stderr)
             raise quota from None
         if e.code == 204 and group != "aircraft":
             result = (204, "application/json", b"")
@@ -768,6 +768,7 @@ def api_adsb(p):
             if e.status == 429 and e.detail in LOCAL_CAPACITY_DETAILS:
                 raise
             primary_error = e
+            primary_error.provider = "adsb.lol"
             notices = getattr(e, "privacy_notices", None) or notices
         finally:
             _request_deadline.reset(leg_token)
@@ -781,6 +782,7 @@ def api_adsb(p):
             if backup[0] == 204:
                 raise Bad("upstream unavailable", 502, "bodyless aircraft response")
         except Bad as backup_error:
+            backup_error.provider = "airplanes.live"
             if backup_error.status == 429 and backup_error.detail in LOCAL_CAPACITY_DETAILS:
                 _request_deadline.reset(secondary_token)
                 # v35 Qodex round 2: stop failover on a local capacity rejection, but
@@ -800,6 +802,7 @@ def api_adsb(p):
                     raise Bad("upstream unavailable", 502, "bodyless aircraft response")
                 third = _adsbfi_as_ac(third)
             except Bad as third_error:
+                third_error.provider = "adsb.fi"
                 if third_error.status == 429 and third_error.detail in LOCAL_CAPACITY_DETAILS:
                     # v35 Qodex round 2: deliver collected restriction notices instead
                     # of losing them to the local capacity 429 (no further failover).
@@ -807,7 +810,7 @@ def api_adsb(p):
                     if notices or notices.overflow:
                         source = "adsb.lol" if not getattr(backup_error, "privacy_notices", None) else "airplanes.live"
                         body = _privacy_payload(notices)
-                        if getattr(backup_error, "status", None) == 429:
+                        if source == "airplanes.live" and getattr(backup_error, "status", None) == 429:
                             return (200, "application/json", body, source, backup_error.retry_after or "60")
                         return (200, "application/json", body, source)
                     raise
@@ -838,7 +841,14 @@ def api_adsb(p):
             # still revokes Replay identities.
             if notices or notices.overflow:
                 body = _privacy_payload(notices)
-                source = "adsb.lol" if not getattr(e, "privacy_notices", None) else "airplanes.live"
+                if e.status == 429 and getattr(e, "privacy_notices", None):
+                    source = getattr(e, "provider", "airplanes.live")
+                elif getattr(backup_error, "privacy_notices", None):
+                    source = "airplanes.live"
+                elif getattr(e, "privacy_notices", None):
+                    source = getattr(e, "provider", "adsb.fi")
+                else:
+                    source = "adsb.lol"
                 # v35 Qodex round 2: a primary quota hold is kept only in the relay's
                 # per-provider cooldown, never as a global Retry-After on a
                 # privacy-only 200, so panning can rescan a recovered backup.
