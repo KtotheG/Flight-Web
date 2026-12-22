@@ -39,7 +39,8 @@ function makeEnv(saved) {
     '  setMetars(rows){metars=rows;metarFailed=false;metarSourceArea=null;},',
     '  metars(){return metars;}, invalidate: invalidateGestureRequests, fetchMetars: fetchMetars,',
     '  draw(){drawWx();}, fade(v){sectionalFade=v;}, build: buildLegend,',
-    '  airport(){return S.airport;}',
+    '  airport(){return S.airport;}, ring(){return S.ring;}, ringRgb(){return S.ringRgb;}',
+    ', pick(h,s,v){$("pick-h").value=h;$("pick-s").value=s;$("pick-v").value=v;$("pick-apply").click();},',
     '};',
     'view.lat = 32.1315; view.lon = -110.9564; layout();',
     '})();'
@@ -108,5 +109,48 @@ const KTUS = () => [{ icaoId: 'KTUS', lat: 32.1315, lon: -110.9564, fltCat: 'VFR
   assert.equal(e.draws.find(x => x.op === 'fillText' && x.args[0] === 'KTUS').fill, '#ffffff', 'cycle to White applies');
   assert.equal(makeEnv(JSON.stringify({ airport: 6 })).t.airport(), 6, 'saved airport color restored');
   assert.equal(makeEnv(JSON.stringify({ airport: 99 })).t.airport(), 0, 'invalid saved value falls back to default');
-  console.log('PASS airports: drawn at 0.25-2 NM, kept across zoom invalidation, viewport bbox, Sectional fade fallback, color select/persist/apply');
+
+  // Fix 3: airport color swatches and ring color controls are independent
+  t.build();
+  const apSw = e.buttons.filter(b => b.attrs['data-airport'] !== undefined).slice(-7);
+  const ringSw = e.buttons.filter(b => b.attrs['data-ring'] !== undefined).slice(-4);
+  assert.equal(ringSw.length, 4, 'four ring swatches');
+  assert.equal(apSw.length, 7, 'seven airport swatches');
+  const ringBefore = [t.ring(), t.ringRgb()];
+  apSw.find(b => b.textContent === 'Cyan').click();
+  assert.equal(t.airport(), 1, 'airport Cyan selected');
+  assert.deepEqual([t.ring(), t.ringRgb()], ringBefore, 'clicking an airport swatch does not change ring/plane color');
+  apSw.find(b => b.textContent === 'Magenta').click();
+  assert.equal(t.airport(), 6, 'airport Magenta selected');
+  assert.deepEqual([t.ring(), t.ringRgb()], ringBefore, 'clicking airport Magenta does not change ring/plane color');
+  assert.equal(JSON.parse(e.store.v).ring, ringBefore[0], 'stored ring index unchanged by airport swatch');
+  assert.equal(JSON.parse(e.store.v).ringRgb, ringBefore[1], 'stored custom ring color unchanged by airport swatch');
+  assert.equal(JSON.parse(e.store.v).airport, 6, 'airport color persisted');
+  ringSw.find(b => b.textContent === 'Amber').click();
+  assert.equal(t.ring(), 3, 'ring Amber selected');
+  assert.equal(t.airport(), 6, 'clicking a ring swatch does not change airport color');
+  t.pick(300, 100, 100);
+  assert.equal(t.ringRgb(), '#ff00ff', 'custom picker sets ring color');
+  assert.equal(t.airport(), 6, 'custom ring picker does not change airport color');
+  assert.equal(JSON.parse(e.store.v).airport, 6, 'stored airport color unchanged by ring controls');
+  ringSw.find(b => b.textContent === 'White').click();
+  apSw.find(b => b.textContent === 'Magenta').click();
+  t.layers(16); t.fade(1); t.setMetars(KTUS());
+  e.draws.length = 0; t.draw();
+  assert.equal(e.draws.find(x => x.op === 'fillText' && x.args[0] === 'KTUS').fill, '#ff5cf0', 'after ring changes, airport label still uses airport color');
+  assert.ok(e.draws.some(x => x.op === 'stroke' && x.stroke === '#ff5cf0'), 'after ring changes, airport marker still uses airport color');
+  apSw.find(b => b.textContent === 'Category').click();
+  assert.equal(t.airport(), 0, 'Category restores flight-category colors');
+  e.draws.length = 0; t.draw();
+  assert.equal(e.draws.find(x => x.op === 'fillText' && x.args[0] === 'KTUS').fill, '#22c55e', 'Category label uses flight-category color');
+  // The custom (ring) color picker must sit under RANGE RING COLOR, above the AIRPORT COLOR heading,
+  // so it is not mistaken for an airport color control.
+  const iRingH = html.indexOf('<h3>RANGE RING COLOR</h3>'), iRing = html.indexOf('id="ring-options"');
+  const iPick = html.indexOf('id="pick-apply"'), iAirportH = html.indexOf('<h3>AIRPORT COLOR</h3>');
+  const iAirport = html.indexOf('id="airport-options"'), iRange = html.indexOf('<h3>RANGE</h3>', iAirport);
+  assert.ok(iRingH > 0 && iRingH < iRing && iRing < iPick && iPick < iAirportH && iAirportH < iAirport && iAirport < iRange,
+    'order must be RANGE RING COLOR, ring swatches, custom ring picker, AIRPORT COLOR, airport swatches, RANGE');
+  assert.equal(html.split('id="pick-apply"').length, 2, 'exactly one custom picker');
+  assert.match(html, /id="pick-apply"[^>]*>Use custom ring color</, 'custom picker button says it sets the ring color');
+  console.log('PASS airports: drawn at 0.25-2 NM, kept across zoom invalidation, viewport bbox, Sectional fade fallback, color select/persist/apply, airport/ring controls independent, ring picker grouped with ring color');
 })().catch(err => { console.error(err); process.exit(1); });
