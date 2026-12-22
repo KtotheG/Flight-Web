@@ -12,6 +12,12 @@ const CORS = {
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
   "Access-Control-Allow-Headers": "*",
 };
+const warnedInvalidOrigins = new Set();
+function warnInvalidOrigin(entry) {
+  if (warnedInvalidOrigins.has(entry)) return;
+  if (warnedInvalidOrigins.size < 64) warnedInvalidOrigins.add(entry);
+  console.warn("worker: ignoring invalid ALLOWED_ORIGINS entry (expected http:// or https:// origin):", entry);
+}
 function allowedOrigins(env) {
   const raw = env && typeof env.ALLOWED_ORIGINS === "string" && env.ALLOWED_ORIGINS.trim() ? env.ALLOWED_ORIGINS : DEFAULT_ALLOWED_ORIGINS;
   // v35 review: URL schemes and hosts are case-insensitive and browsers send a
@@ -19,14 +25,26 @@ function allowedOrigins(env) {
   // v35 Qodex round 2: normalize each entry with URL.origin (default ports such as
   // :443/:80 are dropped, matching the browser Origin) and drop wildcards or
   // entries that are not http(s) origins, so "*" can never open the allowlist.
+  // v35 Graphify follow-up: fail closed on invalid/scheme-less/wildcard entries
+  // and log a one-time warning per bad entry so misconfiguration is visible in logs.
   const out = [];
   for (const s of raw.split(",")) {
     const item = s.trim();
-    if (!item || item === "*") continue;
+    if (!item) continue;
+    if (item === "*") {
+      warnInvalidOrigin(item);
+      continue;
+    }
     try {
       const u = new URL(item);
-      if ((u.protocol === "https:" || u.protocol === "http:") && u.origin !== "null") out.push(u.origin.toLowerCase());
-    } catch (_) { /* not a URL: ignore */ }
+      if ((u.protocol === "https:" || u.protocol === "http:") && u.origin !== "null") {
+        out.push(u.origin.toLowerCase());
+      } else {
+        warnInvalidOrigin(item);
+      }
+    } catch (_) {
+      warnInvalidOrigin(item);
+    }
   }
   return out;
 }

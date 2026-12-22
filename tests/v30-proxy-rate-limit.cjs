@@ -25,12 +25,22 @@ console.log('PASS v30 proxy rate-limit table evicts expired/oldest windows witho
 
 // ---- v35 review regressions (Graphify + Qodex on PR #12) ----
 (async () => {
-  const wctx = { Date, Response, Request, Headers, URL, URLSearchParams, console, caches: { default: { match: async () => undefined, put: async () => {} } },
-    fetch: async (u) => { fetched.push(String(u && u.url || u)); return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { status: 200, headers: { 'Content-Type': 'image/jpeg' } }); } };
   const fetched = [];
+  const warnings = [];
+  const wconsole = { log: console.log.bind(console), error: console.error.bind(console), warn: (...args) => warnings.push(args.join(' ')) };
+  const wctx = {
+    Date, Response, Request, Headers, URL, URLSearchParams, console: wconsole,
+    caches: { default: { match: async () => undefined, put: async () => {} } },
+    fetch: async (u) => {
+      fetched.push(String(u && u.url || u));
+      return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { status: 200, headers: { 'Content-Type': 'image/jpeg' } });
+    }
+  };
   vm.createContext(wctx);
   vm.runInContext(src.replace(/^export default/m, 'const __default =') + '\nthis.__worker = __default;', wctx);
-  const call = (path, origin, env, method = 'GET') => wctx.__worker.fetch(new Request('https://worker.test' + path, { method, headers: origin ? { Origin: origin } : {} }), env);
+  const call = (reqPath, origin, env, method = 'GET') =>
+    wctx.__worker.fetch(new Request('https://worker.test' + reqPath, { method, headers: origin ? { Origin: origin } : {} }), env);
+
   // Finding 7: configured origins with uppercase letters match the lowercase browser Origin.
   let res = await call('/healthz', 'https://airspace-personal.apps.grok.bot', { ALLOWED_ORIGINS: 'https://Airspace-Personal.apps.grok.bot/' });
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://airspace-personal.apps.grok.bot', 'uppercase configured origin');
@@ -44,6 +54,7 @@ console.log('PASS v30 proxy rate-limit table evicts expired/oldest windows witho
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://ktotheg.github.io', 'configured GitHub Pages origin');
   res = await call('/healthz', 'https://evil.example', { ALLOWED_ORIGINS: 'https://Airspace-Personal.apps.grok.bot' });
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'other origins stay disallowed');
+
   // Finding 3: valid zoom-17 photo tiles with six-digit coordinates reach the upstream.
   for (const p of ['/tiles/eox/17/100000/131071.jpg', '/tiles/eox/17/131071/100000.jpg']) {
     fetched.length = 0;
@@ -53,35 +64,32 @@ console.log('PASS v30 proxy rate-limit table evicts expired/oldest windows witho
   }
   res = await call('/tiles/eox/17/131072/5.jpg', null, {});
   assert.equal(res.status, 400, 'coordinate outside 2^17 stays out of range');
-  console.log('PASS v35 review worker regressions: case-insensitive ALLOWED_ORIGINS, preflight, unlisted origin denied, z17 six-digit photo tiles routed');
-})().catch(e => { console.error(e); process.exit(1); });
 
-// ---- v35 Qodex round 2 worker regressions (PR #12) ----
-(async () => {
-  const wctx = { Date, Response, Request, Headers, URL, URLSearchParams, console, caches: { default: { match: async () => undefined, put: async () => {} } },
-    fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }) };
-  vm.createContext(wctx);
-  vm.runInContext(src.replace(/^export default/m, 'const __default =') + '\nthis.__worker = __default;', wctx);
-  const call = (origin, env, method = 'GET') => wctx.__worker.fetch(new Request('https://worker.test/healthz', { method, headers: origin ? { Origin: origin } : {} }), env);
   // Default-port normalization: configured https://host:443 / http://host:80 match the browser Origin without the port.
-  let res = await call('https://pages.example', { ALLOWED_ORIGINS: 'https://Pages.Example:443/' });
+  res = await call('/healthz', 'https://pages.example', { ALLOWED_ORIGINS: 'https://Pages.Example:443/' });
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://pages.example', 'configured :443 origin matches browser Origin');
-  res = await call('http://localhost:8080', { ALLOWED_ORIGINS: 'http://localhost:8080' });
+  res = await call('/healthz', 'http://localhost:8080', { ALLOWED_ORIGINS: 'http://localhost:8080' });
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'http://localhost:8080', 'explicit non-default port still matches');
-  res = await call('http://plain.example', { ALLOWED_ORIGINS: 'http://plain.example:80' });
+  res = await call('/healthz', 'http://plain.example', { ALLOWED_ORIGINS: 'http://plain.example:80' });
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'http://plain.example', 'configured :80 origin matches browser Origin');
-  res = await call('https://pages.example:444', { ALLOWED_ORIGINS: 'https://pages.example:443' });
+  res = await call('/healthz', 'https://pages.example:444', { ALLOWED_ORIGINS: 'https://pages.example:443' });
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'a different port is a different origin');
-  // Wildcard / non-URL entries never open the allowlist.
+  assert.equal(warnings.length, 0, 'valid ALLOWED_ORIGINS entries emit no warnings: ' + JSON.stringify(warnings));
+
+  // Wildcard / scheme-less / non-http(s) entries fail closed AND warn once per distinct bad entry.
   for (const cfg of ['*', '*,https://airspace-personal.apps.grok.bot', 'null', 'pages.example', 'ftp://pages.example']) {
-    res = await call('https://evil.example', { ALLOWED_ORIGINS: cfg });
+    res = await call('/healthz', 'https://evil.example', { ALLOWED_ORIGINS: cfg });
     assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'unlisted origin reflected with ALLOWED_ORIGINS=' + cfg);
-    res = await call('https://evil.example', { ALLOWED_ORIGINS: cfg }, 'OPTIONS');
+    res = await call('/healthz', 'https://evil.example', { ALLOWED_ORIGINS: cfg }, 'OPTIONS');
     assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'unlisted preflight reflected with ALLOWED_ORIGINS=' + cfg);
   }
-  res = await call('https://airspace-personal.apps.grok.bot', { ALLOWED_ORIGINS: '*,https://airspace-personal.apps.grok.bot' });
+  res = await call('/healthz', 'https://airspace-personal.apps.grok.bot', { ALLOWED_ORIGINS: '*,https://airspace-personal.apps.grok.bot' });
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://airspace-personal.apps.grok.bot', 'listed origin still allowed beside a wildcard entry');
-  res = await call('https://evil.example', { ALLOWED_ORIGINS: '*' });
+  res = await call('/healthz', 'https://evil.example', { ALLOWED_ORIGINS: '*' });
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, 'wildcard-only config allows nothing');
-  console.log('PASS v35 Qodex round 2 worker regressions: default-port origin normalization, wildcard/non-URL entries rejected');
+  for (const badEntry of ['*', 'null', 'pages.example', 'ftp://pages.example']) {
+    const hits = warnings.filter(w => w.endsWith(': ' + badEntry));
+    assert.equal(hits.length, 1, 'expected exactly one warning for invalid ALLOWED_ORIGINS entry ' + badEntry + ', got ' + JSON.stringify(warnings));
+  }
+  console.log('PASS v35 review worker regressions: case-insensitive/default-port ALLOWED_ORIGINS, z17 routing, invalid entries fail closed with one-time warning');
 })().catch(e => { console.error(e); process.exit(1); });
