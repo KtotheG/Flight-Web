@@ -38,6 +38,10 @@ function allowedOrigins(env) {
       warnInvalidOrigin(item);
       continue;
     }
+    if (!/^https?:\/\/[^/?#]+\/?$/i.test(item)) {
+      warnInvalidOrigin(item);
+      continue;
+    }
     try {
       const u = new URL(item);
       if (u.username || u.password || (u.pathname !== "/" && u.pathname !== "") || u.search || u.hash) {
@@ -69,7 +73,7 @@ function applyCors(resp, cors) {
   for (const k in cors) h.set(k, cors[k]);
   const vary = h.get("Vary");
   if (!vary) h.set("Vary", "Origin");
-  else if (!/\borigin\b/i.test(vary)) h.set("Vary", vary + ", Origin");
+  else if (!vary.split(",").some(function (t) { var v = t.trim().toLowerCase(); return v === "origin" || v === "*"; })) h.set("Vary", vary + ", Origin");
   return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
 }
 const NUM = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;

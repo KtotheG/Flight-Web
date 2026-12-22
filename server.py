@@ -398,20 +398,18 @@ def _privacy_notices(body):
         # is padded or longer than 32 characters, and merge later duplicates.
         notice = {"hex": row["hex"]}
         flags = row.get("dbFlags")
-        if type(flags) is int:
-            notice["dbFlags"] = flags
+        if type(flags) is int and (flags & 13):
+            notice["dbFlags"] = flags & 13
         kind = row.get("type")
         if isinstance(kind, str):
             kind = kind.strip()
-            if kind and len(kind) <= 32:
+            if kind and len(kind) <= 32 and _PRIVACY_KIND.search(kind):
                 notice["type"] = kind
         label = row.get("flight")
         if isinstance(label, str):
             label = label.strip()
             if label and _PRIVACY_LABEL.search(label):
                 notice["flight"] = "PRIVATE"
-            elif label and len(label) <= 32:
-                notice["flight"] = label
         _ensure_notice_restricted(notice)
         if key in seen:
             prior = seen[key]
@@ -438,20 +436,30 @@ def _ensure_notice_restricted(notice):
 
 
 def _combine_privacy_notice(prior, notice):
-    """Merge a duplicate notice, keeping every restriction bit and marker."""
-    if type(notice.get("dbFlags")) is int:
-        if type(prior.get("dbFlags")) is int:
-            prior["dbFlags"] |= notice["dbFlags"]
-        else:
-            prior["dbFlags"] = notice["dbFlags"]
-    for field in ("type", "flight"):
-        if field in notice and (field not in prior or (
-                field == "type" and not _PRIVACY_KIND.search(str(prior[field]))
-                and _PRIVACY_KIND.search(str(notice[field])))):
-            prior[field] = notice[field]
-    if "flight" in notice and _PRIVACY_LABEL.search(str(notice["flight"]).strip()) \
-            and not _PRIVACY_LABEL.search(str(prior.get("flight", "")).strip()):
-        prior["flight"] = notice["flight"]
+    """Merge a duplicate notice, keeping only canonical restriction bits and markers."""
+    pflags = prior.get("dbFlags")
+    nflags = notice.get("dbFlags")
+    merged_flags = ((pflags & 13) if type(pflags) is int else 0) | ((nflags & 13) if type(nflags) is int else 0)
+    if merged_flags:
+        prior["dbFlags"] = merged_flags
+    else:
+        prior.pop("dbFlags", None)
+    pkind = prior.get("type")
+    if not (isinstance(pkind, str) and pkind.strip() and len(pkind.strip()) <= 32 and _PRIVACY_KIND.search(pkind.strip())):
+        prior.pop("type", None)
+    nkind = notice.get("type")
+    if "type" not in prior and isinstance(nkind, str):
+        nkind = nkind.strip()
+        if nkind and len(nkind) <= 32 and _PRIVACY_KIND.search(nkind):
+            prior["type"] = nkind
+    plabel = prior.get("flight")
+    if isinstance(plabel, str) and _PRIVACY_LABEL.search(plabel.strip()):
+        prior["flight"] = "PRIVATE"
+    else:
+        prior.pop("flight", None)
+    nlabel = notice.get("flight")
+    if isinstance(nlabel, str) and _PRIVACY_LABEL.search(nlabel.strip()):
+        prior["flight"] = "PRIVATE"
     _ensure_notice_restricted(prior)
 
 
@@ -773,6 +781,8 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
             retry = (e.headers.get("Retry-After", "") if e.headers else "").strip()
             if not re.fullmatch(r"(?:[0-9]{1,9}|[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT)", retry):
                 retry = "60"
+            if _retry_after_seconds(retry) is None:
+                retry = "60"
             _note_provider_quota(url, retry)
             quota_body = None
             if group == "aircraft":
@@ -923,7 +933,8 @@ def api_adsb(p):
             # budget) is not a provider failure; return it instead of spending the
             # same shared capacity on backup legs.
             if e.status == 429 and e.detail in LOCAL_CAPACITY_DETAILS:
-                raise
+                return _finalize_adsb_response(
+                    notices=notices, provider_errors=provider_errors, final_error=e)
             e.provider = "adsb.lol"
             provider_errors["adsb.lol"] = e
             notices = _merge_privacy_notices(notices, getattr(e, "privacy_notices", None) or [])

@@ -68,6 +68,7 @@ function loadApp(extraGlobals) {
     'window.__t = {',
     '  poll, schedule, recoverUnscannedViewport, layout, startFollow, stopFollow, ingest, returnHome, centerMap, applyHome, setRange, enterReplay, leaveReplay, finishMapGesture,',
     '  setGesture(d, p) { downAt = d; pinch = p; },',
+    '  getGesture() { return { downAt, pinch }; },',
     '  hudObstacleSignature, observeHudObstacles,',
     "  get controlsOpen() { return document.body.classList.contains('controls-open'); },",
     "  setControlsOpen(v) { document.body.classList.toggle('controls-open', v); },",
@@ -342,6 +343,37 @@ function loadApp(extraGlobals) {
     'static viewport guard failed to catch missing clearForcedViewportScan in applyHome');
 }
 
+
+// --- Round-8 checks 13-17 (Qodex PR #20 findings 4, 5, 6, 7, 8) ---
+// Check 13 (finding 4): static guard for poll() restoring forcedViewportScan on transient error
+{
+  assert.match(appSrc, /var wasForced = forcedViewportScan;\s*\n\s*forcedViewportScan = false;/,
+    'poll() must capture wasForced before clearing forcedViewportScan');
+  assert.match(appSrc, /if \(wasForced\) forcedViewportScan = freeMap && !followHex;\s*\n\s*schedule\(backoff\);/,
+    'poll().catch() must restore forcedViewportScan = freeMap && !followHex before schedule(backoff)');
+}
+
+// Check 14 (finding 5): show() gates syncHudRepaint on changed && !chromeBatchDepth; updateChrome batches in try/finally
+{
+  assert.match(appSrc, /var chromeBatchDepth = 0;/, 'missing chromeBatchDepth guard');
+  assert.match(appSrc, /if \(changed && !chromeBatchDepth && typeof syncHudRepaint === 'function'\) syncHudRepaint\(\);/,
+    'show() must gate syncHudRepaint on changed && !chromeBatchDepth');
+  assert.match(appSrc, /function updateChrome\(\) \{\s*\n\s*chromeBatchDepth\+\+;\s*\n\s*try \{[\s\S]*?\} finally \{\s*\n\s*chromeBatchDepth--;\s*\n\s*\}\s*\n\s*if \(!chromeBatchDepth && typeof syncHudRepaint === 'function'\) syncHudRepaint\(\);/,
+    'updateChrome() must batch syncHudRepaint with try/finally');
+}
+
+// Check 15 (finding 6): setRange() clears active map contacts so pinch release cannot re-arm forcedViewportScan
+{
+  const h = loadApp();
+  h.t.setViewportOutOfCoverage();
+  h.t.setGesture({ id: 1, panning: true, moved: true }, { id: 2, moved: true });
+  h.t.setRange(80);
+  const g = h.t.getGesture();
+  assert.equal(g.downAt, null, 'setRange() did not clear downAt contact');
+  assert.equal(g.pinch, null, 'setRange() did not clear pinch contact');
+  assert.equal(h.t.forced, false, 'setRange() left forcedViewportScan set');
+}
+
 // --- Round-5 checks 7-8 (Qodex PR #17 findings 4-5): worker deploy recipe and warning dedupe limit
 (async () => {
   const workerSrc = fs.readFileSync(path.join(__dirname, '../worker.js'), 'utf8');
@@ -368,5 +400,63 @@ function loadApp(extraGlobals) {
   assert.equal(warnings.length, firstPass,
     'invalid ALLOWED_ORIGINS entries beyond the 64-entry dedupe limit were warned again on later requests: total ' + warnings.length);
 
-  console.log('PASS v35 round-4/5 forced-scan, startFollow, controls-sheet signature, and worker regressions');
+  // Round-8 checks 16-17 (Qodex PR #20 findings 7-8): dot-segment ALLOWED_ORIGINS and Vary token check
+  {
+    const w2Warnings = [];
+    const w2ctx = {
+      Date, Response, Request, Headers, URL, URLSearchParams,
+      console: { log() {}, error() {}, warn: (...a) => w2Warnings.push(a.join(' ')) },
+      caches: { default: { match: async () => undefined, put: async () => {} } },
+      fetch: async () => new Response('ok', { headers: { Vary: 'X-Origin' } })
+    };
+    vm.createContext(w2ctx);
+    vm.runInContext(workerSrc.replace(/^export default/m, 'const __default =') + '\nthis.__worker = __default; this.__applyCors = applyCors;', w2ctx);
+
+    // Dot-segment path origin must be rejected (no Access-Control-Allow-Origin echoed)
+    const rDot = await w2ctx.__worker.fetch(
+      new Request('https://worker.test/healthz', { headers: { Origin: 'https://example.com' } }),
+      { ALLOWED_ORIGINS: 'https://example.com/a/..' }
+    );
+    assert.equal(rDot.headers.get('Access-Control-Allow-Origin'), null,
+      'dot-segment ALLOWED_ORIGINS entry https://example.com/a/.. was erroneously accepted');
+    assert.ok(w2Warnings.some(w => w.includes('https://example.com/a/..')),
+      'dot-segment ALLOWED_ORIGINS entry did not emit a warning');
+
+    // Valid origin with or without trailing slash must still be accepted
+    const rOk = await w2ctx.__worker.fetch(
+      new Request('https://worker.test/healthz', { headers: { Origin: 'https://example.com' } }),
+      { ALLOWED_ORIGINS: 'https://example.com/' }
+    );
+    assert.equal(rOk.headers.get('Access-Control-Allow-Origin'), 'https://example.com',
+      'valid origin https://example.com/ was unexpectedly rejected');
+
+    // Vary: X-Origin must get ", Origin" appended; Vary: Origin and Vary: * must not
+    const v1 = w2ctx.__applyCors(new Response('ok', { headers: { Vary: 'X-Origin' } }), {});
+    assert.equal(v1.headers.get('Vary'), 'X-Origin, Origin', 'Vary: X-Origin missed Origin token');
+    const v2 = w2ctx.__applyCors(new Response('ok', { headers: { Vary: 'Accept-Encoding, Origin' } }), {});
+    assert.equal(v2.headers.get('Vary'), 'Accept-Encoding, Origin', 'Vary with Origin was duplicated');
+    const v3 = w2ctx.__applyCors(new Response('ok', { headers: { Vary: '*' } }), {});
+    assert.equal(v3.headers.get('Vary'), '*', 'Vary: * was modified');
+  }
+
+  // Async verification of Check 13 (poll().catch() restores forcedViewportScan on transient failure)
+  {
+    const h = loadApp({ fetch: () => Promise.reject(new Error('transient')) });
+    h.t.setViewportOutOfCoverage();
+    h.t.retryUntil = h.now() + 300000;
+    h.t.hardHoldUntil = 0;
+    h.t.aircraftRetryAt = 0;
+    h.t.panWeatherPending = false;
+    h.t.forced = true;
+    h.t.poll();
+    assert.equal(h.t.forced, false, 'forcedViewportScan should clear while request is in flight');
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    assert.equal(h.t.forced, true, 'poll().catch() failed to restore forcedViewportScan after transient error');
+    const lastSched = h.schedules[h.schedules.length - 1];
+    assert.ok(lastSched && lastSched.ms < 10000,
+      'poll().catch() stalled on long adsbRetryUntil instead of retrying after backoff: delay=' + (lastSched && lastSched.ms));
+  }
+
+  console.log('PASS v35 round-4/5/7/8 forced-scan, startFollow, controls-sheet signature, and worker regressions');
 })().catch(e => { console.error(e); process.exit(1); });

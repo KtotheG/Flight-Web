@@ -96,10 +96,18 @@ def urllib_down():
 
 
 class QodexRound4QuotaNoticeTests(ThreeLegRelay, unittest.TestCase):
+    @staticmethod
+    def _clear_aircraft_cache():
+        with server._cache_lock:
+            server._cache["aircraft"].clear()
+            server._cache_bytes["aircraft"] = 0
+
     def setUp(self):
         super().setUp()
+        self._clear_aircraft_cache()
         server._provider_quota_until.clear()
         server._provider_quota_notices.clear()
+        self.addCleanup(self._clear_aircraft_cache)
         self.addCleanup(server._provider_quota_until.clear)
         self.addCleanup(server._provider_quota_notices.clear)
 
@@ -273,6 +281,100 @@ class QodexRound6NoticeCooldownSourceTests(ThreeLegRelay, unittest.TestCase):
                                quota("opendata.adsb.fi", "90"))
         self.assertEqual((result[0], result[3]), (200, "airplanes.live"), result)
         self.assertEqual(result[4] if len(result) > 4 else None, "31", result)
+
+
+
+class QodexRound8SurgicalTests(ThreeLegRelay, unittest.TestCase):
+    """Qodex PR #20 surgical fixes 1, 2, and 3."""
+
+    @staticmethod
+    def _clear_aircraft_cache():
+        with server._cache_lock:
+            server._cache["aircraft"].clear()
+            server._cache_bytes["aircraft"] = 0
+
+    def setUp(self):
+        super().setUp()
+        self._clear_aircraft_cache()
+        server._provider_quota_until.clear()
+        server._provider_quota_notices.clear()
+        self.addCleanup(self._clear_aircraft_cache)
+        self.addCleanup(server._provider_quota_until.clear)
+        self.addCleanup(server._provider_quota_notices.clear)
+
+    def test_privacy_notices_strip_ordinary_flight_and_type_across_viewports(self):
+        body = json.dumps({
+            "ac": [
+                {"hex": "abc123", "dbFlags": 8, "flight": "N999SECRET", "type": "G650"},
+                {"hex": "def456", "dbFlags": 2, "flight": "LADD_123", "type": "B738"},
+                {"hex": "fed789", "dbFlags": 0, "flight": "N888PLAIN", "type": "masked"},
+            ]
+        }).encode()
+        notices = server._privacy_notices(body)
+        by_hex = {n["hex"]: n for n in notices}
+        self.assertEqual(by_hex["abc123"], {"hex": "abc123", "dbFlags": 8})
+        self.assertNotIn("flight", by_hex["abc123"])
+        self.assertNotIn("type", by_hex["abc123"])
+        self.assertEqual(by_hex["def456"], {"hex": "def456", "flight": "PRIVATE"})
+        self.assertNotIn("dbFlags", by_hex["def456"])
+        self.assertNotIn("type", by_hex["def456"])
+        self.assertEqual(by_hex["fed789"], {"hex": "fed789", "type": "masked"})
+        self.assertNotIn("flight", by_hex["fed789"])
+
+        # Combine must also strip any ordinary flight/type or non-restriction bits.
+        merged = {"hex": "abc123", "dbFlags": 10, "flight": "N999SECRET", "type": "G650"}
+        server._combine_privacy_notice(merged, {"hex": "abc123", "dbFlags": 1, "flight": "N111OTHER", "type": "C172"})
+        self.assertEqual(merged, {"hex": "abc123", "dbFlags": 9})
+
+        # End-to-end: 429 body in viewport A must never leak N999SECRET or G650 into viewport B.
+        primary_429 = quota_with_body(
+            "api.adsb.lol", "60",
+            json.dumps({"ac": [{"hex": "abc123", "dbFlags": 8, "flight": "N999SECRET", "type": "G650"}]}).encode()
+        )
+        def fake_open(req, timeout=None):
+            host = server._provider_key(req.full_url)
+            if host == "api.adsb.lol":
+                raise primary_429
+            return _Response(json.dumps({"ac": [], "now": STAMP * 1000}).encode())
+
+        with patch.object(server, "_open_upstream", side_effect=fake_open), \
+                patch.object(server.time, "time", return_value=STAMP):
+            r1 = server.api_adsb({"lat": ["32.0"], "lon": ["-111.0"], "dist": ["40"]})
+            r2 = server.api_adsb({"lat": ["40.0"], "lon": ["-74.0"], "dist": ["40"]})
+        for resp in (r1, r2):
+            self.assertEqual(resp[0], 200)
+            self.assertNotIn(b"N999SECRET", resp[2])
+            self.assertNotIn(b"G650", resp[2])
+            self.assertIn(b"abc123", resp[2])
+
+    def test_impossible_retry_after_http_date_normalized_to_60(self):
+        bad_date = "Mon, 32 Jan 2026 00:00:00 GMT"
+        self.assertIsNone(server._retry_after_seconds(bad_date))
+        err = HTTPError("https://api.adsb.lol/", 429, "quota", {"Retry-After": bad_date}, io.BytesIO(b""))
+        with patch.object(server, "_open_upstream", side_effect=err):
+            with self.assertRaises(server.Bad) as cm:
+                server.fetch("https://api.adsb.lol/v2/lat/32.0000/lon/-111.0000/dist/40", ttl=0, honor_quota=True)
+        self.assertEqual(cm.exception.status, 429)
+        self.assertEqual(cm.exception.retry_after, "60")
+
+    def test_primary_local_capacity_429_still_delivers_active_stored_notices(self):
+        url = "https://api.airplanes.live/v2/point/32.0000/-111.0000/40"
+        server._note_provider_quota(url, "60")
+        server._store_provider_notices(url, server._PrivacyNotices([{"hex": "abc123", "dbFlags": 8}]))
+        cap_err = server.Bad("too many requests", 429, "inflight cap", "1")
+        with patch.object(server, "fetch", side_effect=cap_err):
+            result = server.api_adsb({"lat": ["32.0"], "lon": ["-111.0"], "dist": ["40"]})
+        self.assertEqual(result[0], 200)
+        self.assertIn(b"abc123", result[2])
+        self.assertEqual(len(result), 4, f"local-capacity 429 must not attach Retry-After: {result!r}")
+
+        # Without active stored notices, local-capacity 429 still raises directly.
+        server._provider_quota_until.clear()
+        server._provider_quota_notices.clear()
+        with patch.object(server, "fetch", side_effect=cap_err):
+            with self.assertRaises(server.Bad) as cm:
+                server.api_adsb({"lat": ["32.0"], "lon": ["-111.0"], "dist": ["40"]})
+        self.assertEqual((cm.exception.status, cm.exception.detail), (429, "inflight cap"))
 
 
 if __name__ == "__main__":

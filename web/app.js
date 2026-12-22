@@ -21,6 +21,7 @@ var STORE_KEY = 'flight-web-settings-v1';
 
 function $(id) { return document.getElementById(id); }
 function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+var chromeBatchDepth = 0;
 function show(el, on) {
   if (!el) return;
   var changed = el.classList.contains('hidden') === on;
@@ -34,7 +35,7 @@ function show(el, on) {
     document.body.classList.toggle('v31-sheet-open', !$('detail-panel').classList.contains('hidden') || !$('weather-panel').classList.contains('hidden'));
   if (el.id === 'legend') document.body.classList.toggle('v31-overlay-open', !!on);
   if (changed && el.id === 'setup') syncSetupModal(el, on);
-  if (typeof syncHudRepaint === 'function') syncHudRepaint();
+  if (changed && !chromeBatchDepth && typeof syncHudRepaint === 'function') syncHudRepaint();
   if (changed && !on && (el.id === 'settings' || el.id === 'setup')) cancelHomeChoice(el.id);
   if (changed && el.id === 'settings') syncSettingsModal(el, on);
 }
@@ -975,6 +976,7 @@ function poll(ticket) {
     schedule(retryAt - now);
     return;
   }
+  var wasForced = forcedViewportScan;
   forcedViewportScan = false;
   var c = followHex ? (aircraft[followHex] || view) : (freeMap ? view : home());
   var lat = c.lat.toFixed(4), lon = c.lon.toFixed(4);
@@ -1027,6 +1029,7 @@ function poll(ticket) {
     updateChrome();
     var backoff = feedFails <= 1 ? 4000 : feedFails === 2 ? 8000 : 15000;
     aircraftRetryAt = Date.now() + backoff;
+    if (wasForced) forcedViewportScan = freeMap && !followHex;
     schedule(backoff);
   });
 }
@@ -2200,33 +2203,39 @@ function updateConnectionText() {
 }
 
 function updateChrome() {
-  updateRangeReadouts();
-  $('btn-home').textContent = S.home ? 'Home' : 'Set home location';
-  $('btn-mode').textContent = S.photo ? 'Map: Photo' : 'Map: Radar';
-  $('btn-alert').classList.toggle('on', !!(S.alerts & 1));
-  $('btn-emrg').classList.toggle('on', !!(S.alerts & 2));
-  $('btn-wx').classList.toggle('on', !!S.rain);
-  $('btn-rain').innerHTML = !S.rain ? 'Weather radar<br>Off' : S.rain === 1 ? 'Weather radar<br>On (45%)' : 'Weather radar<br>On (75%)';
-  $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
-  updateConnectionText();
-  var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
-  $('home-current').textContent = 'Current home: ' + homeLine;
-  $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
-  updateTrafficText();
-  var lbs = document.querySelectorAll('.layer');
-  for (var i = 0; i < lbs.length; i++) lbs[i].classList.toggle('on', !!(S.layers & (1 << i)));
-  updateFollowChip();
-  var detOpen = !$('detail-panel').classList.contains('hidden'), wxOpen = !$('weather-panel').classList.contains('hidden');
-  document.body.classList.toggle('controls-open', controlsOpen);
-  document.body.classList.toggle('following', !!followHex);
-  document.body.classList.toggle('sheet-open', detOpen || wxOpen);
-  if (detOpen || wxOpen) {
-    var sh = (detOpen ? $('detail-panel') : $('weather-panel')).offsetHeight;
-    document.body.style.setProperty('--sheet-h', sh + 'px');
+  chromeBatchDepth++;
+  try {
+    updateRangeReadouts();
+    $('btn-home').textContent = S.home ? 'Home' : 'Set home location';
+    $('btn-mode').textContent = S.photo ? 'Map: Photo' : 'Map: Radar';
+    $('btn-alert').classList.toggle('on', !!(S.alerts & 1));
+    $('btn-emrg').classList.toggle('on', !!(S.alerts & 2));
+    $('btn-wx').classList.toggle('on', !!S.rain);
+    $('btn-rain').innerHTML = !S.rain ? 'Weather radar<br>Off' : S.rain === 1 ? 'Weather radar<br>On (45%)' : 'Weather radar<br>On (75%)';
+    $('btn-controls').textContent = controlsOpen ? 'Done' : 'Controls';
+    updateConnectionText();
+    var homeLine = S.home ? (S.homeLabel || (S.home.lat.toFixed(4) + ', ' + S.home.lon.toFixed(4))) : 'No home location set';
+    $('home-current').textContent = 'Current home: ' + homeLine;
+    $('home-confirm').textContent = S.home ? ('Current home: ' + homeLine) : '';
+    updateTrafficText();
+    var lbs = document.querySelectorAll('.layer');
+    for (var i = 0; i < lbs.length; i++) lbs[i].classList.toggle('on', !!(S.layers & (1 << i)));
+    updateFollowChip();
+    var detOpen = !$('detail-panel').classList.contains('hidden'), wxOpen = !$('weather-panel').classList.contains('hidden');
+    document.body.classList.toggle('controls-open', controlsOpen);
+    document.body.classList.toggle('following', !!followHex);
+    document.body.classList.toggle('sheet-open', detOpen || wxOpen);
+    if (detOpen || wxOpen) {
+      var sh = (detOpen ? $('detail-panel') : $('weather-panel')).offsetHeight;
+      document.body.style.setProperty('--sheet-h', sh + 'px');
+    }
+    show($('setup'), !S.home);
+    syncPanels();
+    syncChoiceButtons();
+  } finally {
+    chromeBatchDepth--;
   }
-  show($('setup'), !S.home);
-  syncPanels();
-  syncChoiceButtons();
+  if (!chromeBatchDepth && typeof syncHudRepaint === 'function') syncHudRepaint();
 }
 function syncPanels() {
   var sel = !!(selected && aircraft[selected]);
@@ -2877,7 +2886,7 @@ function resetRangeLayers() {
   wxGridKey = ''; metarKey = '';
 }
 function setRange(r) {
-  cancelMapHold();
+  clearMapContacts();
   clearForcedViewportScan('setRange');
   S.range = validRange(r);
   invalidateGestureRequests();

@@ -132,8 +132,8 @@ function startServer() {
       let res = await get('/api/adsb?lat=32&lon=-111&dist=63');
       assert.equal(res.status, 429); assert.equal(res.retry, '44');
       res = await get('/api/adsb?lat=32&lon=-111&dist=64');
-      assert.equal(res.status, 200); assert.equal(res.retry, '31', 'secondary quota hold rides on tertiary success');
-      passes.push('#2 tertiary 429 keeps Retry-After; secondary 429 hold kept on tertiary success');
+      assert.equal(res.status, 200); assert.equal(res.retry, null, 'secondary quota hold omitted on healthy tertiary success');
+      passes.push('#2 tertiary 429 keeps Retry-After; healthy tertiary success omits secondary Retry-After');
       res = await get('/tiles/eox/9/1/0.jpg');
       assert.equal(res.status, 200);
       const px = await page.evaluate(async b64 => { const img = new Image(); img.src = 'data:image/jpeg;base64,' + b64; await img.decode(); const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; const g = c.getContext('2d'); g.drawImage(img, 0, 0); return [img.width, ...g.getImageData(128, 128, 1, 1).data]; }, res.b64);
