@@ -11,6 +11,10 @@ var MIN_MAP_RANGE = 2.5, MAX_MAP_RANGE = 2500; /* 0.25–250 NM display radius; 
 var ALT_LABELS = ['ALL', '< 5k ft', '< 10k ft', '10k-30k ft', '> 30k ft'];
 var RING_COLORS = [{ name: 'White', rgb: '#ffffff' }, { name: 'Cyan', rgb: '#55eaff' },
                    { name: 'Green', rgb: '#8cff7e' }, { name: 'Amber', rgb: '#ffc45b' }];
+/* Airport markers: index 0 keeps the flight-category colors (VFR/MVFR/IFR/LIFR); others are one fixed color. */
+var AIRPORT_COLORS = [{ name: 'Category', rgb: null }, { name: 'Cyan', rgb: '#55eaff' }, { name: 'White', rgb: '#ffffff' },
+                      { name: 'Green', rgb: '#8cff7e' }, { name: 'Amber', rgb: '#ffc45b' },
+                      { name: 'Yellow', rgb: '#fff35c' }, { name: 'Magenta', rgb: '#ff5cf0' }];
 var SYMBOL_NAMES = ['Unknown type', 'Light (A1-A2)', 'Large (A0, A3-A4)', 'Heavy (A5)', 'Fighter / high perf (A6)',
   'Rotorcraft (A7)', 'Glider / balloon (B1-B4)', 'UAV / drone (B6)', 'Ground vehicle (C0-C2)', 'Obstruction / space (C3-C4, B7)'];
 var REPORT_TABS = ['metar', 'taf', 'atis', 'asos', 'awos'];
@@ -90,12 +94,18 @@ function validRange(v) {
 
 /* ---------------------------------------------------------------- persisted settings */
 var S = { home: null, homeLabel: '', range: 250, photo: false, theme: 0, ring: 0, ringRgb: null, alt: 0,
-          alerts: 3, layers: 0, rain: 0, favorites: [] };
+          alerts: 3, layers: 0, rain: 0, favorites: [], airport: 0 };
 try {
   var saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
   if (saved && typeof saved === 'object') { for (var k in S) { if (saved[k] !== undefined) S[k] = saved[k]; } }
 } catch (e) { /* ignore corrupt storage */ }
 S.range = validRange(S.range);
+S.airport = Number.isInteger(S.airport) && S.airport >= 0 && S.airport < AIRPORT_COLORS.length ? S.airport : 0;
+function airportColor() { return AIRPORT_COLORS[S.airport] ? AIRPORT_COLORS[S.airport].rgb : null; }
+/* Airport markers are wanted for the Airports layer, and whenever the Sectional chart (which prints
+   airport symbols) is selected, so airports can stay visible after the chart fades at high zoom. */
+function airportMarkersWanted() { return !!((S.layers & 16) || (S.layers & 32)); }
+function drawAirportMarkers() { return !!((S.layers & 16) || ((S.layers & 32) && sectionalFade < 0.99)); }
 function persist() { try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); } catch (e) { /* private mode */ } }
 
 /* ---------------------------------------------------------------- runtime state */
@@ -953,7 +963,7 @@ function releasePendingMapWeather() {
   if (!panWeatherPending) return;
   panWeatherPending = false;
   if (S.layers & FORECAST_LAYERS) fetchWxGrid();
-  if (S.layers & 16) fetchMetars();
+  if (airportMarkersWanted()) fetchMetars();
 }
 function providerLagMs(stamp, received) {
   if (typeof stamp !== 'number' || !Number.isFinite(stamp)) return 0;
@@ -1245,6 +1255,17 @@ function fetchMetars() {
   var requestId = ++metarRequestId;
   var halfNm = S.range / 10 * 1.8;
   var dLat = halfNm / 60, dLon = halfNm / (60 * Math.max(0.1, Math.cos(view.lat * D2R)));
+  /* Airports: cover the whole visible viewport (+40 px margin), not just 1.8 radii; on a tall
+     portrait phone the screen reaches ~2.7 radii above/below centre, so a refetch after zooming
+     dropped airports that were still on screen. */
+  if (W > 0 && H > 0) {
+    var metarPpn = pxPerNm();
+    if (metarPpn > 0) {
+      dLat = Math.max(dLat, ((H / 2 + 40) / metarPpn) / 60);
+      dLon = Math.max(dLon, ((W / 2 + 40) / metarPpn) / (60 * Math.max(0.1, Math.cos(view.lat * D2R))));
+    }
+  }
+  dLat = Math.max(dLat, 0.01); dLon = Math.max(dLon, 0.01);
   var area = metarQueryArea = weatherArea(dLat, dLon);
   var paths = metarBounds(view.lat, view.lon, dLat, dLon);
   var halves = new Array(paths.length);
@@ -1285,7 +1306,7 @@ function fetchMetars() {
     }));
   }).then(publish, publish).finally(function () {
     metarGroup = null;
-    if (metarQueued) { metarQueued = false; if (S.layers & 16) fetchMetars(); }
+    if (metarQueued) { metarQueued = false; if (airportMarkersWanted()) fetchMetars(); }
   });
 }
 function fetchRain() {
@@ -1913,7 +1934,7 @@ function drawAircraft() {
 
 function drawWx() {
   var on = S.layers;
-  if (!(on & 31)) return;
+  if (!(on & 31) && !drawAirportMarkers()) return;
   ctx.save();
   ctx.font = '600 12px -apple-system, Helvetica, Arial, sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -1943,13 +1964,15 @@ function drawWx() {
       }
     }
   }
-  if ((on & 16) && metars && !metarFailed && weatherAreaContainsCenter(metarSourceArea)) {
+  /* Airports: draw every fresh station inside the viewport at every zoom level; a failed or
+     out-of-area refresh no longer hides stations that are still on screen. */
+  if (drawAirportMarkers() && metars) {
     for (var m = 0; m < metars.length; m++) {
       var s = metars[m];
       if (!Number.isFinite(s.lat) || !Number.isFinite(s.lon) || !weatherFresh(s.sourceAt, 5400000)) continue;
       var q = project(s.lat, s.lon);
       if (q.x < -30 || q.y < -30 || q.x > W + 30 || q.y > H + 30) continue;
-      var col = s.fltCat === 'VFR' ? '#22c55e' : s.fltCat === 'MVFR' ? '#3b82f6' : s.fltCat === 'IFR' ? '#ef4444' : s.fltCat === 'LIFR' ? '#d946ef' : '#9ca3af';
+      var col = airportColor() || (s.fltCat === 'VFR' ? '#22c55e' : s.fltCat === 'MVFR' ? '#3b82f6' : s.fltCat === 'IFR' ? '#ef4444' : s.fltCat === 'LIFR' ? '#d946ef' : '#9ca3af');
       ctx.beginPath(); ctx.arc(q.x, q.y, 9, 0, 2 * Math.PI); ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.stroke();
       ctx.beginPath(); ctx.arc(q.x, q.y, 3, 0, 2 * Math.PI); ctx.fillStyle = col; ctx.fill();
       ctx.fillStyle = col; ctx.fillText(s.icaoId || '', q.x, q.y - 19);
@@ -2295,6 +2318,8 @@ function syncChoiceButtons() {
   for (var t = 0; t < tb.length; t++) tb[t].classList.toggle('on', +tb[t].getAttribute('data-theme') === S.theme);
   var cb = document.querySelectorAll('[data-ring]');
   for (var c = 0; c < cb.length; c++) cb[c].classList.toggle('on', !S.ringRgb && +cb[c].getAttribute('data-ring') === S.ring);
+  var pb = document.querySelectorAll('[data-airport]');
+  for (var pbi = 0; pbi < pb.length; pbi++) pb[pbi].classList.toggle('on', +pb[pbi].getAttribute('data-airport') === S.airport);
 }
 
 // Keep only a display-safe registration already present in the live feed.
@@ -2945,6 +2970,13 @@ function buildLegend() {
     b.addEventListener('click', function () { S.ring = i; S.ringRgb = null; persist(); updateChrome(); });
     $('ring-options').appendChild(b);
   });
+  if ($('airport-options')) AIRPORT_COLORS.forEach(function (ac, i) {
+    var b = document.createElement('button'); b.className = 'btn ring-swatch airport-swatch'; b.setAttribute('data-airport', i);
+    b.textContent = ac.name;
+    b.style.background = ac.rgb || 'linear-gradient(90deg, #22c55e 0 25%, #3b82f6 25% 50%, #ef4444 50% 75%, #d946ef 75% 100%)';
+    b.addEventListener('click', function () { S.airport = i; persist(); updateChrome(); });
+    $('airport-options').appendChild(b);
+  });
 }
 function resetRangeLayers() {
   /* Zoom changes spatial weather keys, not the global radar catalog. */
@@ -3060,7 +3092,7 @@ document.querySelectorAll('.layer').forEach(function (b) {
     if (S.layers & CLOUD_LAYER) observedCloud.refresh();
     if (S.layers & PRECIP_LAYER) observedPrecip.refresh();
     if (S.layers & FORECAST_LAYERS) fetchWxGrid();
-    if (S.layers & 16) fetchMetars();
+    if (airportMarkersWanted()) fetchMetars();
     updateChrome();
     rearmWeatherPill();
   });
@@ -3201,8 +3233,10 @@ function invalidateGestureRequests() {
   clearTimeout(pollTimer);
   ++panWeatherGeneration;
   wxGridKey = ''; metarKey = '';
-  wxGrid = null; metars = null;
-  wxQueryArea = wxSourceArea = metarQueryArea = metarSourceArea = null;
+  wxGrid = null;
+  /* Airports: keep the last METAR stations through zoom/pan; drawWx draws each one that is
+     inside the current viewport, and the settled refetch replaces them with fresh data. */
+  wxQueryArea = wxSourceArea = metarQueryArea = null;
   wxGridFailed = false; metarFailed = false;
 }
 function clearMapContacts() {
@@ -3467,7 +3501,7 @@ function refreshVisibleWeather() {
   if (S.layers & CLOUD_LAYER) observedCloud.refresh();
   if (S.layers & PRECIP_LAYER) observedPrecip.refresh();
   if (S.layers & FORECAST_LAYERS) fetchWxGrid();
-  if (S.layers & 16) fetchMetars();
+  if (airportMarkersWanted()) fetchMetars();
   if (station && !reportInvalid && controlsOpen && !$('weather-panel').classList.contains('hidden') &&
       Date.now() - reportRequestedAt >= 120000) showReport();
 }
