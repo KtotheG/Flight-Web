@@ -522,6 +522,7 @@ def _validate_adsb_json(body):
 # contacting it) until the hold expires, while healthy providers keep serving.
 _provider_quota_until = {}
 _provider_quota_lock = threading.Lock()
+_provider_quota_notices = {}  # provider key -> (deadline, compact notices, overflow)
 LOCAL_CAPACITY_DETAILS = ("inflight cap", "active body budget")
 
 
@@ -556,6 +557,27 @@ def _note_provider_quota(url, retry_after):
             _provider_quota_until[key] = until
 
 
+def _store_provider_notices(url, notices):
+    key = _provider_key(url)
+    compact = _PrivacyNotices()
+    compact.extend([dict(n) for n in (notices or [])][:512])
+    compact.overflow = bool(getattr(notices, "overflow", False))
+    with _provider_quota_lock:
+        _provider_quota_notices[key] = (_provider_quota_until.get(key, 0), compact)
+
+
+def _cooldown_provider_notices(url):
+    key = _provider_key(url)
+    with _provider_quota_lock:
+        item = _provider_quota_notices.get(key)
+        if item is None:
+            return None
+        if time.monotonic() >= _provider_quota_until.get(key, 0):
+            _provider_quota_notices.pop(key, None)
+            return None
+        return item[1]
+
+
 def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=False):
     """GET (or POST if data) with a small in-memory TTL cache. Returns (status, ctype, body)."""
     group = _cache_group.get()
@@ -569,7 +591,11 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
     if honor_quota:
         held = _provider_quota_remaining(url)
         if held > 0:
-            raise Bad("too many requests", 429, "aircraft provider quota", str(int(math.ceil(held))))
+            held_error = Bad("too many requests", 429, "aircraft provider quota", str(int(math.ceil(held))))
+            held_notices = _cooldown_provider_notices(url) if group == "aircraft" else None
+            if held_notices is not None:
+                held_error.privacy_notices = held_notices
+            raise held_error
     if not _acquire():
         raise Bad("too many requests", 429, "inflight cap")
     # Reserve body staging and final-copy allowances before reading. A
@@ -639,6 +665,8 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                         parts429 = []
                         break
                 quota_body = b"".join(parts429)
+                parts429 = []
+                del parts429
             except Exception:
                 quota_body = None
         e.close()
@@ -656,6 +684,8 @@ def fetch(url, ttl=0, data=None, headers=None, max_bytes=MAX_BYTES, honor_quota=
                     quota.privacy_notices = _privacy_notices(quota_body)
                 except Exception as exc:
                     print("privacy notice extraction failed:", type(exc).__name__, file=sys.stderr)
+                _store_provider_notices(url, quota.privacy_notices)
+            quota_body = None
             raise quota from None
         if e.code == 204 and group != "aircraft":
             result = (204, "application/json", b"")
@@ -855,7 +885,16 @@ def api_adsb(p):
                 if e.status == 429:
                     # Deliver the revocations, but keep the backup provider quota
                     # backoff: the browser honours Retry-After on this 200.
-                    return (200, "application/json", body, source, e.retry_after or "60")
+                    # Qodex PR #15 round 3: when both backups are quota limited, e.retry_after is
+                    # the longer of the two backup holds. If the privacy-only response is labelled
+                    # airplanes.live and airplanes.live itself returned the 429, report only
+                    # airplanes.live's own hold, never a longer adsb.fi hold. Every other
+                    # labelled source keeps the existing hold.
+                    hold = e.retry_after or "60"
+                    if (source == "airplanes.live" and getattr(e, "provider", None) != "airplanes.live"
+                            and getattr(backup_error, "status", None) == 429):
+                        hold = backup_error.retry_after or "60"
+                    return (200, "application/json", body, source, hold)
                 if e.status == 502:
                     # Neither leg has a usable scan, but a leg carried
                     # restriction notices. Deliver them without a source time so

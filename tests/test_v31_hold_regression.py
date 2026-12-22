@@ -144,15 +144,23 @@ class QuotaTests(ThreeLegRelay, unittest.TestCase):
         # v33 follow-up: secondary 300 s then tertiary 10 s keeps 300 s, and the reverse order too.
         for second, third in (("300", "10"), ("10", "300")):
             with self.subTest(second=second, third=third):
+                server._provider_quota_until.clear()
+                server._provider_quota_notices.clear()
                 result, calls = self.relay(lambda: _Response(b"", 204), quota("api.airplanes.live", second),
                                            quota("opendata.adsb.fi", third))
+                self.assertIn('api.airplanes.live', calls)
+                self.assertIn('opendata.adsb.fi', calls)
                 self.assertIsInstance(result, server.Bad)
                 self.assertEqual((result.status, result.retry_after), (429, "300"))
         # Same with restriction notices delivered on a 200.
         for second, third in (("300", "10"), ("10", "300")):
             with self.subTest(notices=True, second=second, third=third):
-                result, _ = self.relay(untimed({"hex": "AAA001", "dbFlags": 8}), quota("api.airplanes.live", second),
+                server._provider_quota_until.clear()
+                server._provider_quota_notices.clear()
+                result, calls = self.relay(untimed({"hex": "AAA001", "dbFlags": 8}), quota("api.airplanes.live", second),
                                        quota("opendata.adsb.fi", third))
+                self.assertIn('api.airplanes.live', calls)
+                self.assertIn('opendata.adsb.fi', calls)
                 self.assertNotIsInstance(result, server.Bad)
                 self.assertEqual((result[0], result[4]), (200, "300"))
 

@@ -37,6 +37,10 @@ function allowedOrigins(env) {
     }
     try {
       const u = new URL(item);
+      if (u.username || u.password || (u.pathname !== "/" && u.pathname !== "") || u.search || u.hash) {
+        warnInvalidOrigin(item);
+        continue;
+      }
       if ((u.protocol === "https:" || u.protocol === "http:") && u.origin !== "null") {
         out.push(u.origin.toLowerCase());
       } else {

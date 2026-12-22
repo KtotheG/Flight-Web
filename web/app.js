@@ -967,7 +967,7 @@ function poll(ticket) {
       leaves feedOk/aircraftRetryAt unchanged) is a hard hold a gesture cannot bypass. */
   /* v35 Qodex PR #13: an eligible forced gesture scan waits only for the hard hold
      and failure backoff, never the longer fallback hold, and stays pending until it starts. */
-  if (forcedViewportScan && feedOk && now >= aircraftRetryAt) {
+  if (forcedViewportScan && now >= aircraftRetryAt) {
     if (now >= adsbHardHoldUntil) { retryAt = 0; forcedViewportScan = false; }
     else retryAt = Math.max(adsbHardHoldUntil, aircraftRetryAt);
   }
@@ -1036,12 +1036,13 @@ function schedule(ms) {
   if (!panWeatherPending) {
     var quotaHoldUntil = adsbRetryUntil;
     /* v35 Qodex PR #13: a pending eligible forced scan is not postponed to the fallback hold. */
-    if (forcedViewportScan && feedOk) quotaHoldUntil = Math.min(quotaHoldUntil, adsbHardHoldUntil);
+    if (forcedViewportScan) quotaHoldUntil = Math.min(quotaHoldUntil, adsbHardHoldUntil);
     ms = Math.max(ms, quotaHoldUntil - Date.now());
   }
   // Browsers clamp oversized timer values to a short delay. Keep long provider
   // holds intact by waking at a bounded interval and rechecking in poll().
   pollTimer = setTimeout(function () { pollTimer = null; poll(ticket); }, Math.min(ms, 86400000));
+  pollTimerDueAt = Date.now() + Math.min(ms, 86400000);
 }
 
 /* ---------------------------------------------------------------- alerts (flight_alert_scan parity) */
@@ -1555,7 +1556,7 @@ function drawSectional() {
   /* v35 review: never fade the chart out where the satellite base is missing or
      still loading; otherwise the basemap shows dark gaps until imagery arrives. */
   if (sectionalFade < 1 && !(photoViewport && photoViewport.missing === 0 &&
-      photoViewport.lower === 0 && photoViewport.ready > 0)) sectionalFade = 1;
+      photoViewport.lower === 0 && photoViewport.ready > 0 && !photoViewport.detailLimited)) sectionalFade = 1;
   if (sectionalFade <= 0.01) return;
   ctx.save();
   drawTileLayer('sec', function (z, x, y) { return API + '/tiles/sectional/' + z + '/' + y + '/' + x; }, 8, 12, (S.photo ? 0.72 : 0.85) * sectionalFade, null);
@@ -2099,13 +2100,13 @@ function recoverUnscannedViewport() {
   if (pollTimer == null) { pollTimerStaleSince = 0; pollTimerObserved = null; }
   else if (pollTimerObserved !== pollTimer || !pollTimerStaleSince) {
     pollTimerObserved = pollTimer; pollTimerStaleSince = now; return;
-  } else if (now - pollTimerStaleSince < 4000) return;
+  } else if (pollTimerDueAt > 0 ? now < pollTimerDueAt + 4000 : now - pollTimerStaleSince < 4000) return;
   if (now - lastCoverageRecoveryAt < 3000) return;
   lastCoverageRecoveryAt = now;
   panWeatherPending = true;
   schedule(0);
 }
-var pollTimerStaleSince = 0, pollTimerObserved = null;
+var pollTimerStaleSince = 0, pollTimerObserved = null, pollTimerDueAt = 0;
 
 function visibleCount(now) {
   var n = 0, frame = mapFrameBounds(), span = aircraftSpan();
