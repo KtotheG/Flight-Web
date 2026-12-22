@@ -34,6 +34,7 @@ function show(el, on) {
     document.body.classList.toggle('v31-sheet-open', !$('detail-panel').classList.contains('hidden') || !$('weather-panel').classList.contains('hidden'));
   if (el.id === 'legend') document.body.classList.toggle('v31-overlay-open', !!on);
   if (changed && el.id === 'setup') syncSetupModal(el, on);
+  if (typeof syncHudRepaint === 'function') syncHudRepaint();
   if (changed && !on && (el.id === 'settings' || el.id === 'setup')) cancelHomeChoice(el.id);
   if (changed && el.id === 'settings') syncSettingsModal(el, on);
 }
@@ -582,6 +583,7 @@ function updateCoverageReadout() {
   var label = $('map-coverage');
   if (label.textContent !== parts.join(' · ')) label.textContent = parts.join(' · ');
   show(label, parts.length > 0);
+  if (typeof syncHudRepaint === 'function') syncHudRepaint();
 }
 
 /* ---------------------------------------------------------------- solar day/night (NOAA approximation, as core_solar) */
@@ -1947,6 +1949,17 @@ function frame(now) {
     requestAnimationFrame(frame);
     return;
   }
+  paintLiveMap();
+  requestAnimationFrame(frame);
+}
+
+var hudPainting = false;
+function paintLiveMap() {
+  hudPainting = true;
+  try { paintLiveMapLayers(); } finally { hudPainting = false; }
+  hudPaintedSignature = hudObstacleSignature();
+}
+function paintLiveMapLayers() {
   drawBasemap();
   drawSectional();
   observedCloud.draw();
@@ -1956,10 +1969,87 @@ function frame(now) {
   drawRings();
   drawWx();
   drawTrails();
-  drawAircraft();
+  /* v35 MSI run 51010641680: the floating HUD (map-coverage text/visibility, FREE MAP
+     chip, banner) used to be updated AFTER drawAircraft() placed the callsign labels,
+     so a pill that grew or appeared (e.g. "Satellite coverage incomplete (loading)" ->
+     "(unavailable)") could cover a label that was placed against the previous pill
+     until the next frame. Settle the HUD first, and read the coverage pill every frame
+     (it follows photoViewport computed by drawBasemap above and is not subject to the
+     500 ms text throttle), so labels always avoid the HUD geometry that is painted. */
   updateDynamicText();
-  requestAnimationFrame(frame);
+  updateCoverageReadout();
+  drawAircraft();
 }
+
+/* v35 MSI run 51010641680 (second cause): floating HUD controls also change outside the
+   animation frame, e.g. the pan pointermove that enters FREE MAP calls updateChrome(),
+   which shows "FREE MAP · Home" and pushes #map-coverage down over labels placed while it
+   sat higher. The browser paints that DOM change before the next animation frame, so the
+   stale labels were visible under the moved pill. Observe the HUD controls and, when their
+   geometry/visibility signature differs from the one the labels were placed against,
+   repaint the live map synchronously (microtask, before paint) so labels are re-placed
+   against the HUD that is actually shown. */
+var hudPaintedSignature = null, hudRepaintQueued = false, hudRepaintCount = 0;
+function hudObstacleSignature() {
+  var parts = [];
+  try {
+    for (var i = 0; i < HUD_OBSTACLE_IDS.length; i++) {
+      var el = document.getElementById(HUD_OBSTACLE_IDS[i]);
+      if (!el || !el.getBoundingClientRect) { parts.push('-'); continue; }
+      var hidden = (el.classList && (el.classList.contains('hidden') || el.classList.contains('weather-pill-faded'))) ||
+        (el.parentElement && el.parentElement.classList && el.parentElement.classList.contains('hidden'));
+      var r = el.getBoundingClientRect();
+      parts.push(hidden ? 'h' : [Math.round(r.left * 2), Math.round(r.top * 2), Math.round(r.width * 2), Math.round(r.height * 2)].join(','));
+    }
+    parts.push(document.body && document.body.classList ? String(document.body.classList.contains('controls-open')) : '');
+  } catch (e) { return null; }
+  return parts.join('|');
+}
+function hudChangedSincePaint() {
+  if (replay || hudPaintedSignature === null || !ctx) return false;
+  var sig = hudObstacleSignature();
+  return sig !== null && sig !== hudPaintedSignature;
+}
+function repaintForHudChange() {
+  hudRepaintQueued = false;
+  if (!hudChangedSincePaint()) return;
+  hudRepaintCount++;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  paintLiveMap();
+}
+/* Called synchronously right after code changes a HUD control, so the repaint happens in
+   the same task as the DOM change (before MutationObserver records and before paint). */
+function syncHudRepaint() {
+  if (hudPainting || !hudChangedSincePaint()) return;
+  repaintForHudChange();
+}
+function queueHudRepaint() {
+  if (hudPainting) return;
+  if (hudRepaintQueued || !hudChangedSincePaint()) return;
+  hudRepaintQueued = true;
+  if (typeof queueMicrotask === 'function') queueMicrotask(repaintForHudChange);
+  else Promise.resolve().then(repaintForHudChange);
+}
+function observeHudObstacles() {
+  if (typeof MutationObserver !== 'function' || typeof document === 'undefined' || !document.body) return;
+  var mo = new MutationObserver(queueHudRepaint);
+  var opts = { attributes: true, childList: true, characterData: true, subtree: true };
+  for (var i = 0; i < HUD_OBSTACLE_IDS.length; i++) {
+    var el = document.getElementById(HUD_OBSTACLE_IDS[i]);
+    if (el) mo.observe(el, opts);
+  }
+  var live = document.getElementById('live-hud');
+  if (live) mo.observe(live, opts);
+  mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  if (typeof ResizeObserver === 'function') {
+    var ro = new ResizeObserver(queueHudRepaint);
+    for (var j = 0; j < HUD_OBSTACLE_IDS.length; j++) {
+      var e2 = document.getElementById(HUD_OBSTACLE_IDS[j]);
+      if (e2) ro.observe(e2);
+    }
+  }
+}
+observeHudObstacles();
 
 /* ---------------------------------------------------------------- chrome text */
 var lastTextTick = 0;
@@ -3243,6 +3333,7 @@ function revealWeatherPill() {
       weatherPillHideTimer = null;
       pill.classList.remove('weather-pill-fading');
       pill.classList.add('weather-pill-faded');
+      if (typeof syncHudRepaint === 'function') syncHudRepaint(); /* faded pill is no longer a HUD obstacle */
     }, WEATHER_PILL_FADE_MS);
   }, WEATHER_PILL_MS);
 }
@@ -3252,6 +3343,7 @@ function syncWeatherPillFade(visible, message) {
     weatherPillKey = null;
     var pill = $('weather-data-pill');
     if (pill && pill.classList) { pill.classList.remove('weather-pill-fading'); pill.classList.remove('weather-pill-faded'); }
+    if (typeof syncHudRepaint === 'function') syncHudRepaint();
     return;
   }
   var key = weatherPillModeKey() + '|' + message;
