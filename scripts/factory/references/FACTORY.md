@@ -1,0 +1,44 @@
+# FACTORY.md — Project Factory Override (Factory Pin: v4.5 Final)
+
+Thin local override for one project. It may tighten the master Factory v4.5 Final floors, never loosen them.
+Precedence: Owner spend/safety/kill-switch > Tier-0 circuit breakers > Master security & merge floors > Project DONE MEANS > Master defaults > this file.
+
+## Identity
+- **Repository:** `<owner>/<repo>`
+- **Factory Pin:** v4.5 Final
+- **Base branch:** `main`
+- **Staging branch:** `<staging-branch>`  **Live branch:** `<live-branch>`
+- **Lead orchestrator identity:** `<lead-agent>` (non-admin where server rulesets exist)
+
+## Runners (free self-hosted only; zero hosted-minute CI)
+| Lane | Runner | Label |
+| --- | --- | --- |
+| CI / gates | `<local-ci-runner>` | `flight-local` (MSI) or repository variable `FACTORY_CI_LABEL` |
+| Control / watchdog | `<control-runner>` | `flight-control` |
+| Local model | `<local-ai-runner>` | `flight-ai` or repository variable `FACTORY_AI_LABEL` |
+
+- **Local model:** `qwen2.5-coder:7b` (MSI RTX 2060 6 GB) unless `FACTORY_AUDIT_MODEL` names another allowlisted model.
+- If this repository has no self-hosted runner, do not register runners or change repository settings without owner approval. Workflows stay prepared for the self-hosted lanes and activation-bearing workflows land disabled.
+
+## Independent reviewers (required allowlist)
+- **Reviewer logins:** `<reviewer-login-1>,<reviewer-login-2>`
+- A CLEAR counts only as a structured line `VERDICT: CLEAR` by an allowlisted reviewer on the exact head SHA. A later non-CLEAR review on that SHA by an allowlisted reviewer cancels it. Substring matches such as `UNCLEAR` never count.
+
+## Required check
+- `Lenses 1-5: Trusted Base Gates, Required Tests & Bound CI Receipt` (candidate-ci job name), unless overridden with `--required-check`.
+
+## Paid-minute budget
+- **Budget period:** `<day|week|month>`
+- **Paid-minute budget:** `<N>` minutes of GitHub-hosted runner time plus `<M>` paid orchestrator/API units, both defaulting to 0 hosted minutes.
+- **Measurement:** hosted minutes = sum of `billable` milliseconds reported by `GET /repos/<owner>/<repo>/actions/runs/{run_id}/timing` for runs whose jobs used a GitHub-hosted runner label (`ubuntu-*`, `windows-*`, `macos-*`), divided by 60000 and rounded up per job. Self-hosted runner time is free and is not counted. Paid orchestrator usage is the owner-visible usage meter for the period.
+- **Tiers:** Green < 60%, Yellow 60–80%, Red > 80% of the budget.
+- **paid_escalation:** `false` (default). The controller refuses `--paid-escalation` while this is false.
+
+## Earned automerge
+- Unlocked only by controller-verified evidence: `proof.blocked >= 1` and `proof.clean_merges >= 3`. Manual `record-proof` never counts. Handwritten receipt files are never trusted.
+
+## Activation
+- Activation-bearing workflows (watchdog, schedules, workers) land disabled where the base cannot be server-pinned.
+
+## Project-specific tightenings
+- <none>

@@ -1,0 +1,197 @@
+name: Factory Two-Job Isolated AI Worker (v4.5 Final - local Aider + Ollama, zero write token)
+
+# Commissioning notes:
+# - workflow_dispatch only runs a workflow that exists on the repository DEFAULT branch.
+#   Install this file on the default branch through a reviewed PR before relying on dispatch.
+#   Live pilot finding: a push-triggered workflow on a non-default branch does run, but only
+#   when the pushed commit changes a path listed in its paths filter.
+# - Job 1 holds NO write token. It runs the local model and uploads a patch artifact.
+# - Job 2 validates the artifact and uploads the validated commit as a git bundle
+#   (worker-candidate-<assignment_id>) so the controller can fetch it and open the PR. It never pushes to base.
+# - Runner labels default to the MSI lanes (flight-ai, flight-local); override with repository variables
+#   FACTORY_AI_LABEL / FACTORY_CI_LABEL on other hosts.
+# - Opening the PR is the controller's job. If a workflow must open PRs itself, the repository
+#   setting "Allow GitHub Actions to create and approve pull requests" has to be enabled;
+#   otherwise gh pr create fails with "GitHub Actions is not permitted to create or approve
+#   pull requests" (observed in the live pilot). Prefer the controller opening the PR.
+# - Aider is invoked as `aider`; if it is installed through uv on the runner, set
+#   AIDER_CMD to the full launcher, e.g. "<uv> tool run --from aider-chat --python 3.12 aider".
+
+on:
+  workflow_dispatch:
+    inputs:
+      assignment_id:
+        description: 'Durable assignment ID'
+        required: true
+      base_branch:
+        description: 'Target base branch'
+        required: false
+        default: 'main'
+      issue_number:
+        description: 'Issue number the worker must fix'
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: worker-${{ github.event.inputs.assignment_id }}
+  cancel-in-progress: false
+
+env:
+  OLLAMA_HOST: 127.0.0.1:11435
+  OLLAMA_API_BASE: http://127.0.0.1:11435
+  OLLAMA_CONTEXT_LENGTH: '8192'
+  WORKER_MODEL: qwen2.5-coder:7b
+
+jobs:
+  implement:
+    name: 'Job 1: Local-model patch generation (read-only token, ZERO write)'
+    runs-on: [self-hosted, linux, "${{ vars.FACTORY_AI_LABEL || 'flight-ai' }}"]
+    permissions:
+      contents: read   # required so checkout works on private repositories
+      issues: read     # required to read the assigned issue text
+    timeout-minutes: 30
+    steps:
+      - name: Checkout base read-only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.event.inputs.base_branch }}
+          persist-credentials: false
+
+      - name: Read the assigned issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE" =~ ^[0-9]+$ ]]
+          gh issue view "$ISSUE" --repo "$GITHUB_REPOSITORY" --json number,title,body \
+            --jq '"# Issue \(.number): \(.title)\n\n\(.body)"' > "$RUNNER_TEMP/issue.md"
+          test -s "$RUNNER_TEMP/issue.md"
+
+      - name: Run local Aider + Ollama to write fix, regression test and playbook update
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          git rev-parse HEAD > "$RUNNER_TEMP/base_sha.txt"
+          if ! curl -fsS "http://$OLLAMA_HOST/api/tags" > "$RUNNER_TEMP/tags.json"; then
+            echo "FAIL: local Ollama is not reachable at http://$OLLAMA_HOST" >&2
+            exit 1
+          fi
+          grep -q "\"$WORKER_MODEL\"" "$RUNNER_TEMP/tags.json" || { echo "FAIL: $WORKER_MODEL not installed locally" >&2; exit 1; }
+          MSG="You are fixing the bug described in this issue:
+
+          $(cat "$RUNNER_TEMP/issue.md")
+
+          Rules: change only the source file(s) needed for the fix, add or extend a regression test that fails before the fix and passes after it, and add one DONE MEANS line to the relevant playbooks/*.md file. Do not edit toolbox/, scripts/ gate files, or .github/workflows/. Do not delete tests."
+          # History files live outside the checkout so Aider never dirties the repository tree.
+          ${AIDER_CMD:-aider} --model "ollama_chat/$WORKER_MODEL" \
+            --no-git --yes-always --no-auto-commits --no-pretty \
+            --chat-history-file "$RUNNER_TEMP/aider-chat.md" \
+            --input-history-file "$RUNNER_TEMP/aider-input.md" \
+            --message "$MSG"
+
+      - name: Build and validate patch artifact (never pushes to git)
+        env:
+          ASSIGNMENT: ${{ github.event.inputs.assignment_id }}
+          BASE_BRANCH: ${{ github.event.inputs.base_branch }}
+        run: |
+          set -euo pipefail
+          BASE_SHA="$(cat "$RUNNER_TEMP/base_sha.txt")"
+          # Keep NEW untracked files (for example a new regression test) created by the local model.
+          # Only known tool droppings are removed; never run a blanket git clean here.
+          rm -rf .aider.chat.history.md .aider.input.history .aider.tags.cache.v* .aider*
+          git add -A
+          if git diff --cached --quiet; then echo "FAIL: local model produced no change" >&2; exit 1; fi
+          mapfile -t CHANGED < <(git diff --cached --name-only)
+          for f in "${CHANGED[@]}"; do
+            case "$f" in
+              toolbox/*|scripts/*|.github/workflows/*) echo "FAIL: model modified protected gate/workflow file $f" >&2; exit 1 ;;
+            esac
+          done
+          OUT="$RUNNER_TEMP/worker_out"
+          mkdir -p "$OUT"
+          git diff --cached --binary > "$OUT/candidate.patch"
+          printf '%s\n' "${CHANGED[@]}" > "$OUT/changed_files.txt"
+          SHA256="$(sha256sum "$OUT/candidate.patch" | awk '{print $1}')"
+          printf '{"assignment_id":"%s","base_branch":"%s","base_sha":"%s","model":"%s","patch_sha256":"%s"}\n' \
+            "$ASSIGNMENT" "$BASE_BRANCH" "$BASE_SHA" "$WORKER_MODEL" "$SHA256" > "$OUT/manifest.json"
+          echo "===== LOCAL MODEL DIFF ====="
+          git --no-pager diff --cached
+
+      - name: Upload patch artifact & manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: worker-patch-${{ github.event.inputs.assignment_id }}
+          path: ${{ runner.temp }}/worker_out/
+          retention-days: 3
+
+      - name: Cleanup worker workspace
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/worker_out" "$RUNNER_TEMP/issue.md"
+
+  submit:
+    name: 'Job 2: Patch validation & controller handoff (never pushes to base)'
+    needs: [implement]
+    runs-on: [self-hosted, linux, "${{ vars.FACTORY_CI_LABEL || 'flight-local' }}"]
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Checkout trusted base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.event.inputs.base_branch }}
+          persist-credentials: false
+
+      - name: Download patch artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: worker-patch-${{ github.event.inputs.assignment_id }}
+          path: _worker_in
+
+      - name: Validate manifest checksum, base_sha, apply, run tests, playbook gate
+        env:
+          ASSIGNMENT: ${{ github.event.inputs.assignment_id }}
+        run: |
+          set -euo pipefail
+          CUR_BASE="$(git rev-parse HEAD)"
+          python3 - "$CUR_BASE" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          m = json.loads(Path('_worker_in/manifest.json').read_text())
+          if m['base_sha'] != sys.argv[1]:
+              raise SystemExit(f"FAIL: base_sha drift ({m['base_sha']} != {sys.argv[1]})")
+          got = hashlib.sha256(Path('_worker_in/candidate.patch').read_bytes()).hexdigest()
+          if got != m['patch_sha256']:
+              raise SystemExit('FAIL: patch checksum mismatch')
+          print('OK: manifest base_sha and patch checksum verified.')
+          PY
+          git apply --check _worker_in/candidate.patch
+          git apply _worker_in/candidate.patch
+          if [[ ! -x toolbox/run-unit-tests.sh ]]; then
+            echo 'FAIL: required test harness toolbox/run-unit-tests.sh is missing.' >&2
+            exit 1
+          fi
+          bash toolbox/run-unit-tests.sh
+          git add -A
+          git -c user.name=factory-worker -c user.email=factory-worker@example.invalid commit -q -m "Worker candidate for $ASSIGNMENT"
+          bash toolbox/pr-playbook-gate.sh "$CUR_BASE" HEAD
+          git bundle create "$RUNNER_TEMP/candidate.bundle" HEAD
+          git rev-parse HEAD > "$RUNNER_TEMP/candidate_sha.txt"
+          echo 'OK: candidate validated; controller may fetch the bundle and open the PR branch from this commit.'
+
+      - name: Upload validated candidate commit bundle for the controller
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: worker-candidate-${{ github.event.inputs.assignment_id }}
+          path: |
+            ${{ runner.temp }}/candidate.bundle
+            ${{ runner.temp }}/candidate_sha.txt
+          retention-days: 7
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -rf _worker_in
+          echo "job_status=${{ job.status }}"

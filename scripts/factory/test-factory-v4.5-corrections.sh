@@ -5,6 +5,7 @@ set -uo pipefail
 
 SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUNDLE="$(cd "$SCRIPTS_DIR/.." && pwd)"
+if [[ ! -d "$BUNDLE/references" && -d "$SCRIPTS_DIR/references" ]]; then BUNDLE="$SCRIPTS_DIR"; fi  # installed layout: references/ beside the scripts
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
 PASS=0; FAILN=0; N=0
@@ -163,6 +164,7 @@ grep -q "DEFAULT_REQUIRED_CHECK = 'Lenses 1-5: Trusted Base Gates, Required Test
 grep -q 'run_round_cap' "$SCRIPTS_DIR/control.py" && grep -q "REVIEW ONLY" "$SCRIPTS_DIR/control.py" && c=0 || c=1; ok $c "tick enforces round-cap-gate and skips REVIEW ONLY mirrors" ""
 
 # ---------- 7/8/9 workflows and templates ----------
+SKILLF="$BUNDLE/SKILL.md"; [[ -f "$SKILLF" ]] || SKILLF="$BUNDLE/references/FACTORY-SKILL.md"
 W1="$BUNDLE/references/factory-worker.yml"; W2="$BUNDLE/references/candidate-ci.yml"
 ! grep -Eq '^[[:space:]]*git clean' "$W1" && grep -q 'git add -A' "$W1" && c=0 || c=1; ok $c "factory-worker keeps new untracked files (no git clean)" ""
 grep -q 'candidate.bundle' "$W1" && grep -q 'worker-candidate-' "$W1" && c=0 || c=1; ok $c "factory-worker uploads validated commit bundle for controller" ""
@@ -173,7 +175,7 @@ PC="$(grep -c 'persist-credentials: false' "$W2")"; CO="$(grep -c 'uses: actions
 grep -q 'pull_request.head.sha' "$W2" && c=0 || c=1; ok $c "candidate-ci binds receipt to PR head SHA" ""
 grep -q 'Factory Pin:\*\* v4.5' "$BUNDLE/references/playbook-template.md" && c=0 || c=1; ok $c "playbook template pins Factory v4.5" ""
 [[ -f "$BUNDLE/references/FACTORY.md" ]] && grep -q 'Paid-minute budget' "$BUNDLE/references/FACTORY.md" && c=0 || c=1; ok $c "FACTORY.md template exists with paid-minute budget" ""
-grep -q '6 GB VRAM' "$BUNDLE/SKILL.md" && grep -q 'Paid-minute budget measurement' "$BUNDLE/SKILL.md" && c=0 || c=1; ok $c "SKILL.md covers 6 GB tier and paid-minute measurement" ""
+grep -q '6 GB VRAM' "$SKILLF" && grep -q 'Paid-minute budget measurement' "$SKILLF" && c=0 || c=1; ok $c "SKILL.md covers 6 GB tier and paid-minute measurement" ""
 
 # worker untracked-file behavior, executed for real
 WK="$SCRATCH/wk"; mkdir -p "$WK/tests"; git -C "$WK" init -q -b main; git -C "$WK" config user.email t@e; git -C "$WK" config user.name t
