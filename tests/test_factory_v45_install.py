@@ -20,7 +20,7 @@ class FactoryInstall(unittest.TestCase):
             self.assertTrue(p.stat().st_mode & 0o111, name + " not executable")
 
     def test_pr_gate_workflow_is_self_hosted_and_pinned(self):
-        wf = (ROOT / ".github" / "workflows" / "factory-v45-gates.yml").read_text()
+        wf = (ROOT / ".github" / "workflows-disabled" / "factory-v45-gates.yml.disabled").read_text()
         self.assertIn("flight-local", wf)
         self.assertNotIn("ubuntu-", wf)
         self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", wf)

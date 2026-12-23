@@ -43,3 +43,8 @@ Precedence: Owner spend/safety/kill-switch > Tier-0 circuit breakers > Master se
 
 ## Project-specific tightenings
 - <none>
+
+## Staged workflows (Flight-Web)
+- `.github/workflows-disabled/factory-v45-gates.yml.disabled` and `.github/workflows-disabled/flight-web-tests.yml.disabled` are the self-hosted (`flight-local`) workflows, staged disabled.
+- They were staged outside `.github/workflows/` because the available push credential has no `workflow` scope and this repository has no registered self-hosted runner.
+- To activate: move both files into `.github/workflows/` with the `.yml` suffix, using a credential with `workflow` scope, after a runner that serves this repository exists and the owner approves.
