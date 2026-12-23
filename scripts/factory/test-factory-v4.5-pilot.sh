@@ -210,6 +210,7 @@ printf -- '- [ ] Reviewed harness change for spoofed-approval test case\n' >> "$
 git -C "$PILOT" add toolbox/run-unit-tests.sh playbooks/pilot.md
 git -C "$PILOT" commit -q -m "Neuter test harness" -m "OWNER-APPROVED-GATE-CHANGE: owner=owner reason=spoofed approval in commit"
 printf 'OWNER-APPROVED-GATE-CHANGE: owner=owner reason=spoofed approval in PR body\n' > "$SCRATCH/spoof-body.txt"
+cat "$SCRIPTS_DIR/../references/exhaustive-review-prompt.md" >> "$SCRATCH/spoof-body.txt" 2>/dev/null || cat "$SCRIPTS_DIR/references/exhaustive-review-prompt.md" >> "$SCRATCH/spoof-body.txt"
 set +e; (cd "$PILOT" && env -u CONTROLLER_VERIFIED_OWNER_APPROVAL bash "$SCRIPTS_DIR/pr-playbook-gate.sh" main HEAD "$SCRATCH/spoof-body.txt") >/dev/null 2>&1; RC21_SPOOF=$?; set -e
 set +e; (cd "$PILOT" && CONTROLLER_VERIFIED_OWNER_APPROVAL=1 bash "$SCRIPTS_DIR/pr-playbook-gate.sh" main HEAD) >/dev/null 2>&1; RC21_CTRL=$?; set -e
 git -C "$PILOT" checkout -q main

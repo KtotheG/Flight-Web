@@ -9,6 +9,7 @@ name: Factory v4.5 Final gates (pull requests, self-hosted MSI)
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 permissions:
@@ -61,11 +62,26 @@ jobs:
 
       - name: Fix-the-Playbook gate (protected files, weakened tests, exemption scope)
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          printf '%s\n' "${PR_BODY:-}" > "$RUNNER_TEMP/pr_body.txt"
-          bash "$RUNNER_TEMP/trusted_gates/scripts/factory/pr-playbook-gate.sh" "$BASE_SHA" HEAD "$RUNNER_TEMP/pr_body.txt"
+          G="$RUNNER_TEMP/trusted_gates/scripts/factory/pr-playbook-gate.sh"
+          if [[ "$EVENT_NAME" != "pull_request" || -z "${PR_NUMBER:-}" ]]; then
+            echo "No pull request context ($EVENT_NAME): running the playbook gate without the PR-description review-request check."
+            bash "$G" "$BASE_SHA" HEAD
+            exit $?
+          fi
+          # Read the CURRENT description from the API so an edited description (or a rerun) is checked as it is now.
+          if ! curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+               "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+               | python3 -c 'import json,sys; b=json.load(sys.stdin).get("body"); sys.stdout.write(b or "")' > "$RUNNER_TEMP/pr_body.txt"; then
+            echo "::warning::could not read the current PR description from the API; using the event payload"
+            printf '%s\n' "${PR_BODY:-}" > "$RUNNER_TEMP/pr_body.txt"
+          fi
+          bash "$G" "$BASE_SHA" HEAD "$RUNNER_TEMP/pr_body.txt"
 
       - name: Factory v4.5 Final self-tests (baseline, pilot, corrections)
         run: |
