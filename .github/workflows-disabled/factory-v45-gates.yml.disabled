@@ -1,0 +1,92 @@
+name: Factory v4.5 Final gates (pull requests, self-hosted MSI)
+
+# Runs the corrected Factory v4.5 Final gates on every pull request, on the free MSI
+# self-hosted CI lane (flight-local). Zero GitHub-hosted minutes.
+# Gate scripts are taken from the trusted BASE branch whenever the base already has them,
+# so a pull request cannot grade itself. On the bootstrap PR that first adds them, the
+# candidate copy is used and the job says so.
+# Activation note: this workflow only reads and reports; it never merges, pushes, or schedules.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: factory-v45-gates-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  factory-gates:
+    name: 'Factory v4.5 Final gates'
+    runs-on: [self-hosted, Linux, X64, flight-local]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout candidate (PR head, no stored credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select trusted gate scripts from base branch
+        env:
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin "$BASE_REF"
+          BASE_SHA="$(git merge-base "origin/$BASE_REF" HEAD)"
+          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+          rm -rf "$RUNNER_TEMP/trusted_gates"
+          mkdir -p "$RUNNER_TEMP/trusted_gates"
+          if git cat-file -e "origin/$BASE_REF:scripts/factory/pr-playbook-gate.sh" 2>/dev/null; then
+            git archive "origin/$BASE_REF" scripts/factory | tar -x -C "$RUNNER_TEMP/trusted_gates"
+            echo "Using trusted base gate scripts from origin/$BASE_REF"
+          else
+            cp -a scripts/factory "$RUNNER_TEMP/trusted_gates/factory_candidate"
+            mkdir -p "$RUNNER_TEMP/trusted_gates/scripts"
+            mv "$RUNNER_TEMP/trusted_gates/factory_candidate" "$RUNNER_TEMP/trusted_gates/scripts/factory"
+            echo "BOOTSTRAP: base has no scripts/factory yet; using candidate gate scripts for this PR only"
+          fi
+          ls "$RUNNER_TEMP/trusted_gates/scripts/factory"
+
+      - name: Executable-bit check on factory gate scripts
+        run: bash "$RUNNER_TEMP/trusted_gates/scripts/factory/exec-bit-check.sh" scripts/factory
+
+      - name: Base-branch diff gate
+        run: bash "$RUNNER_TEMP/trusted_gates/scripts/factory/base-diff-gate.sh" "$BASE_SHA" 200 || echo "::warning::base-diff-gate reported drift; review diff scope"
+
+      - name: Fix-the-Playbook gate (protected files, weakened tests, exemption scope)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          G="$RUNNER_TEMP/trusted_gates/scripts/factory/pr-playbook-gate.sh"
+          if [[ "$EVENT_NAME" != "pull_request" || -z "${PR_NUMBER:-}" ]]; then
+            echo "No pull request context ($EVENT_NAME): running the playbook gate without the PR-description review-request check."
+            bash "$G" "$BASE_SHA" HEAD
+            exit $?
+          fi
+          # Read the CURRENT description from the API so an edited description (or a rerun) is checked as it is now.
+          if ! curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+               "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+               | python3 -c 'import json,sys; b=json.load(sys.stdin).get("body"); sys.stdout.write(b or "")' > "$RUNNER_TEMP/pr_body.txt"; then
+            echo "::warning::could not read the current PR description from the API; using the event payload"
+            printf '%s\n' "${PR_BODY:-}" > "$RUNNER_TEMP/pr_body.txt"
+          fi
+          bash "$G" "$BASE_SHA" HEAD "$RUNNER_TEMP/pr_body.txt"
+
+      - name: Factory v4.5 Final self-tests (baseline, pilot, corrections)
+        run: |
+          set -euo pipefail
+          G="$RUNNER_TEMP/trusted_gates/scripts/factory"
+          bash "$G/test-factory-gates.sh"
+          bash "$G/test-factory-v4.5-pilot.sh"
+          bash "$G/test-factory-v4.5-corrections.sh"

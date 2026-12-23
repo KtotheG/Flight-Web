@@ -1,0 +1,28 @@
+name: Flight-Web tests (self-hosted MSI lane)
+
+# Prepared for the free MSI self-hosted CI lane (flight-local). Zero GitHub-hosted minutes.
+# Flight-Web has no registered self-hosted runner as of 2026-12-23, so these jobs queue until
+# a runner that serves this repository exists. Do not register runners without owner approval.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flight-web-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 'Flight-Web unit tests'
+    runs-on: [self-hosted, Linux, X64, flight-local]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - name: Python unit tests
+        run: python3 -m unittest discover -s tests -v

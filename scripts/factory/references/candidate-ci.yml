@@ -1,0 +1,142 @@
+name: Candidate 6-Lens Self-Hosted CI (v4.5 — Configurable Base, Bound Receipts)
+
+# Runner-Label Mapping Note:
+#   Runner labels default to the MSI lanes: flight-local (CI) and flight-ai (local model).
+#   Override per repository with Actions variables FACTORY_CI_LABEL / FACTORY_AI_LABEL
+#   (for hosts labelled local-ci / local-ai). Default audit model qwen2.5-coder:7b (fits a 6 GB GPU);
+#   override with FACTORY_AUDIT_MODEL.
+# Branch-Protection Identity Note:
+#   Run the lead/controller under a separate non-admin bot identity so server-side rulesets bind it.
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base_branch:
+        description: 'Configurable trusted base branch'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: candidate-ci-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deterministic-gates:
+    name: 'Lenses 1-5: Trusted Base Gates, Required Tests & Bound CI Receipt'
+    runs-on: [self-hosted, linux, "${{ vars.FACTORY_CI_LABEL || 'flight-local' }}"]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout PR candidate (exact PR head, no stored credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout trusted gate scripts from base branch (PR cannot grade itself)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.base_ref || github.event.inputs.base_branch || 'main' }}
+          path: _trusted_gates
+          sparse-checkout: |
+            scripts
+            toolbox
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+
+      - name: Lens 5 - Verify executable bits (100755, fail on empty set)
+        run: bash _trusted_gates/scripts/exec-bit-check.sh toolbox scripts
+
+      - name: Base-Branch Diff Gate (Fail-Closed)
+        run: bash _trusted_gates/scripts/base-diff-gate.sh "origin/${{ github.base_ref || github.event.inputs.base_branch || 'main' }}" 30
+
+      - name: Fix-the-Playbook Gate (Fail-Closed, Trusted Base Script)
+        run: bash _trusted_gates/scripts/pr-playbook-gate.sh "origin/${{ github.base_ref || github.event.inputs.base_branch || 'main' }}" HEAD
+
+      - name: Lens 1 & 2 - Required Unit & Integration Suites (Fail-Closed on Missing or 0 Tests)
+        run: |
+          set -euo pipefail
+          if [[ ! -x toolbox/run-unit-tests.sh ]]; then
+            echo 'FAIL: required test harness toolbox/run-unit-tests.sh is missing or non-executable.' >&2
+            exit 1
+          fi
+          OUT="$(bash toolbox/run-unit-tests.sh)"
+          printf '%s\n' "$OUT"
+          if grep -Eq '(^|[[:space:]])0[[:space:]]+tests?([[:space:]]|$)|NO_TESTS_RUN' <<<"$OUT"; then
+            echo 'FAIL: 0 tests executed. Silent empty-suite pass forbidden.' >&2
+            exit 1
+          fi
+
+      - name: Lens 3 & 4 - Required Live Payload & Visual/DOM Control-Scoping Suite
+        run: |
+          set -euo pipefail
+          if [[ ! -x toolbox/run-browser-audit.sh ]]; then
+            echo 'FAIL: required browser audit toolbox/run-browser-audit.sh is missing or non-executable.' >&2
+            exit 1
+          fi
+          bash toolbox/run-browser-audit.sh
+
+      - name: Emit Bound CI Evidence Receipt
+        run: |
+          set -euo pipefail
+          BASE_REF="origin/${{ github.base_ref || github.event.inputs.base_branch || 'main' }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA" || { echo "FAIL: checked-out HEAD is not the PR head SHA" >&2; exit 1; }
+          BASE_SHA="$(git rev-parse "$BASE_REF")"
+          TREE_SHA="$(git rev-parse HEAD^{tree})"
+          printf '{"repo":"%s","pr":%s,"head_sha":"%s","base_sha":"%s","tree_sha":"%s","run_id":"%s","status":"PASS"}\n' "${{ github.repository }}" "${{ github.event.pull_request.number || 0 }}" "$HEAD_SHA" "$BASE_SHA" "$TREE_SHA" "${{ github.run_id }}" > ci-receipt.json
+          cat ci-receipt.json
+
+      - name: Cleanup & Diagnostics (Runs Even on Cancellation)
+        if: always()
+        run: |
+          rm -rf _trusted_gates
+          echo "Job status: ${{ job.status }} | SHA: ${{ github.sha }}"
+
+  local-llm-advisory-audit:
+    name: 'Lens 6: Advisory Local-LLM Chunked Audit (Never Sole Sign-Off)'
+    runs-on: [self-hosted, linux, "${{ vars.FACTORY_AI_LABEL || 'flight-ai' }}"]
+    timeout-minutes: 20
+    env:
+      OLLAMA_HOST: http://127.0.0.1:11435
+      OLLAMA_CONTEXT_LENGTH: '8192'
+      LOCAL_AUDIT_MODEL: "${{ vars.FACTORY_AUDIT_MODEL || 'qwen2.5-coder:7b' }}"
+    steps:
+      - name: Checkout PR candidate (exact PR head, no stored credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout trusted auditor from base branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.base_ref || github.event.inputs.base_branch || 'main' }}
+          path: _trusted_gates
+          sparse-checkout: |
+            scripts
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+
+      - name: Audit changed code files (Fail-Closed on git diff Error or Truncation)
+        run: |
+          set -euo pipefail
+          BASE="origin/${{ github.base_ref || github.event.inputs.base_branch || 'main' }}"
+          DIFF_OUT="$(git diff --name-only --diff-filter=AM "$BASE...HEAD")"
+          mapfile -t CHANGED < <(grep -E '\.(py|js|cjs|mjs|ts|tsx|sh|c|cpp|h)$' <<<"$DIFF_OUT" || true)
+          if (( ${#CHANGED[@]} == 0 )); then
+            echo 'No changed code files to audit.'
+            exit 0
+          fi
+          python3 _trusted_gates/scripts/local-llm-audit.py --model "$LOCAL_AUDIT_MODEL" --num-ctx "$OLLAMA_CONTEXT_LENGTH" "${CHANGED[@]}"
+
+      - name: Cleanup & Record Advisory Status
+        if: always()
+        run: |
+          rm -rf _trusted_gates
+          echo "Advisory Local-LLM Audit status: ${{ job.status }} | SHA: ${{ github.sha }}"
