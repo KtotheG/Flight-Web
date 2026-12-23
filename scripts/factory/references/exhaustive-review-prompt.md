@@ -14,5 +14,12 @@ For each finding include: Severity (Blocker / High / Medium / Low), File & Line,
 IMPORTANT:
 - Do NOT stop after the first 2-3 findings.
 - Do NOT drip-feed issues across multiple rounds.
-- If the diff is clean with zero real defects, explicitly state CLEAR for this exact head SHA.
+- Submit your verdict as a GitHub review on the exact head SHA of this pull request.
+- End that review with exactly one verdict line, on its own line, in this exact form:
+  VERDICT: CLEAR
+  or
+  VERDICT: NOT CLEAR
+- Use VERDICT: CLEAR only when the diff is clean with zero real defects.
+- Use VERDICT: NOT CLEAR when any real defect remains.
+- The only accepted passing verdict is the exact line VERDICT: CLEAR. A bare CLEAR, UNCLEAR, CLEARLY, or any other wording is not accepted.
 ```

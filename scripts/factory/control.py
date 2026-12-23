@@ -305,7 +305,12 @@ def evaluate_pr_evidence(state: dict, repo: Path, gh_repo: str, pr_number: int, 
     ev['playbook_gate_ok'] = gate_ok
     if not gate_ok:
         ev['playbook_gate_output'] = gate_out[-400:]
-    ev['all_ok'] = bool(ci_ok and clear and cap_ok and gate_ok)
+    pr_obj = this[0] if this else {}
+    req_ok, req_out = run_review_request_gate(pr_obj.get('body') or '')
+    ev['review_request_ok'] = req_ok
+    if not req_ok:
+        ev['review_request_output'] = req_out[-300:]
+    ev['all_ok'] = bool(ci_ok and clear and cap_ok and gate_ok and req_ok)
     ev['verified_at'] = utc_now()
     return ev
 
@@ -368,6 +373,13 @@ def cmd_merge(args) -> int:
             a['receipts'].append({'at': utc_now(), 'stage': 'merged', 'new_base_sha': new_base})
         print(json.dumps({'ok': True, 'merged_sha': new_base, 'proof': state['proof'], 'automerge_enabled': state['automerge_enabled']}))
     return 0
+
+
+def run_review_request_gate(body: str) -> tuple:
+    """Require the PR description to carry the exhaustive review request and the exact verdict instruction."""
+    gate = Path(__file__).resolve().parent / 'review-request-gate.sh'
+    res = subprocess.run(['bash', str(gate), '-'], input=body or '', capture_output=True, text=True)
+    return res.returncode == 0, (res.stdout + res.stderr).strip()
 
 
 def run_playbook_gate(repo: Path, base_sha: str, head_sha: str, owner_approved: bool) -> tuple:

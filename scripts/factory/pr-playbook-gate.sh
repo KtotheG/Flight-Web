@@ -18,6 +18,19 @@ BASE_REF="${1:-origin/main}"
 HEAD_REF="${2:-HEAD}"
 PR_BODY_FILE="${3:-}"
 
+# 7) Review-request gate (v4.5 corrected): when the PR description is supplied (the PR gate workflow
+#    always supplies it), it must carry the exhaustive review request and the exact verdict instruction
+#    ("The only accepted passing verdict is the exact line VERDICT: CLEAR" / "VERDICT: NOT CLEAR").
+if [[ -n "$PR_BODY_FILE" ]]; then
+  if [[ ! -f "$PR_BODY_FILE" ]]; then
+    echo "FAIL: PR body file not found: $PR_BODY_FILE" >&2; exit 2
+  fi
+  if ! bash "$(dirname "$0")/review-request-gate.sh" "$PR_BODY_FILE"; then
+    echo "FAIL: pull request description must include references/exhaustive-review-prompt.md with the exact VERDICT: CLEAR / VERDICT: NOT CLEAR instruction." >&2
+    exit 1
+  fi
+fi
+
 if ! git rev-parse --verify "$BASE_REF" >/dev/null 2>&1; then
   echo "FAIL: base ref not found: $BASE_REF" >&2; exit 2
 fi

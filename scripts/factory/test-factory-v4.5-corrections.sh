@@ -113,7 +113,7 @@ PR="$(python3 -c "import json; d=json.load(open('$ST')); print(d['proof']['block
 CHECK='Lenses 1-5: Trusted Base Gates, Required Tests & Bound CI Receipt'
 evidence() { # pr branch verdict
   local n="$1" br="$2" v="${3:-CLEAR}" h; h="$(git -C "$C" rev-parse "$br")"; mkdir -p "$GH/pr$n"
-  printf '{"headRefOid":"%s","baseRefName":"main","number":%s,"title":"%s","body":""}\n' "$h" "$n" "$br" > "$GH/pr$n/prview.json"
+  printf '{"headRefOid":"%s","baseRefName":"main","number":%s,"title":"%s","body":"# Exhaustive Single-Pass External Review Request\\n\\nPaste this block into every external review PR description (and every manual handoff to ChatGPT / Claude):\\n\\n```\\nEXHAUSTIVE SINGLE-PASS REVIEW REQUEST\\n\\nPerform ONE complete, exhaustive review of EVERY changed file in this diff.\\nReport ALL bugs, security vulnerabilities, error-path gaps, edge cases, state/cache leaks,\\nUX/layout/control-scoping defects, and test mismatches in ONE severity-ranked list:\\n\\nFor each finding include: Severity (Blocker / High / Medium / Low), File & Line, Root Cause, and Concrete Fix.\\n\\nIMPORTANT:\\n- Do NOT stop after the first 2-3 findings.\\n- Do NOT drip-feed issues across multiple rounds.\\n- Submit your verdict as a GitHub review on the exact head SHA of this pull request.\\n- End that review with exactly one verdict line, on its own line, in this exact form:\\n  VERDICT: CLEAR\\n  or\\n  VERDICT: NOT CLEAR\\n- Use VERDICT: CLEAR only when the diff is clean with zero real defects.\\n- Use VERDICT: NOT CLEAR when any real defect remains.\\n- The only accepted passing verdict is the exact line VERDICT: CLEAR. A bare CLEAR, UNCLEAR, CLEARLY, or any other wording is not accepted.\\n```\\n"}\n' "$h" "$n" "$br" > "$GH/pr$n/prview.json"
   printf '{"check_runs":[{"name":"%s","status":"completed","conclusion":"success","head_sha":"%s"}]}\n' "$CHECK" "$h" > "$GH/checks_$h.json"
   printf '[{"id":%s,"user":{"login":"rev-bot"},"state":"COMMENTED","commit_id":"%s","submitted_at":"2026-12-01T00:00:00Z","body":"VERDICT: %s"}]\n' "$n" "$h" "$v" > "$GH/pr$n/reviews.json"
 }
@@ -191,6 +191,61 @@ PY
 )"
 (cd "$WK" && ASSIGNMENT=a BASE_BRANCH=main RUNNER_TEMP="$SCRATCH" bash -c "$STEP" >/dev/null 2>&1)
 grep -q 'tests/test_new.py' "$SCRATCH/worker_out/changed_files.txt" 2>/dev/null && [[ ! -e "$WK/.aider.chat.history.md" ]] && c=0 || c=1; ok $c "worker patch step includes new untracked test and drops aider droppings" "$(cat "$SCRATCH/worker_out/changed_files.txt" 2>/dev/null | tr '\n' ' ')"
+
+
+# ---------- review request gate: PR description must instruct VERDICT: CLEAR / VERDICT: NOT CLEAR ----------
+RRG="$SCRIPTS_DIR/review-request-gate.sh"
+PROMPT_F="$BUNDLE/references/exhaustive-review-prompt.md"
+RR="$SCRATCH/rr"; mkdir -p "$RR"
+cp "$PROMPT_F" "$RR/full.md"
+bash "$RRG" "$RR/full.md" >/dev/null 2>&1 && c=0 || c=1; ok $c "review-request-gate accepts the exhaustive review prompt" ""
+bash "$RRG" - < "$PROMPT_F" >/dev/null 2>&1 && c=0 || c=1; ok $c "review-request-gate accepts the prompt on stdin" ""
+printf 'Please review this PR.\n' > "$RR/plain.md"
+bash "$RRG" "$RR/plain.md" >/dev/null 2>&1 && c=1 || c=0; ok $c "review-request-gate rejects a description without the review request" ""
+: > "$RR/empty.md"
+bash "$RRG" "$RR/empty.md" >/dev/null 2>&1 && c=1 || c=0; ok $c "review-request-gate rejects an empty description" ""
+grep -v 'only accepted passing verdict is the exact line' "$PROMPT_F" > "$RR/nosentence.md"
+bash "$RRG" "$RR/nosentence.md" >/dev/null 2>&1 && c=1 || c=0; ok $c "review-request-gate rejects request missing the 'only accepted passing verdict' instruction" ""
+sed 's/^  VERDICT: NOT CLEAR$/  NOT CLEAR/' "$PROMPT_F" > "$RR/nonotclear.md"
+bash "$RRG" "$RR/nonotclear.md" >/dev/null 2>&1 && c=1 || c=0; ok $c "review-request-gate rejects request missing the exact 'VERDICT: NOT CLEAR' line" ""
+sed 's/^  VERDICT: CLEAR$/  CLEAR/' "$PROMPT_F" > "$RR/bareclear.md"
+bash "$RRG" "$RR/bareclear.md" >/dev/null 2>&1 && c=1 || c=0; ok $c "review-request-gate rejects request that tells reviewers to write a bare CLEAR" ""
+grep -q 'only accepted passing verdict is the exact line VERDICT: CLEAR' "$PROMPT_F" && grep -qx '  VERDICT: NOT CLEAR' "$PROMPT_F" && c=0 || c=1; ok $c "bundled exhaustive review prompt carries the exact verdict instruction" ""
+grep -q 'only accepted passing verdict is the exact line' "$SKILLF" && c=0 || c=1; ok $c "factory skill states the only accepted passing verdict is the exact line VERDICT: CLEAR" ""
+
+# controller: a PR whose description lacks the verdict instruction is never merged, even with green CI + structured CLEAR
+git -C "$C" checkout -q -b cand_rr main; printf 'def add(a, b):\n    return a + b  # rr\n' > "$C/src/app.py"; printf 'def test_rr():\n    assert True\n' > "$C/tests/test_rr.py"; printf -- '- [ ] rr regression covered by test_rr\n' >> "$C/playbooks/core.md"; commit_all "$C" rr
+git -C "$C" checkout -q main
+evidence 1 cand_rr CLEAR
+python3 - "$GH/pr1/prview.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d['body'] = 'Fixes the bug. Reviewers: reply CLEAR if fine.'; json.dump(d, open(p, 'w'))
+PY
+BASE_RR="$(git -C "$C" rev-parse main)"
+OUT="$(FAKEGH_DIR="$GH" PATH="$GH/bin:$PATH" "${CTL[@]}" merge --candidate-branch cand_rr --github-repo o/r --pr 1 --reviewers rev-bot 2>&1)"; rc=$?
+RRSTATE="$(python3 -c "import json; d=json.load(open('$ST')); print(any(e.get('review_request_ok') is False for e in d.get('evidence', {}).values()))")"
+[[ $rc != 0 && "$(git -C "$C" rev-parse main)" == "$BASE_RR" && "$RRSTATE" == True && "$OUT" != *Traceback* ]] && c=0 || c=1; ok $c "local merge refuses PR description lacking the exact VERDICT: CLEAR instruction" "rc=$rc review_request_ok_false=$RRSTATE"
+evidence 1 cand_rr CLEAR
+OUT="$(FAKEGH_DIR="$GH" PATH="$GH/bin:$PATH" "${CTL[@]}" merge --candidate-branch cand_rr --github-repo o/r --pr 1 --reviewers rev-bot 2>&1)"; rc=$?
+[[ $rc == 0 && "$(git -C "$C" rev-parse main)" != "$BASE_RR" ]] && c=0 || c=1; ok $c "local merge succeeds once the description carries the review request" "rc=$rc"
+
+
+# PR gate (as run by the PR workflow, which passes the PR description) enforces the review request
+RP="$SCRATCH/rrepo"; new_repo "$RP"
+git -C "$RP" checkout -q -b feat main
+printf 'def add(a, b):\n    return a + b  # rp\n' > "$RP/src/app.py"
+printf 'def test_rp():\n    assert True\n' > "$RP/tests/test_rp.py"
+printf -- '- [ ] rp regression covered by test_rp\n' >> "$RP/playbooks/core.md"
+commit_all "$RP" rp
+RC_NOBODY="$(pg "$RP" main HEAD)"
+printf 'Please review.\n' > "$RR/pg-plain.md"
+RC_PLAIN="$(pg "$RP" main HEAD "$RR/pg-plain.md")"
+RC_FULL="$(pg "$RP" main HEAD "$PROMPT_F")"
+RC_MISSINGFILE="$(pg "$RP" main HEAD "$RR/does-not-exist.md")"
+[[ "$RC_NOBODY" == 0 ]] && c=0 || c=1; ok $c "pr-playbook-gate without a PR body file keeps its existing behaviour" "rc=$RC_NOBODY"
+[[ "$RC_PLAIN" != 0 ]] && c=0 || c=1; ok $c "pr-playbook-gate fails a PR description lacking the verdict instruction" "rc=$RC_PLAIN"
+[[ "$RC_FULL" == 0 ]] && c=0 || c=1; ok $c "pr-playbook-gate passes a PR description carrying the full review request" "rc=$RC_FULL"
+[[ "$RC_MISSINGFILE" != 0 ]] && c=0 || c=1; ok $c "pr-playbook-gate fails closed when the supplied PR body file is missing" "rc=$RC_MISSINGFILE"
 
 echo ""
 echo "CORRECTIONS SUMMARY: $PASS/$((PASS+FAILN)) passed, $FAILN failed"
