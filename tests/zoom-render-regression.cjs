@@ -26,7 +26,7 @@ const fixture=[
 "  project, scale, mercX, mercY, invMercX, invMercY, updateChrome,",
 "  photo(){S.photo=true;}, paint(){drawBasemap();return typeof photoViewport==='undefined'?null:photoViewport;},",
 "  pill(){if(typeof updateCoverageReadout==='function')updateCoverageReadout();return $('map-coverage').textContent;},",
-"  cache(z,x,y){var url='/tiles/eox/'+z+'/'+y+'/'+x+'.jpg';tiles[url]={img:{url,naturalWidth:512,naturalHeight:512},ok:true,usedAt:1};}, resetTiles(){tiles={};}",
+"  cache(z,x,y){var url='/tiles/eox/'+z+'/'+y+'/'+x+'.jpg?v=esri1';tiles[url]={img:{url,naturalWidth:512,naturalHeight:512},ok:true,usedAt:1};}, resetTiles(){tiles={};}",
 "}; layout();view.lat=32;view.lon=-111;})();"].join('\n');
 vm.runInNewContext(src.slice(0,boot)+fixture,{window:win,document:doc,navigator:{onLine:true},Date:FixedClock,console,Math,URLSearchParams,Image:class {},
  localStorage:{getItem:()=>null,setItem:(k,v)=>writes.push(JSON.parse(v))},setTimeout:()=>1,clearTimeout(){},setInterval(){},

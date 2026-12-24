@@ -118,7 +118,7 @@ class UpstreamTruth(unittest.TestCase):
                 self.assertEqual(tiers, list(range(failing + 1)), (case_path, failing, seen))
 
         cascade_case("/tiles/eox/11/1011/TILE.jpg",
-                     ("tiles.maps.eox.at", "services.arcgisonline.com", "gibs.earthdata.nasa.gov"), JPEG, "image/jpeg")
+                     ("services.arcgisonline.com", "tiles.maps.eox.at", "gibs.earthdata.nasa.gov"), JPEG, "image/jpeg")
         cascade_case("/tiles/rain/v2/radar/3bbf7547a9e4/256/6/13/TILE/2/1_1.png",
                      ("tilecache.rainviewer.com", "mesonet.agron.iastate.edu", "opengeo.ncep.noaa.gov"), PNG, "image/png")
 

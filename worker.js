@@ -239,7 +239,7 @@ function wxVars(raw, name) {
 }
 
 const TILES = [
-  [/^\/tiles\/eox\/(\d{1,2})\/(\d{1,6})\/(\d{1,6})\.jpg$/, (z, y, x) => "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/" + z + "/" + y + "/" + x + ".jpg", 19, "image/jpeg"],
+  [/^\/tiles\/eox\/(\d{1,2})\/(\d{1,6})\/(\d{1,6})\.jpg$/, (z, y, x) => "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/" + z + "/" + y + "/" + x, 19, "image/jpeg"],
   [/^\/tiles\/lights\/(\d{1,2})\/(\d{1,5})\/(\d{1,5})\.png$/, (z, y, x) => "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/GoogleMapsCompatible_Level8/" + z + "/" + y + "/" + x + ".png", 8, "image/png"],
   [/^\/tiles\/sectional\/(\d{1,2})\/(\d{1,5})\/(\d{1,5})$/, (z, y, x) => "https://tiles.arcgis.com/tiles/ssFJjBXIUyZDrSYZ/arcgis/rest/services/VFR_Sectional/MapServer/tile/" + z + "/" + y + "/" + x, 12, null],
 ];
@@ -366,7 +366,8 @@ async function handleRequest(request) {
       }
       if (path === "/api/elevation") return await elevation(p);
       if (path.startsWith("/tiles/")) {
-        if (url.search) throw new ClientError("unexpected parameter");
+        // Photo tiles accept only the imagery cache-bust marker (?v=esri1), as server.py does.
+        if (url.search && !(path.startsWith("/tiles/eox/") && url.search === "?v=esri1")) throw new ClientError("unexpected parameter");
         return await tile(path);
       }
       return bad("not found", 404);

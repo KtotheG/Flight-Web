@@ -466,7 +466,8 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
 /* The photo layer uses a geographically registered fallback, not a stretched
  * snapshot. Loaded ancestors cover a child through their exact source crop;
  * loaded descendants cover only their own quadrants. */
-function eoxTileUrl(z, x, y) { return API + '/tiles/eox/' + z + '/' + y + '/' + x + '.jpg'; }
+/* ?v=esri1: cache-bust so devices holding the old 1 h EOX-primary photo tiles load Esri World Imagery now. */
+function eoxTileUrl(z, x, y) { return API + '/tiles/eox/' + z + '/' + y + '/' + x + '.jpg?v=esri1'; }
 function loadedPhoto(z, x, y) {
   var t = tiles[eoxTileUrl(z, x, y)];
   if (!t || !t.ok) return null;

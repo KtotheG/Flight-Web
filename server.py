@@ -11,7 +11,7 @@ sources used by the app so Safari never hits cross-origin (CORS) restrictions:
   /api/weather-report?type=&ids=     METAR / TAF / ASOS / AWOS / ATIS text
   /api/rainviewer                    api.rainviewer.com weather-maps.json
   /api/geocode?q=                    Nominatim, Open-Meteo geocoding fallback
-  /tiles/eox/{z}/{y}/{x}.jpg         Sentinel-2 cloudless photo (EOX)
+  /tiles/eox/{z}/{y}/{x}.jpg[?v=esri1]  Satellite photo: Esri World Imagery, EOX Sentinel-2, NASA Blue Marble
   /tiles/lights/{z}/{y}/{x}.png      NASA GIBS VIIRS Black Marble night lights
   /tiles/sectional/{z}/{y}/{x}       FAA VFR Sectional (ArcGIS, same as the 7B)
   /tiles/rain/v2/radar/{hash}/256/{z}/{x}/{y}/2/1_1.png   RainViewer radar
@@ -2057,6 +2057,7 @@ def _tile_cascade(chain, ttl):
     return _tile_cascade_tiered(chain, ttl)[0]
 
 
+PHOTO_TILE_VERSION_QUERY = "v=esri1"
 BLUE_MARBLE_MAX_ZOOM = 8
 BLUE_MARBLE_CROP_MAX_ZOOM = 16  # deeper children would be a single parent pixel
 
@@ -2292,7 +2293,9 @@ class Handler(SimpleHTTPRequestHandler):
             if path.startswith("/api/"):
                 raise Bad("unknown API route", 404)
             if path.startswith("/tiles/"):
-                if parts.query:
+                # Photo tiles accept only the imagery cache-bust marker (?v=esri1) so browsers
+                # holding the previous 1 h EOX-primary tile refetch the Esri-primary imagery.
+                if parts.query and not (path.startswith("/tiles/eox/") and parts.query == PHOTO_TILE_VERSION_QUERY):
                     raise Bad("unexpected parameter")
                 if group == "precip":
                     match = PRECIP_RE.fullmatch(path)

@@ -11,8 +11,9 @@ def tile_bbox(z, x, y):
 
 def eox_chain(z, y, x):
     return [
-        ('eox-s2cloudless', 'https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/%d/%d/%d.jpg' % (z, y, x)),
+        # Esri World Imagery (sub-metre) first: EOX Sentinel-2 is 10 m and stays blurry when zoomed in.
         ('arcgis-world-imagery', 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/%d/%d/%d' % (z, y, x)),
+        ('eox-s2cloudless', 'https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/%d/%d/%d.jpg' % (z, y, x)),
         ('gibs-blue-marble', 'https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_ShadedRelief_Bathymetry/default/GoogleMapsCompatible_Level8/%d/%d/%d.jpg' % (min(z, 8), y >> max(0, z - 8), x >> max(0, z - 8))),
     ]
 
