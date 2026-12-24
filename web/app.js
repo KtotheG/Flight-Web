@@ -7,7 +7,7 @@
 var CFG = window.FLIGHT_WEB_CONFIG || {};
 var API = (CFG.apiBase || '').replace(/\/$/, '');
 var RANGES = [10, 25, 50, 100, 250, 300, 400, 500, 1000]; /* quick presets, tenths of NM */
-var MIN_MAP_RANGE = 2.5, MAX_MAP_RANGE = 2500; /* 0.25–250 NM display radius; not feed coverage */
+var MIN_MAP_RANGE = 0.5, MAX_MAP_RANGE = 2500; /* 0.05–250 NM display radius; not feed coverage */
 var ALT_LABELS = ['ALL', '< 5k ft', '< 10k ft', '10k-30k ft', '> 30k ft'];
 var RING_COLORS = [{ name: 'White', rgb: '#ffffff' }, { name: 'Cyan', rgb: '#55eaff' },
                    { name: 'Green', rgb: '#8cff7e' }, { name: 'Amber', rgb: '#ffc45b' }];
@@ -243,7 +243,7 @@ function apiOperation(path, consume) {
 function apiJson(path) { return apiOperation(path, function (r) { return r.status === 204 ? null : r.json(); }); }
 
 var tileInFlight = 0, tileDecodedBytes = 0;
-var TILE_LIMIT = 12, TILE_TIMEOUT_MS = 8000, TILE_DECODED_LIMIT = 64 * 1024 * 1024;
+var TILE_LIMIT = 24, TILE_TIMEOUT_MS = 8000, TILE_DECODED_LIMIT = 64 * 1024 * 1024;
 function tile(url) {
   var now = Date.now(), t = tiles[url];
   if (t) t.usedAt = now;
@@ -500,20 +500,32 @@ function drawCachedPhotoChildren(z, x, y, sx, sy, size, minDetail, coverage) {
 }
 function photoLoading(url) { return !tiles[url] ? tileInFlight >= TILE_LIMIT : tiles[url].loading; }
 function drawPhotoLayer() {
-  var minZ = 2, maxZ = 17, sc = scale(); /* v35: EOX/ArcGIS serve native tiles past z14; keep Retina phones sharp at ~10 NM */
-  var requestedZ = Math.ceil(idealTileZoom() - 0.02);
+  var minZ = 2, maxZ = 19, sc = scale(); /* Esri World Imagery serves native tiles through z19, so close zoom stays sharp */
+  /* Cap the photo tile DPR at 2x: a 3x iPhone otherwise asks for ~3-4x more tiles per view,
+     which queued behind the download limit and left the lower rows as stretched fallbacks. */
+  var photoDpr = Math.min(DPR, 2);
+  var requestedZ = Math.ceil(Math.log(sc * photoDpr / 256) / Math.LN2 - 0.02);
   var z = clamp(requestedZ, minZ, maxZ);
   var n = Math.pow(2, z), size = sc / n;
   var cx = mercX(view.lon) * n, cy = mercY(view.lat) * n;
   var x0 = Math.floor(cx - W / (2 * size)), x1 = Math.floor(cx + W / (2 * size));
   var y0 = Math.floor(cy - H / (2 * size)), y1 = Math.floor(cy + H / (2 * size));
-  var coverage = { missing: 0, lower: 0, ready: 0, loading: false, detailLimited: requestedZ > maxZ };
+  var coverage = { missing: 0, lower: 0, ready: 0, loading: false, lowerLoading: false, detailLimited: requestedZ > maxZ };
   var preview = pinch && pinch.changed;
+  /* Request visible tiles center-outward so the middle of the map sharpens first. */
+  var visible = [];
   for (var ty = y0; ty <= y1; ty++) {
     for (var tx = x0; tx <= x1; tx++) {
       var sx = W / 2 + (tx - cx) * size, sy = H / 2 + (ty - cy) * size;
       var rect = photoRect(sx, sy, size);
       if (!rect.area) continue;
+      visible.push({ tx: tx, ty: ty, sx: sx, sy: sy, rect: rect, d: Math.pow(tx + 0.5 - cx, 2) + Math.pow(ty + 0.5 - cy, 2) });
+    }
+  }
+  visible.sort(function (a, b) { return a.d - b.d; });
+  for (var vi = 0; vi < visible.length; vi++) {
+    {
+      var cell = visible[vi], tx = cell.tx, ty = cell.ty, sx = cell.sx, sy = cell.sy, rect = cell.rect;
       if (ty < 0 || ty >= n) { coverage.missing += rect.area; continue; }
       var wx = ((tx % n) + n) % n;
       var exact = loadedPhoto(z, wx, ty);
@@ -546,6 +558,9 @@ function drawPhotoLayer() {
           drawPhotoImage(parent, rect, { x: (wx % factor) * iw / factor, y: (ty % factor) * ih / factor,
             w: iw / factor, h: ih / factor });
           coverage.lower += rect.area;
+          /* Lower detail is only a real fallback once the exact tile stopped trying (failed);
+             while it is downloading or queued, the stretched parent is just a placeholder. */
+          if (photoLoading(exactUrl)) coverage.lowerLoading = true;
           continue;
         }
       }
@@ -590,7 +605,7 @@ function updateCoverageReadout() {
   var satelliteBase = S.photo || !!(S.layers & 32);
   if (satelliteBase && photoViewport && photoViewport.missing > 0) {
     parts.push(photoViewport.loading ? 'Satellite coverage incomplete (loading)' : 'Satellite coverage incomplete (unavailable)');
-  } else if (satelliteBase && photoViewport && photoViewport.lower > 0) parts.push('Satellite: lower detail');
+  } else if (satelliteBase && photoViewport && photoViewport.lower > 0 && !photoViewport.lowerLoading) parts.push('Satellite: lower detail');
   else if (satelliteBase && photoViewport && photoViewport.detailLimited) parts.push('Satellite detail limit');
   /* v35 Qodex PR #13: say so whenever the selected Sectional is suppressed at high overzoom. */
   if ((S.layers & 32) && sectionalFade <= 0.01) parts.push('Sectional hidden: zoom limit (satellite shown)');

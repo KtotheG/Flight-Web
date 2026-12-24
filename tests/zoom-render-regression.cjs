@@ -26,7 +26,8 @@ const fixture=[
 "  project, scale, mercX, mercY, invMercX, invMercY, updateChrome,",
 "  photo(){S.photo=true;}, paint(){drawBasemap();return typeof photoViewport==='undefined'?null:photoViewport;},",
 "  pill(){if(typeof updateCoverageReadout==='function')updateCoverageReadout();return $('map-coverage').textContent;},",
-"  cache(z,x,y){var url='/tiles/eox/'+z+'/'+y+'/'+x+'.jpg?v=esri1';tiles[url]={img:{url,naturalWidth:512,naturalHeight:512},ok:true,usedAt:1};}, resetTiles(){tiles={};}",
+"  cache(z,x,y){var url='/tiles/eox/'+z+'/'+y+'/'+x+'.jpg?v=esri1';tiles[url]={img:{url,naturalWidth:512,naturalHeight:512},ok:true,usedAt:1};}, resetTiles(){tiles={};},",
+"  failPending(){for(var u in tiles){var t=tiles[u];if(!t.ok){t.loading=false;t.failed=true;t.tries=5;t.retryAt=Infinity;t.img=null;}}},",
 "}; layout();view.lat=32;view.lon=-111;})();"].join('\n');
 vm.runInNewContext(src.slice(0,boot)+fixture,{window:win,document:doc,navigator:{onLine:true},Date:FixedClock,console,Math,URLSearchParams,Image:class {},
  localStorage:{getItem:()=>null,setItem:(k,v)=>writes.push(JSON.parse(v))},setTimeout:()=>1,clearTimeout(){},setInterval(){},
@@ -49,10 +50,12 @@ function continuous(){
  startPair(250,181,120);movePair(250,181,30);approx(z.getRange(),2500);
  assert.deepEqual(z.view(),h,'Home pinch must not move camera');release(250,181,30);
  z.range(5);z.follow(true);const f=z.view();
- startPair(260,180,90);movePair(270,190,320);approx(z.getRange(),2.5);
- assert.deepEqual(z.view(),f,'Follow pinch must not move camera');release(270,190,320);
+ startPair(260,180,90);movePair(270,190,320);approx(z.getRange(),5*90/320);
+ assert.deepEqual(z.view(),f,'Follow pinch must not move camera');
+ movePair(270,190,1200);approx(z.getRange(),0.5); /* closer zoom floor: 0.05 NM */
+ assert.equal(z.zoomLabel(),'0.05');release(270,190,1200);
  z.follow(false);z.range(142);node('btn-range-cycle').events.get('click')();approx(z.getRange(),250);
- console.log('PASS actual app.js: continuous 100→120.48→131.58, exact finger anchor, Home/Follow lock, 0.25–250 NM bounds, quick presets, no intermediate poll/write');
+ console.log('PASS actual app.js: continuous 100→120.48→131.58, exact finger anchor, Home/Follow lock, 0.05–250 NM bounds, quick presets, no intermediate poll/write');
 }
 function photo(){
  const area=win.innerWidth*win.innerHeight;
@@ -70,7 +73,12 @@ function photo(){
  assert.equal(parent.length,9);assert.equal(parent[3],32);assert.equal(parent[4],32,'crop respects the actual 512px decoded ancestor');
  assert.ok(parent[7]<size+1&&parent[8]<size+1,'draw only one geographic footprint, no viewport stretch');
  assert.ok(strip.missing>0&&strip.ready>0);assert.equal(filled.missing,0);approx(filled.ready+filled.lower,area,.1);
- assert.match(z.pill(),/lower detail/);
+ /* Exact tiles that are still downloading are a placeholder, not a settled lower-detail fallback. */
+ assert.ok(filled.lower>0);assert.equal(filled.lowerLoading,true,'exact tiles are still loading in this fixture');
+ assert.doesNotMatch(z.pill(),/lower detail/,'lower-detail pill waits until exact tiles stop loading');
+ z.failPending();const settled=z.paint();
+ assert.ok(settled.lower>0);assert.equal(settled.lowerLoading,false);
+ assert.match(z.pill(),/lower detail/,'lower-detail pill shown once the exact tiles failed');
  z.resetTiles();canvasDraw.length=0;
  z.cache(level+2,Math.floor(cx)*4+1,Math.floor(cy)*4+2);
  const descendant=z.paint();

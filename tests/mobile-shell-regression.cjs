@@ -7,7 +7,7 @@ const clock={now:()=>now};
 const v={Date:clock,tiles:{},Image:class{constructor(){images.push(this);}},setInterval(){},setTimeout(f,d){timers.push({f,d});return timers.length;},clearTimeout(i){timers[i-1].f=null;}};
 vm.runInNewContext(tile,v);
 for(let i=0;i<100;i++)v.tile('/box/'+i);
-a.ok(images.length>0&&images.length<=12,'in-flight tile requests bounded');
+a.equal(images.length,24,'in-flight tile requests bounded at TILE_LIMIT 24 (raised from 12 for faster photo fill)');
 const first=images[0],late=first.onload;
 const timer=timers.find(t=>t.f);a.ok(timer,'a hanging image must get a deadline');
 now+=timer.d;timer.f();late();

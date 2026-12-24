@@ -82,5 +82,35 @@ class EsriPrimaryImagery(unittest.TestCase):
                     self.assertEqual(self.get(bad)[0], 400)
 
 
+    def test_native_z18_z19_photo_tiles_are_served_from_esri(self):
+        for z, y, x in ((18, 106336, 50176), (19, 212672, 100352)):
+            seen = []
+
+            def upstream(req, timeout, seen=seen):
+                seen.append(req.full_url)
+                return Reply(JPEG, "image/jpeg")
+
+            with self.subTest(z=z), patch.object(server, "_open_upstream", side_effect=upstream):
+                self.assertEqual(self.get("/tiles/eox/%d/%d/%d.jpg?v=esri1" % (z, y, x)), (200, JPEG))
+                self.assertEqual(seen, ["https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/%d/%d/%d" % (z, y, x)])
+
+    def test_z19_esri_failure_falls_back_to_eox_and_z20_is_rejected(self):
+        seen = []
+
+        def upstream(req, timeout):
+            seen.append(req.full_url)
+            if "arcgisonline.com" in req.full_url:
+                raise urllib.error.URLError("simulated Esri outage")
+            return Reply(JPEG, "image/jpeg")
+
+        with patch.object(server, "_open_upstream", side_effect=upstream):
+            self.assertEqual(self.get("/tiles/eox/19/212673/100352.jpg?v=esri1"), (200, JPEG))
+        self.assertEqual(len(seen), 2, seen)
+        self.assertIn("tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/19/212673/100352.jpg", seen[1])
+        with patch.object(server, "_open_upstream", return_value=Reply(JPEG, "image/jpeg")):
+            self.assertEqual(self.get("/tiles/eox/20/425344/200704.jpg?v=esri1")[0], 400)
+            self.assertEqual(self.get("/tiles/eox/19/524288/100352.jpg?v=esri1")[0], 400)
+
+
 if __name__ == "__main__":
     unittest.main()
