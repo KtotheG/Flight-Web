@@ -12,16 +12,19 @@
   --sab: env(safe-area-inset-bottom, 0px);
   --sal: env(safe-area-inset-left, 0px);
   --sar: env(safe-area-inset-right, 0px);
-  --top: 34px;
+  --top: 54px;
   --bottom: 26px;
   --side: 388px;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; color: var(--text);
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #06121f; /* v35: any residual gap matches the chrome instead of a black strip */ color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 14px;
   -webkit-text-size-adjust: 100%; -webkit-user-select: none; user-select: none; }
-#app { position: fixed; top: 0; left: 0; right: 0; bottom: 0; height: 100vh; height: -webkit-fill-available; overflow: hidden; }
-#radar { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+/* v34: stretch #app from top to bottom of the viewport (top+bottom: 0). The old fixed
+   height: -webkit-fill-available could resolve shorter than the visible iPhone landscape
+   viewport and leave a dead black band below the footer. dvh tracks the dynamic viewport. */
+#app { position: fixed; top: 0; left: 0; right: 0; bottom: 0; height: auto; min-height: 0; overflow: hidden; }
+#radar { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; touch-action: none; -webkit-touch-callout: none; user-select: none; }
 .hidden { display: none !important; }
 .chrome { background: rgba(6, 18, 31, 0.9); border: 1px solid var(--line); }
 button, input { font: inherit; color: var(--text); }
@@ -33,11 +36,13 @@ button { cursor: pointer; }
 
 /* Top bar */
 #topbar { position: absolute; top: 0; left: 0; right: 0; padding: var(--sat) var(--sar) 0 var(--sal); height: calc(var(--top) + var(--sat));
-  display: flex; align-items: center; justify-content: space-between; border-width: 0 0 1px 0; z-index: 20; }
+  display: flex; align-items: center; justify-content: space-between; border-width: 0 0 1px 0; z-index: 35; touch-action: manipulation; }
 .brand { padding-left: 12px; color: var(--cyan); letter-spacing: 2px; font-size: 14px; white-space: nowrap; }
 .topbtns { display: flex; gap: 6px; padding-right: 8px; }
-.tb { height: 26px; padding: 0 10px; font-size: 13px; }
-.tb.toggle { color: #5f7787; }
+.tb { min-width: 44px; min-height: 44px; padding: 0 10px; font-size: 13px; touch-action: manipulation; }
+/* v31 polish: off-state toggles (WX) read crisply instead of dim grey-blue;
+   the .on highlight still marks an active weather radar layer. */
+.tb.toggle { color: var(--text); border-color: #3a7f9f; }
 .tb.toggle.on { color: #fff; }
 
 /* Bottom bar */
@@ -46,16 +51,31 @@ button { cursor: pointer; }
 #bottom span { flex: 1 1 0; padding: 0 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #btm-range { text-align: right; }
 
-.chip { position: absolute; z-index: 15; background: var(--accent); color: #fff; padding: 4px 8px; border-radius: 4px; font-size: 13px; }
-.banner { position: absolute; z-index: 16; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 4px; border: 1px solid #38bdf8;
-  background: #0c4a6e; color: #fff; text-align: center; max-width: 80%; }
+/* One flow handles simultaneous alerts, Follow and variable-length weather.
+   Noninteractive HUD text leaves the underlying map gestures alone. */
+#live-hud { position: absolute; top: calc(var(--sat) + var(--top) + 6px);
+  left: calc(var(--sal) + 8px); right: calc(var(--sar) + 8px);
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px; pointer-events: none; }
+.chip { background: var(--accent); color: #fff; padding: 4px 8px; border-radius: 4px; font-size: 13px; }
+.banner { position: relative; z-index: 24; padding: 8px 14px; border-radius: 4px; border: 1px solid #38bdf8;
+  background: #0c4a6e; color: #fff; text-align: center; }
 .banner.emergency { background: #991b1b; border-color: #fca5a5; }
 .card { position: absolute; z-index: 12; border-radius: 5px; }
-#header-card { display: flex; gap: 12px; padding: 6px 10px; font-size: 13px; max-width: 70%; }
-#header-card span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#hdr-status { color: var(--muted); }
-.status-pill { position: absolute; z-index: 12; background: rgba(0,0,0,.8); color: #fff; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
-.demo { color: #ffd166; border: 1px solid #a37b1d; }
+.follow-btn { display: block; width: 100%; margin: 0 0 8px; padding: 10px 12px; font-weight: 600; touch-action: manipulation; }
+#follow-chip { position: relative; z-index: 25; cursor: pointer; touch-action: manipulation; padding: 6px 10px; min-height: 44px;
+  border: 1px solid #ff2ed1; color: #ff2ed1; pointer-events: auto; }
+#live-hud > *, #map-status-stack > * { max-width: 100%; overflow-wrap: anywhere; }
+.status-pill { background: rgba(0,0,0,.8); color: #fff; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
+#map-status-stack { position: relative; z-index: 12; display: flex; flex-direction: column; align-items: inherit; gap: 4px; }
+#map-status-stack > .status-pill { text-align: center; }
+#cloud-color-legend { align-self: flex-start; padding: 4px 7px; max-width: 100%; text-align: left; }
+.cloud-legend-title { display: block; font-weight: 600; }
+.cloud-legend-ramp { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.cloud-legend-ramp i { width: clamp(25px, 12vw, 64px); height: 6px; border-radius: 3px;
+  background: linear-gradient(90deg, #3e8bec, #caedff); }
+.cloud-legend-note { display: block; font-size: 11px; color: #d5e7f5; }
+#control-scroll-hint { display: none; }
+#settings-close, #btn-controls, #btn-rain { min-height: 44px; }
 
 /* Side panels (landscape) */
 .side { position: absolute; z-index: 14; border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; }
@@ -71,14 +91,17 @@ input { background: var(--navy2); border: 1px solid var(--cyan); border-radius: 
 .detail { background: rgba(6, 18, 31, 1); }
 .detail-title { letter-spacing: 2px; color: var(--text); }
 .detail-body { background: #07101d; border-radius: 5px; padding: 12px 14px; line-height: 1.8; color: #fff; }
-.source { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+.source { color: var(--muted); font-size: 12px; margin: 6px 0 0; white-space: pre-line; }  /* v31: keep Registration, callsign route and Following on separate lines */
 
-.layers { display: flex; align-items: center; gap: 5px; padding: 5px 8px; z-index: 14; }
+.layers { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 5px 8px; z-index: 14; }
 .layers-title { color: var(--cyan); letter-spacing: 1px; font-size: 12px; margin-right: 4px; }
-.layer { padding: 7px 4px; flex: 1 1 0; min-width: 0; font-size: 13px; }
-.toolbar { position: absolute; z-index: 14; display: flex; gap: 6px; }
-.toolbar .btn { padding: 8px 6px; font-size: 13px; }
+.layer { padding: 7px 8px; flex: 0 0 auto; font-size: 13px; white-space: nowrap; }
+.toolbar { position: absolute; z-index: 14; display: flex; flex-wrap: wrap; gap: 6px; }
+.toolbar .btn { padding: 8px 8px; font-size: 13px; flex: 0 0 auto; }
 .corner { position: absolute; z-index: 15; background: rgba(11, 30, 48, 0.9); }
+#sheet { position: static; pointer-events: none; }
+#sheet-head, #control-stack, #sheet .side, #sheet .layers, #sheet .toolbar, #sheet .corner { pointer-events: auto; }
+.scroll-y { overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain; }
 
 /* Overlays */
 .overlay { position: absolute; left: 0; right: 0; z-index: 30; background: rgba(6, 18, 31, 0.96); padding: 16px calc(24px + var(--sar)) 16px calc(24px + var(--sal)); overflow-y: auto; -webkit-overflow-scrolling: touch; }
@@ -90,7 +113,12 @@ input { background: var(--navy2); border: 1px solid var(--cyan); border-radius: 
 .legend-item canvas { width: 44px; height: 44px; }
 .btnrow { display: flex; flex-wrap: wrap; gap: 8px; }
 .btnrow .btn { min-width: 84px; }
-.legend-close { position: absolute; right: calc(24px + var(--sar)); bottom: 16px; min-width: 110px; }
+/* Keep dismissal outside the scrollport so legend rows cannot move under it. */
+#legend { display: flex; flex-direction: column; overflow: hidden; }
+.legend-header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.legend-header h2 { min-width: 0; margin: 0; }
+.legend-close { flex: 0 0 auto; min-width: 84px; min-height: 44px; }
+.legend-content { flex: 1 1 auto; min-height: 0; padding: 2px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 
 .modal-back { position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 40; background: rgba(0, 0, 0, 0.35); display: flex; align-items: center; justify-content: center;
   padding: calc(var(--sat) + 8px) calc(var(--sar) + 8px) calc(var(--sab) + 8px) calc(var(--sal) + 8px); }
@@ -106,94 +134,245 @@ input { background: var(--navy2); border: 1px solid var(--cyan); border-radius: 
 .ring-swatch { color: #000 !important; }
 .ring-swatch.on { border: 3px solid #000; }
 
-/* ---------- Landscape (iPad Air 2 1024x768, iPhone landscape) ---------- */
-body.landscape #follow-chip { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 38px); }
-body.landscape #map-status { top: calc(var(--sat) + var(--top) + 64px); }
-body.landscape #rain-status { top: calc(var(--sat) + var(--top) + 84px); }
-body.landscape #wx-status { top: calc(var(--sat) + var(--top) + 106px); }
-body.landscape .banner { top: calc(var(--sat) + var(--top) + 8px); }
-body.landscape #header-card { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 3px); }
-body.landscape #map-status { left: calc(16px + var(--sal)); top: calc(var(--sat) + var(--top) + 36px); }
-body.landscape #rain-status { left: calc(16px + var(--sal)); top: calc(var(--sat) + var(--top) + 56px); }
-body.landscape #wx-status { left: calc(16px + var(--sal)); top: calc(var(--sat) + var(--top) + 78px); }
-body.landscape #demo-badge { right: calc(12px + var(--sar)); top: calc(var(--sat) + var(--top) + 6px); }
-body.landscape .side { right: calc(16px + var(--sar)); width: var(--side); }
-body.landscape #weather-panel { top: calc(var(--sat) + var(--top) + 22px); bottom: calc(var(--sab) + var(--bottom) + 64px); }
-body.landscape #detail-panel { top: calc(var(--sat) + var(--top) + 82px); bottom: calc(var(--sab) + var(--bottom) + 72px); }
-body.landscape .layers { left: calc(16px + var(--sal)); bottom: calc(var(--sab) + var(--bottom) + 52px); width: 600px; max-width: calc(100% - var(--side) - 48px); }
-body.landscape .toolbar { left: calc(16px + var(--sal)); bottom: calc(var(--sab) + var(--bottom) + 4px); }
-body.landscape #btn-controls { right: calc(16px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 5px); width: 116px; height: 42px; }
-body.landscape #btn-rain { right: calc(146px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 5px); width: 146px; height: 42px; line-height: 1.15; padding: 2px; }
+/* ---------- Landscape (iPad 1024x768 and iPhone 844x390) ---------- */
+body.landscape #live-hud { max-width: 520px; right: calc(var(--sar) + var(--side) + 18px); }
+body.landscape .side { right: calc(10px + var(--sar)); width: var(--side); display: block;
+  top: calc(var(--sat) + var(--top) + 8px); bottom: calc(var(--sab) + var(--bottom) + 58px);
+  overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain; }
+body.landscape .side .side-head, body.landscape .side .row, body.landscape .side .tabs, body.landscape .side .report, body.landscape .side .source { flex: none; }
+body.landscape .report { overflow: visible; min-height: 0; max-height: none; }
+body.landscape #control-stack { position: absolute; z-index: 14; left: calc(8px + var(--sal));
+  bottom: calc(var(--sab) + var(--bottom) + 6px); width: calc(100% - var(--side) - 28px - var(--sal) - var(--sar));
+  display: flex; flex-direction: column; gap: 6px; max-height: calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 110px);
+  overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
+body.landscape #control-stack .layers, body.landscape #control-stack .toolbar { position: static; width: auto; max-width: none; left: auto; right: auto; bottom: auto; }
+body.landscape #btn-controls { right: calc(10px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 100px; height: 42px; }
+body.landscape #btn-rain { right: calc(118px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 132px; height: 42px; line-height: 1.15; padding: 2px; }
 body.landscape .overlay { top: calc(var(--sat) + var(--top)); bottom: calc(var(--sab) + var(--bottom)); }
+@media (orientation: landscape) and (max-height: 520px) {
+  body.landscape { --side: 300px; --top: 56px; }
+  body.landscape #topbar { align-items: flex-end; padding-top: max(var(--sat), 6px); padding-bottom: 4px; }
+  body.landscape .tb { min-height: 44px; padding: 0 10px; font-size: 13px; }
+  body.landscape .side { top: calc(var(--sat) + var(--top) + 4px); bottom: calc(var(--sab) + var(--bottom) + 52px); right: calc(6px + var(--sar)); }
+  body.landscape #btn-controls { width: 72px; height: 36px; }
+  body.landscape #btn-rain { width: 108px; height: 36px; right: calc(84px + var(--sar)); }
+}
 
-/* ---------- Portrait (iPhone 390x844, iPad Air 2 768x1024) ---------- */
-body.portrait { --top: 70px; }
+/* ---------- Portrait (iPhone 390x844, iPad 768x1024) ---------- */
+body.portrait { --top: 80px; }
 body.portrait #topbar { flex-direction: column; align-items: stretch; justify-content: flex-start; padding-top: calc(var(--sat) + 4px); }
 body.portrait .brand { padding: 2px 0 4px 12px; font-size: 13px; }
-body.portrait .topbtns { padding: 0 calc(6px + var(--sar)) 0 calc(6px + var(--sal)); gap: 4px; }
-body.portrait .tb { flex: 1 1 0; min-width: 0; padding: 0 1px; font-size: 11px; height: 30px; overflow: hidden; }
+body.portrait .topbtns { display: grid; grid-template-columns: repeat(5, minmax(44px, 1fr)) minmax(62px, 1.4fr) minmax(66px, 1.5fr);
+  padding: 0 calc(3px + var(--sar)) 0 calc(3px + var(--sal)); gap: 2px; }
+body.portrait .tb { padding: 0 1px; font-size: 12px; }
 body.portrait #bottom span { padding: 0 6px; font-size: 12px; }
 body.portrait #btm-age { flex: 1.2 1 0; }
-body.portrait .banner { top: calc(var(--sat) + var(--top) + 58px); max-width: 92%; }
-body.portrait #demo-badge { top: calc(var(--sat) + var(--top) + 34px); }
-body.portrait.following #demo-badge { top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); }
-body.portrait #follow-chip { left: calc(6px + var(--sal)); top: calc(var(--sat) + var(--top) + 34px); }
-body.portrait .banner { top: calc(var(--sat) + var(--top) + 36px); max-width: 94%; font-size: 13px; }
-body.portrait #header-card { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); top: calc(var(--sat) + var(--top) + 3px); max-width: none; justify-content: space-between; font-size: 12px; }
-body.portrait #map-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 62px); }
-body.portrait #rain-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 82px); }
-body.portrait #wx-status { left: calc(8px + var(--sal)); top: calc(var(--sat) + var(--top) + 102px); }
-body.portrait #demo-badge { right: calc(8px + var(--sar)); top: calc(var(--sat) + var(--top) + 34px); }
-body.portrait .side { left: 0; right: 0; bottom: calc(var(--sab) + var(--bottom)); width: auto; border-radius: 14px 14px 0 0; max-height: 52%;
-  padding: 8px 12px 10px; background: rgba(6, 18, 31, 0.97); }
+body.portrait #live-hud { align-items: center; }
+body.portrait #follow-chip { align-self: flex-end; }
+body.portrait #btn-controls { right: calc(8px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 8px); width: 112px; height: 44px; min-height: 44px; }
+body.portrait .side { left: 0; right: 0; bottom: calc(var(--sab) + var(--bottom) + 56px); width: auto; border-radius: 14px 14px 0 0; max-height: 52%;
+  padding: 8px 12px 10px; background: rgba(6, 18, 31, 0.97);
+  overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain; }
 body.portrait .side:before { content: ""; display: block; width: 44px; height: 4px; border-radius: 2px; background: #2a6a88; margin: 0 auto 6px; }
-body.portrait .detail-body { min-height: 160px; }
-body.portrait #weather-panel { max-height: 56%; }
-body.portrait #weather-report { min-height: 110px; }
-body.portrait .layers { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 92px); flex-wrap: wrap; }
-body.portrait .layer { flex: 1 1 28%; }
-body.portrait .layers-title { flex: 1 1 100%; }
-body.portrait .toolbar { left: calc(6px + var(--sal)); right: calc(6px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 48px); flex-wrap: wrap; }
-body.portrait .toolbar .btn { flex: 1 1 30%; min-width: 0; padding: 8px 2px; font-size: 12px; }
-body.portrait #btn-controls { right: calc(6px + var(--sar)); bottom: calc(var(--sab) + var(--bottom) + 4px); width: 32%; height: 40px; }
-body.portrait #btn-rain { left: calc(6px + var(--sal)); bottom: calc(var(--sab) + var(--bottom) + 4px); width: 44%; height: 40px; line-height: 1.1; padding: 2px; font-size: 12px; }
+body.portrait .detail-body { min-height: 120px; }
 body.portrait .overlay { top: calc(var(--sat) + var(--top)); bottom: calc(var(--sab) + var(--bottom)); padding-left: calc(14px + var(--sal)); padding-right: calc(14px + var(--sar)); }
 body.portrait .legend-grid { grid-template-columns: 1fr; }
 body.portrait .legend-item canvas { width: 36px; height: 36px; }
-body.portrait .legend-close { position: static; margin-top: 12px; float: right; }
 body.portrait .btnrow .btn { min-width: 70px; flex: 1 1 28%; }
 
-@media (max-width: 430px) and (orientation: portrait) {
-  body.portrait .tb { font-size: 10px; letter-spacing: 0; }
-  body.portrait #btn-find, body.portrait #btn-settings { letter-spacing: 0; }
+/* One scrollable drawer: toolbar, layers, weather radar, and the report cannot overlap. */
+body.portrait.controls-open #sheet {
+  position: absolute; left: 0; right: 0; bottom: calc(var(--sab) + var(--bottom)); z-index: 18; pointer-events: auto;
+  display: flex; flex-direction: column; gap: 8px;
+  /* Start below the measured HUD (banner, FOLLOWING/Stop chip, status pills). */
+  max-height: min(calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 12px),
+    calc(100% - var(--hud-bottom, 0px) - var(--sab) - var(--bottom) - 8px));
+  padding: 8px 10px 10px; border-radius: 16px 16px 0 0;
+  background: rgba(6, 18, 31, 0.97); border: 1px solid var(--line); border-bottom: 0;
+  overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior: contain;
 }
-body.portrait #demo-badge { top: auto; bottom: calc(var(--sab) + var(--bottom) + 8px); right: auto; left: calc(8px + var(--sal)); }
+body.portrait.controls-open.has-banner #sheet { max-height: min(calc(100% - var(--sat) - var(--top) - var(--sab) - var(--bottom) - 64px),
+    calc(100% - var(--hud-bottom, 0px) - var(--sab) - var(--bottom) - 8px)); }
+body.portrait.controls-open #sheet-head { position: sticky; top: 0; z-index: 16; display: flex; gap: 8px; padding-bottom: 4px; background: rgba(6, 18, 31, 0.98); }
+body.portrait.controls-open #sheet-head .btn { position: static; flex: 1 1 0; width: auto; height: 44px; margin: 0; }
+body.portrait.controls-open #control-stack { position: static; display: flex; flex-direction: column; gap: 8px; width: auto; max-height: none; overflow: visible; }
+body.portrait.controls-open #layers-panel,
+body.portrait.controls-open #toolbar,
+body.portrait.controls-open .side { position: static; display: block; left: auto; right: auto; top: auto; bottom: auto; width: auto; max-width: none; max-height: none; height: auto; margin: 0; overflow: visible; }
+body.portrait.controls-open .layers-title { flex: 1 1 100%; }
+body.portrait.controls-open .toolbar .btn { flex: 1 1 30%; }
+body.portrait.controls-open .report { overflow: visible; min-height: 0; max-height: none; flex: none; }
 
-/* Portrait: keep Controls / layers / toolbar reachable above an open bottom sheet. */
-body.portrait.controls-open #weather-panel { max-height: 40%; }
-body.portrait.controls-open .toolbar { bottom: calc(var(--sab) + var(--bottom) + 40% + 6px); }
-body.portrait.controls-open .layers { bottom: calc(var(--sab) + var(--bottom) + 40% + 92px); }
-body.portrait.sheet-open #btn-controls, body.portrait.sheet-open #btn-rain { bottom: calc(var(--sab) + var(--bottom) + var(--sheet-h, 45%) + 6px); }
-body.portrait.sheet-open #demo-badge { bottom: calc(var(--sab) + var(--bottom) + var(--sheet-h, 45%) + 8px); }
-body.portrait .legend-close { position: static; float: none; display: block; margin: 14px 0 20px auto; }
-body.portrait.sheet-open #demo-badge, body.portrait.following #demo-badge { top: auto; }
-body.portrait #follow-chip { left: auto; right: calc(6px + var(--sar)); }
-body.portrait #follow-chip { top: calc(var(--sat) + var(--top) + 104px); }
-/* Short landscape phones (iPhone landscape, ~844x390): compact side panel and stacked bars. */
-@media (orientation: landscape) and (max-height: 480px) {
-  body.landscape { --side: 330px; }
-  body.landscape #weather-panel { top: calc(var(--sat) + var(--top) + 4px); bottom: calc(var(--sab) + var(--bottom) + 46px); }
-  body.landscape #detail-panel { top: calc(var(--sat) + var(--top) + 40px); bottom: calc(var(--sab) + var(--bottom) + 46px); }
-  body.landscape .layers { bottom: calc(var(--sab) + var(--bottom) + 46px); width: 470px; }
-  body.landscape .toolbar { bottom: calc(var(--sab) + var(--bottom) + 2px); }
-  body.landscape .toolbar .btn { padding: 6px 5px; font-size: 12px; }
-  body.landscape #btn-controls { width: 90px; height: 38px; right: calc(8px + var(--sar)); }
-  body.landscape #btn-rain { width: 120px; height: 38px; right: calc(106px + var(--sar)); }
-  body.landscape .side { right: calc(8px + var(--sar)); }
+@media (max-width: 359px) and (orientation: portrait) {
+  body.portrait { --top: 126px; }
+  body.portrait .topbtns { grid-template-columns: repeat(4, minmax(44px, 1fr)); }
 }
-@media (orientation: landscape) and (max-height: 480px) {
-  body.landscape .layers { width: 440px; max-width: calc(100% - var(--side) - 40px - var(--sar) - var(--sal)); }
-  body.landscape #weather-panel { top: calc(var(--sat) + var(--top) + 46px); }
-  body.landscape #demo-badge { top: auto; bottom: calc(var(--sab) + var(--bottom) + 4px); right: auto; left: calc(8px + var(--sal)); }
-  body.landscape.controls-open #demo-badge { display: none; }
+@media (orientation: landscape) and (max-height: 340px) {
+  body.landscape.controls-open #control-scroll-hint { position: sticky; top: 0; z-index: 1; display: block;
+    margin: 0; padding: 4px 6px; background: var(--navy2); border-bottom: 1px solid var(--line); color: var(--text);
+    font-size: 12px; pointer-events: none; }
+}
+
+/* Replay is a separate historical aircraft view; the live HUD is never mixed into it. */
+body.replaying .topbtns, body.replaying #sheet, body.replaying #live-hud,
+body.replaying #bottom, body.replaying .overlay { visibility: hidden !important; }
+#replay-panel { position: absolute; z-index: 32; left: 50%; transform: translateX(-50%);
+  bottom: calc(var(--sab) + 8px); width: min(510px, calc(100% - 24px - var(--sal) - var(--sar)));
+  max-height: 52%; overflow: auto; padding: 9px 12px; border: 1px solid #c084fc;
+  border-radius: 9px; background: #241636; color: #f8eeff; touch-action: pan-y; }
+.replay-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+#replay-heading { font-size: 15px; margin: 0; }
+#replay-live { min-height: 44px; white-space: nowrap; }
+#replay-panel label, #replay-note { font-size: 12px; }
+#replay-time { display: block; width: 100%; min-height: 44px; height: 44px; margin: 0; accent-color: #d8b4fe; }
+#replay-note { margin: 1px 0 0; }
+
+#weather-radar-credit, #weather-precip-credit, #weather-cloud-credit { pointer-events: auto; color: var(--cyan); }
+
+#replay-aircraft { display: block; width: 100%; min-height: 44px; margin: 2px 0 5px;
+  font: inherit; color: #f8eeff; background: #302045; border: 1px solid #c084fc; border-radius: 5px; }
+
+/* Make all seven map actions fit inside landscape screen and hardware insets. */
+@media (orientation: landscape) and (max-width: 788px) {
+  body.landscape { --top: 70px; }
+  body.landscape #topbar { flex-direction: column; align-items: stretch; justify-content: flex-start;
+    padding-top: calc(var(--sat) + 3px); padding-bottom: 3px; }
+  body.landscape .brand { padding: 0 8px 3px; font-size: 12px; }
+  body.landscape .topbtns { display: grid; grid-template-columns: repeat(7, minmax(44px, 1fr));
+    padding: 0 4px; gap: 3px; }
+  body.landscape .tb { min-width: 44px; min-height: 44px; padding: 0 2px; font-size: clamp(9px, 2vw, 12px); }
+}
+@media (orientation: landscape) and (max-width: 435px) {
+  body.landscape { --top: 118px; }
+  body.landscape .topbtns { grid-template-columns: repeat(4, minmax(44px, 1fr)); }
+}
+#setup-title { font-size: 15px; margin: 0; }
+
+/* v29 touch targets: Close and Follow stay at least 44x44 CSS px. */
+#detail-close, #btn-follow { min-width: 44px; min-height: 44px; }
+#follow-chip { min-width: 44px; font-weight: 600; }
+
+/* v29: weather/radar/METAR info pill fades out 5 s after appearing or changing. */
+#weather-data-pill { transition: opacity 0.6s ease; }
+#weather-data-pill.weather-pill-fading { opacity: 0; pointer-events: none; }
+#weather-data-pill.weather-pill-faded { opacity: 0; visibility: hidden; pointer-events: none; }
+
+/* v30: landscape phone aircraft card. The side panel scrolls when its rows do
+   not fit; keep the title/Close header and Follow pinned, lay the rows out in
+   two columns on short screens so every row is visible, and keep the card
+   clear of the top bar and the Controls button. */
+body.landscape #detail-panel { z-index: 26; }
+body.landscape #detail-panel > .side-head {
+  position: sticky; top: -10px; z-index: 2; margin: -10px -12px 8px; padding: 10px 12px 6px;
+  background: rgba(6, 18, 31, 1);
+}
+body.landscape #detail-panel > #btn-follow {
+  position: sticky; top: 50px; z-index: 2;
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  body.landscape #detail-panel { padding: 6px 10px 8px; bottom: calc(var(--sab) + var(--bottom) + 54px); }
+  body.landscape #detail-panel > .side-head { top: -6px; margin: -6px -10px 4px; padding: 6px 10px 4px; }
+  body.landscape #detail-panel > #btn-follow { top: 48px; margin-bottom: 4px; padding: 6px 12px; }
+  body.landscape #detail-panel { width: min(400px, calc(100% - 300px - var(--sal) - var(--sar))); }
+  body.landscape #detail-panel .detail-body {
+    columns: 2; column-gap: 10px; padding: 6px 8px; line-height: 1.4; font-size: 13px; white-space: pre;
+  }
+  body.landscape #detail-panel .source { margin-top: 3px; font-size: 11px; }
+}
+@media (orientation: landscape) and (max-height: 380px) {
+  body.landscape #detail-panel .detail-body { line-height: 1.3; padding: 4px 8px; }
+  body.landscape #detail-panel > .side-head { margin-bottom: 2px; padding-top: 4px; padding-bottom: 2px; }
+  body.landscape #detail-panel > #btn-follow { margin-bottom: 2px; }
+  body.landscape #detail-panel .source { margin-top: 1px; }
+}
+@media (orientation: landscape) and (max-height: 340px) {
+  body.landscape #detail-panel .detail-body { line-height: 1.25; font-size: 12px; padding: 4px 8px; }
+  body.landscape #detail-panel > #btn-follow { min-height: 44px; }
+  body.landscape #detail-panel > .side-head { margin-bottom: 2px; }
+  body.landscape #detail-panel .source { margin-top: 1px; }
+}
+@media (orientation: landscape) and (max-width: 640px) and (max-height: 340px) {
+  /* Very short, narrow landscape: drop the pinned Follow under the rows'
+     columns by using three compact columns across a wider card. */
+  body.landscape #detail-panel { width: min(440px, calc(100% - 120px - var(--sal) - var(--sar))); }
+  body.landscape #detail-panel .detail-body { columns: 3; column-gap: 8px; font-size: 11px; line-height: 1.3; }
+}
+
+/* v31: cloud colour legend sits bottom-left, just above the status bar and
+   opposite the bottom-right Controls button. It never takes map touches. */
+#cloud-color-legend { position: absolute; z-index: 13; left: calc(8px + var(--sal));
+  bottom: calc(var(--sab) + var(--bottom) + 8px); align-self: auto;
+  max-width: min(250px, calc(100% - 140px - var(--sal) - var(--sar)));
+  padding: 3px 6px; text-align: left; pointer-events: none; background: rgba(0,0,0,.72); }
+/* v31 polish: compact two-line legend so it covers less of the map and
+   fewer aircraft labels, especially in landscape. */
+#cloud-color-legend .cloud-legend-title { font-size: 10px; }
+#cloud-color-legend .cloud-legend-ramp { font-size: 11px; gap: 4px; }
+#cloud-color-legend .cloud-legend-ramp i { width: clamp(18px, 8vw, 40px); height: 5px; }
+#cloud-color-legend .cloud-legend-note { display: inline; font-size: 10px; }
+#cloud-color-legend .cloud-legend-note + .cloud-legend-note::before { content: ' \00b7 '; }
+body.portrait #cloud-color-legend { max-width: calc(100% - 136px - var(--sal) - var(--sar)); }
+body.landscape #cloud-color-legend { max-width: min(250px, calc(100% - 250px - var(--sal) - var(--sar))); }
+/* Hide it while the controls drawer or a portrait bottom sheet covers that corner. */
+body.controls-open #cloud-color-legend,
+body.v31-sheet-open #cloud-color-legend,
+body.v31-overlay-open #cloud-color-legend { visibility: hidden; }
+
+/* v31: compact one-line weather status/attribution pill. */
+#weather-data-pill { font-size: 11px; line-height: 1.25; padding: 1px 6px; }
+#weather-data-pill a { font-size: 10px; }
+
+/* v31: keep SETTINGS clear of right-edge overlays on iPhone portrait, and keep
+   the bottom status labels from truncating. */
+body.portrait .topbtns { padding-right: calc(16px + var(--sar)); }
+body.portrait #bottom span { padding: 0 4px; font-size: 11px; }
+body.portrait #btm-wifi { flex: 0.8 1 0; }
+body.portrait #btm-range { flex: 1.1 1 0; }
+
+/* v32: prominent Airline / Departure / Arrival block at the top of the aircraft card. */
+.detail-route { margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--cyan); border-radius: 5px;
+  background: #0b2236; color: #fff; font-size: 15px; line-height: 1.55; white-space: pre-line; overflow-wrap: anywhere; }
+.detail-route.hidden { display: none !important; }
+body.landscape #detail-panel > #detail-route { flex: none; }
+
+/* v32: narrow portrait (iPhone 375/390, and a pinch-zoomed page whose visible
+   visual viewport is narrow): every top-bar button, weather-panel control and
+   bottom status label stays inside the visible width. */
+body.portrait .topbtns, body.portrait .tb, body.portrait #weather-panel,
+body.portrait #weather-panel .side-head, body.portrait #weather-panel .row, body.portrait #weather-panel .tabs,
+body.portrait.controls-open #sheet, body.portrait.controls-open #control-stack { min-width: 0; }
+body.portrait #weather-panel, body.portrait.controls-open #control-stack, body.portrait.controls-open #layers-panel,
+body.portrait.controls-open #toolbar { max-width: 100%; }
+body.portrait #weather-panel input, body.portrait #weather-panel .btn, body.portrait #weather-panel .tab { min-width: 0; max-width: 100%; }
+body.portrait #weather-panel input { width: 0; flex: 1 1 0; }
+@media (min-width: 360px) and (max-width: 430px) and (orientation: portrait) {
+  body.portrait .topbtns { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.55fr) minmax(0, 1.5fr);
+    gap: 2px; padding-left: calc(3px + var(--sal)); padding-right: calc(3px + var(--sar)); }
+  body.portrait .tb { min-width: 0; padding: 0 1px; font-size: 12px; }
+  body.portrait #bottom span { min-width: 0; padding: 0 3px; font-size: 11px; }
+  body.portrait #weather-panel .btn.small, body.portrait #weather-panel .btn { padding-left: 8px; padding-right: 8px; }
+}
+body.vv-narrow.portrait .topbtns { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.55fr) minmax(0, 1.5fr);
+  gap: 2px; padding-left: calc(3px + var(--sal)); padding-right: calc(3px + var(--sar)); }
+body.vv-narrow.portrait .tb { min-width: 0; padding: 0; font-size: 12px; letter-spacing: -0.2px; }
+body.vv-narrow.portrait #bottom { font-size: 11px; }
+body.vv-narrow.portrait #bottom span { min-width: 0; padding: 0 3px; font-size: inherit; }
+body.vv-narrow.portrait #weather-panel .btn.small, body.vv-narrow.portrait #weather-panel .btn { padding-left: 8px; padding-right: 8px; }
+
+/* v32: MSI/Linux font metrics render top-bar labels ~2px wider; keep a little slack. */
+@media (min-width: 360px) and (max-width: 430px) and (orientation: portrait) {
+  body.portrait .tb { letter-spacing: -0.2px; }
+}
+body.vv-narrow.portrait .tb { letter-spacing: -0.2px; }
+
+/* v35: iPhone portrait footer — every status fits without ellipsis. Items size to
+   their content and share the row; compact wording is chosen in app.js. */
+body.portrait #bottom { justify-content: space-between; font-size: 12px; }
+/* v35 review: spans inherit the footer's fitted font size so fitFooterText can shrink
+   them; if text still overflows at the minimum size, show an ellipsis, never a mid-word clip. */
+body.portrait #bottom span { flex: 0 1 auto; min-width: 0; padding: 0 6px; font-size: inherit; text-overflow: ellipsis; }
+body.portrait #btm-range { margin-left: auto; }
+@media (max-width: 430px) and (orientation: portrait) {
+  body.portrait #bottom { font-size: 11px; }
+  body.portrait #bottom span { padding: 0 5px; }
 }
