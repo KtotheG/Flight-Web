@@ -19,6 +19,7 @@ sources used by the app so Safari never hits cross-origin (CORS) restrictions:
 """
 from collections import OrderedDict
 from contextvars import ContextVar
+import gzip
 import hashlib
 import ipaddress
 import http.client
@@ -1964,8 +1965,72 @@ def _route_public_found(found):
     if isinstance(found, dict):
         for key in ("origin", "destination"):
             if key in found:
-                found[key] = _route_public(found[key])
+                found[key] = _route_public(_route_enrich_airport(found[key]))
     return found
+
+
+# Airport names: hexdb.io routes are bare ICAO pairs ("KPDX-KJFK") and adsbdb.com /
+# adsb.lol standing data carry a city and airport name but never the state. Every route
+# endpoint is enriched from a bundled extract of OurAirports (public domain) so the card
+# can show city, state and airport name instead of a bare K designator. No network calls.
+_ROUTE_AIRPORT_DB = None
+_ROUTE_AIRPORT_DB_LOCK = threading.Lock()
+
+
+def _route_airport_db():
+    global _ROUTE_AIRPORT_DB
+    if _ROUTE_AIRPORT_DB is None:
+        with _ROUTE_AIRPORT_DB_LOCK:
+            if _ROUTE_AIRPORT_DB is None:
+                data = {"C": {}, "I": {}}
+                try:
+                    with gzip.open(os.path.join(HERE, "route_airports.json.gz"), "rt", encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                    if isinstance(loaded, dict) and isinstance(loaded.get("C"), dict):
+                        data = {"C": loaded["C"], "I": loaded.get("I") if isinstance(loaded.get("I"), dict) else {}}
+                except Exception:
+                    pass
+                _ROUTE_AIRPORT_DB = data
+    return _ROUTE_AIRPORT_DB
+
+
+def _route_db_lookup(code, prefer_iata):
+    if not isinstance(code, str):
+        return None
+    code = code.strip().upper()
+    if not _ROUTE_AIRPORT.fullmatch(code):
+        return None
+    db = _route_airport_db()
+    codes, iata = db["C"], db["I"]
+    order = ("iata", "code") if prefer_iata or len(code) == 3 else ("code", "iata")
+    for how in order:
+        if how == "code":
+            rec = codes.get(code)
+        else:
+            mapped = iata.get(code)
+            rec = codes.get(mapped) if isinstance(mapped, str) else None
+        if isinstance(rec, list) and len(rec) >= 3:
+            return rec
+    return None
+
+
+def _route_enrich_airport(ap):
+    """Fill missing municipality (city), region (US/CA/AU state or province, else country)
+    and airport name from the bundled OurAirports extract. Provider values are kept."""
+    if not isinstance(ap, dict):
+        return ap
+    rec = _route_db_lookup(ap.get("icao_code"), False)
+    if rec is None and not ap.get("icao_code"):
+        rec = _route_db_lookup(ap.get("iata_code"), True)
+    elif rec is None and isinstance(ap.get("icao_code"), str) and len(ap["icao_code"].strip()) == 3:
+        rec = _route_db_lookup(ap.get("iata_code"), True)
+    if rec is None:
+        return ap
+    out = dict(ap)
+    for key, value, limit in (("municipality", rec[0], 80), ("region", rec[1], 40), ("name", rec[2], 80)):
+        if isinstance(value, str) and value.strip() and not out.get(key):
+            out[key] = value.strip()[:limit]
+    return out
 
 
 _ROUTE_EARTH_NM = 3440.065

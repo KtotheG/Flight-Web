@@ -2376,14 +2376,24 @@ function routeAirportLabel(ap) {
   if (!ap || typeof ap !== 'object') return '';
   function code(v) { return typeof v === 'string' ? v.replace(/[^A-Z0-9]/gi, '').toUpperCase().slice(0, 4) : ''; }
   var icao = code(ap.icao_code), iata = code(ap.iata_code);
-  var city = typeof ap.municipality === 'string' ?
-    ap.municipality.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+  function clean(v, n) {
+    return typeof v === 'string' ?
+      v.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n) : '';
+  }
+  var city = clean(ap.municipality, 40);
+  /* Airport names: region = US/CA/AU state or province (else country); name = airport name. */
+  var region = clean(ap.region, 24), name = clean(ap.name, 60);
   var codes = iata && icao && iata !== icao ? iata + ' / ' + icao : (icao || iata);
-  if (city && codes) return city + ' (' + codes + ')';
-  if (city || codes) return city || codes;
-  /* v34 Codex HOLD: name-only endpoints (no ICAO/IATA/municipality) still render. */
-  return typeof ap.name === 'string' ?
-    ap.name.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+  var place = city && region && city.toLowerCase() !== region.toLowerCase() ? city + ', ' + region : (city || region);
+  if (name && place && name.toLowerCase() !== place.toLowerCase() && name.toLowerCase() !== city.toLowerCase()) {
+    place = place + ' \u2014 ' + name;
+  } else if (!place && name) {
+    place = name;
+  }
+  if (place && codes) return place + ' (' + codes + ')';
+  if (place || codes) return place || codes;
+  /* v34 Codex HOLD: name-only endpoints (no ICAO/IATA/municipality) still render (handled above). */
+  return '';
 }
 function routeBlockText(cs) {
   var r = routeCache[cs];
