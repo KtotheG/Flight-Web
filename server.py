@@ -186,7 +186,7 @@ MiB = 1024 * 1024
 CACHE_BUDGET = {"aircraft": 4 * MiB, "metar": 4 * MiB, "weather": 4 * MiB,
                 "weather-report": 2 * MiB, "rainviewer": MiB, "geocode": MiB,
                 "eox": 12 * MiB, "lights": 8 * MiB, "sectional": 12 * MiB,
-                "rain": 8 * MiB, "route": MiB}
+                "rain": 8 * MiB, "route": MiB, "airport": 2 * MiB}
 CACHE_ENTRY_LIMIT = 512
 _cache_group = ContextVar("cache_group", default=None)
 _cache = {group: OrderedDict() for group in CACHE_BUDGET}
@@ -2254,6 +2254,652 @@ def api_elevation(p):
     return 200, "application/json", body
 
 
+
+# ---------------------------------------------------------------- FC-74: tap-on-airport info
+# GET /api/airport?code=KTUS aggregates free, no-key sources:
+#   identity/runways/frequencies: bundled OurAirports extract (airport_details.json.gz, public domain)
+#   supplemental fields: AviationWeather.gov /api/data/airport (FAA NASR-derived)
+#   METAR/TAF: api_report (aviationweather.gov -> NOAA tgftp -> IEM failover)
+#   D-ATIS: api_report type=atis (ATIS Relay)
+_AIRPORT_DETAIL_DB = None
+_AIRPORT_DETAIL_LOCK = threading.Lock()
+_AIRPORT_CODE = re.compile(r"[A-Z0-9]{3,4}")
+_AIRPORT_INFO_CACHE = OrderedDict()
+_AIRPORT_INFO_LOCK = threading.Lock()
+_AIRPORT_INFO_TTL = 90
+_AIRPORT_INFO_CAP = 300
+_AIRPORT_TYPE_LABEL = {
+    "large_airport": "Large airport", "medium_airport": "Medium airport", "small_airport": "Small airport",
+    "heliport": "Heliport", "seaplane_base": "Seaplane base", "balloonport": "Balloonport", "closed": "Closed",
+}
+_AIRPORT_SURFACE = {
+    "ASP": "Asphalt", "ASPH": "Asphalt", "CON": "Concrete", "CONC": "Concrete", "PEM": "Partial asphalt",
+    "TURF": "Turf", "GRS": "Grass", "GRE": "Grass", "GRVL": "Gravel", "GVL": "Gravel", "DIRT": "Dirt",
+    "WATER": "Water", "SAND": "Sand", "SNOW": "Snow", "ICE": "Ice", "MATS": "Mats", "TREATED": "Treated",
+    "COP": "Composite", "BIT": "Bituminous", "CORAL": "Coral", "METAL": "Metal", "WOOD": "Wood",
+}
+_AIRPORT_FREQ_LABEL = {
+    "TWR": "Tower", "LCL": "Tower", "GND": "Ground", "ATIS": "ATIS", "AWOS": "AWOS", "ASOS": "ASOS",
+    "CTAF": "CTAF", "UNIC": "UNICOM", "UNICOM": "UNICOM", "A/D": "Approach/Departure", "APP": "Approach",
+    "DEP": "Departure", "CLD": "Clearance delivery", "CD": "Clearance delivery", "RDO": "Radio",
+    "FSS": "Flight service", "CNTR": "Center", "CNTR/ARTCC": "Center", "MISC": "Other", "INFO": "Information",
+    "EMERG": "Emergency", "OPS": "Operations", "RAMP": "Ramp", "APRON": "Apron",
+}
+_AIRPORT_FREQ_ORDER = ["ATIS", "AWOS", "ASOS", "Tower", "Ground", "Clearance delivery", "Approach/Departure",
+                       "Approach", "Departure", "CTAF", "UNICOM"]
+
+
+def _airport_detail_db():
+    global _AIRPORT_DETAIL_DB
+    if _AIRPORT_DETAIL_DB is None:
+        with _AIRPORT_DETAIL_LOCK:
+            if _AIRPORT_DETAIL_DB is None:
+                data = {}
+                try:
+                    with gzip.open(os.path.join(HERE, "airport_details.json.gz"), "rt", encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                    if isinstance(loaded, dict) and isinstance(loaded.get("A"), dict):
+                        data = loaded["A"]
+                except Exception:
+                    data = {}
+                _AIRPORT_DETAIL_DB = data
+    return _AIRPORT_DETAIL_DB
+
+
+def _apt_text(value, limit=200):
+    """Clean display string: printable, collapsed whitespace, never JSON-looking or placeholder text."""
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return ""
+        value = str(value)
+    if not isinstance(value, str):
+        return ""
+    s = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in value)
+    s = " ".join(s.split())
+    if not s or s in ("{}", "[]", "null", "undefined", "None", "-", "N/A"):
+        return ""
+    if s[0] in "{[" or s[-1] in "}]" and s[0] in "{[\"'":
+        return ""
+    if '{"' in s or '":' in s:
+        return ""
+    return s[:limit]
+
+
+def _apt_num(value, lo, hi):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return None
+    if not isinstance(value, (int, float)) or not math.isfinite(value) or not (lo <= value <= hi):
+        return None
+    return float(value)
+
+
+def _apt_resolve(code):
+    """Return (icao_or_ident, bundled_record_or_None). 3-letter IATA codes map through the route table."""
+    db = _airport_detail_db()
+    rec = db.get(code)
+    if rec is None and len(code) == 3:
+        mapped = _route_airport_db()["I"].get(code)
+        if isinstance(mapped, str):
+            rec = db.get(mapped)
+            if rec is not None or _ROUTE_AIRPORT.fullmatch(mapped):
+                return mapped, rec
+        if ("K" + code) in db:
+            return "K" + code, db.get("K" + code)
+    return code, rec
+
+
+def _apt_fetch_json(url, ttl):
+    try:
+        with _leg_deadline(LEG_TIMEOUT):
+            status, _, body = fetch(url, ttl=ttl, max_bytes=512 * 1024)
+        if status != 200:
+            return None
+        doc = json.loads(body.decode("utf-8", "replace"))
+        return doc
+    except Exception:
+        return None
+
+
+def _apt_report(kind, code):
+    """(state, text) where state is ok / none / unavailable."""
+    try:
+        status, _, body = api_report({"type": [kind], "ids": [code]})
+    except Bad as exc:
+        if getattr(exc, "status", None) == 400:
+            return "none", ""
+        return "unavailable", ""
+    except Exception:
+        return "unavailable", ""
+    if status == 204:
+        return "none", ""
+    text = body.decode("utf-8", "replace")
+    if kind == "atis":
+        return ("ok", text) if text.strip() else ("none", "")
+    try:
+        rows = json.loads(text)
+    except ValueError:
+        return "unavailable", ""
+    if not isinstance(rows, list):
+        return "unavailable", ""
+    rows = [r for r in rows if isinstance(r, dict)]
+    if not rows:
+        return "none", ""
+    return "ok", rows
+
+
+def _apt_wind(wdir, wspd, wgst):
+    spd = _apt_num(wspd, 0, 300)
+    if spd is None:
+        return ""
+    if spd == 0 and (wdir in (0, "0", None, "") or str(wdir).upper() == "VRB"):
+        base = "Calm"
+    elif isinstance(wdir, str) and wdir.strip().upper() == "VRB":
+        base = "Variable at %d kt" % round(spd)
+    else:
+        d = _apt_num(wdir, 0, 360)
+        base = ("%03d deg at %d kt" % (int(d) % 360, round(spd))) if d is not None else ("%d kt" % round(spd))
+    g = _apt_num(wgst, 0, 300)
+    if g:
+        base += ", gusting %d kt" % round(g)
+    return base
+
+
+def _apt_vis(v):
+    if v is None or isinstance(v, bool):
+        return ""
+    s = str(v).strip()
+    if not s:
+        return ""
+    if s.endswith("+"):
+        return s[:-1] + "+ SM"
+    return s + " SM"
+
+
+def _apt_sky(clouds, cover=None):
+    parts, ceiling = [], None
+    if isinstance(clouds, list):
+        for c in clouds:
+            if not isinstance(c, dict):
+                continue
+            cov = _apt_text(c.get("cover"), 8).upper()
+            if not cov:
+                continue
+            base = _apt_num(c.get("base"), -2000, 60000)
+            label = {"CLR": "Clear", "SKC": "Clear", "CAVOK": "Clear (CAVOK)", "FEW": "Few", "SCT": "Scattered",
+                     "BKN": "Broken", "OVC": "Overcast", "OVX": "Vertical visibility", "VV": "Vertical visibility"}.get(cov, cov)
+            if base is not None and cov not in ("CLR", "SKC", "CAVOK"):
+                label += " at %s ft" % format(int(base), ",")
+            parts.append(label)
+            if cov in ("BKN", "OVC", "OVX", "VV") and base is not None and (ceiling is None or base < ceiling):
+                ceiling = base
+    if not parts and isinstance(cover, str) and cover.strip():
+        parts.append({"CLR": "Clear", "SKC": "Clear", "CAVOK": "Clear (CAVOK)"}.get(cover.strip().upper(), _apt_text(cover, 8)))
+    return "; ".join(p for p in parts if p), ceiling
+
+
+def _apt_altim(raw, hpa):
+    m = re.search(r"\bA(\d{4})\b", raw or "")
+    if m:
+        return "%.2f inHg" % (int(m.group(1)) / 100.0)
+    m = re.search(r"\bQ(\d{3,4})\b", raw or "")
+    if m:
+        return "%d hPa" % int(m.group(1))
+    v = _apt_num(hpa, 800, 1100)
+    if v is not None:
+        return "%.2f inHg" % (v * 0.0295299830714)
+    return ""
+
+
+def _apt_temp(t):
+    v = _apt_num(t, -100, 70)
+    if v is None:
+        return ""
+    return "%d C / %d F" % (round(v), round(v * 9 / 5 + 32))
+
+
+_APT_COVERS = ("SKC", "CLR", "NSC", "NCD", "FEW", "SCT", "BKN", "OVC", "VV", "OVX", "CAVOK")
+
+
+def _apt_raw_fields(raw):
+    """Decode wind, visibility, sky, temperature/dewpoint and flight category from raw METAR text.
+    Used when a fallback source (NOAA tgftp / IEM) returns only the raw report."""
+    out = {}
+    body = (raw or "").split(" RMK", 1)[0]
+    toks = body.split()
+    clouds = []
+    vis = None
+    for i, t in enumerate(toks):
+        m = re.fullmatch(r"(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?(KT|MPS)", t)
+        if m and "wspd" not in out:
+            mult = 1.94384 if m.group(4) == "MPS" else 1.0
+            out["wdir"] = m.group(1) if m.group(1) == "VRB" else int(m.group(1))
+            out["wspd"] = int(m.group(2)) * mult
+            if m.group(3):
+                out["wgst"] = int(m.group(3)) * mult
+            continue
+        if t == "CAVOK":
+            vis = "10+"
+            clouds.append({"cover": "CLR", "base": None})
+            continue
+        m = re.fullmatch(r"(M|P)?(\d+)(?:/(\d+))?(SM)?", t)
+        if m and vis is None and (m.group(4) or (i > 0 and toks[i - 1] != "RMK" and "/" in t) or (m.group(1) and len(t) <= 4 and i > 2)):
+            whole = int(m.group(2))
+            val = whole + (0.5 if m.group(3) == "2" else 0.25 if m.group(3) == "4" else 0.75 if m.group(3) == "8" else 0)
+            if not m.group(4) and not m.group(3):
+                # meters (international): convert to statute miles
+                val = whole / 1609.344
+                txt = "%.1f" % val
+            else:
+                txt = ("%g" % val)
+            vis = (m.group(1) or "").replace("M", "<").replace("P", "") + txt + ("+" if m.group(1) == "P" else "")
+            continue
+        if t == "SM" and i > 0 and vis is None:
+            prev = toks[i - 1]
+            if re.fullmatch(r"\d+", prev) and i > 1 and re.fullmatch(r"\d/\d", toks[i - 2]):
+                a, b = toks[i - 2].split("/")
+                vis = "%g" % (int(prev) + int(a) / int(b))
+            continue
+        m = re.fullmatch(r"(FEW|SCT|BKN|OVC|VV)(\d{3})(CB|TCU)?", t)
+        if m:
+            clouds.append({"cover": "VV" if m.group(1) == "VV" else m.group(1), "base": int(m.group(2)) * 100})
+            continue
+        if t in ("SKC", "CLR", "NSC", "NCD"):
+            clouds.append({"cover": "CLR", "base": None})
+            continue
+        m = re.fullmatch(r"(M?\d{2}|//)/(M?\d{2}|//)?", t)
+        if m and "temp" not in out and i > 1:
+            def tv(x):
+                if not x or x == "//":
+                    return None
+                return -int(x[1:]) if x.startswith("M") else int(x)
+            out["temp"] = tv(m.group(1))
+            out["dewp"] = tv(m.group(2))
+    if vis is not None:
+        out["visib"] = vis
+    if clouds:
+        out["clouds"] = clouds
+    # Flight category from ceiling and visibility.
+    ceiling = None
+    for c in clouds:
+        if c["cover"] in ("BKN", "OVC", "VV") and c["base"] is not None:
+            ceiling = c["base"] if ceiling is None else min(ceiling, c["base"])
+    vnum = None
+    if vis is not None:
+        try:
+            vnum = float(vis.replace("<", "").replace("+", ""))
+        except ValueError:
+            vnum = None
+    if ceiling is not None or vnum is not None:
+        c_ = ceiling if ceiling is not None else 99999
+        v_ = vnum if vnum is not None else 99
+        if c_ < 500 or v_ < 1:
+            out["fltCat"] = "LIFR"
+        elif c_ < 1000 or v_ < 3:
+            out["fltCat"] = "IFR"
+        elif c_ <= 3000 or v_ <= 5:
+            out["fltCat"] = "MVFR"
+        else:
+            out["fltCat"] = "VFR"
+    return out
+
+
+def _apt_metar(code):
+    state, rows = _apt_report("metar", code)
+    if state != "ok":
+        note = ("%s has no current METAR." % code) if state == "none" else "METAR temporarily unavailable."
+        return {"available": False, "note": note}
+    row = dict(rows[0])
+    raw = _apt_text(row.get("rawOb"), 1200)
+    if row.get("wspd") is None and row.get("temp") is None and raw:
+        for k, v in _apt_raw_fields(raw).items():
+            if row.get(k) is None and v is not None:
+                row[k] = v
+    sky, ceiling = _apt_sky(row.get("clouds"), row.get("cover"))
+    cat = _apt_text(row.get("fltCat"), 6).upper()
+    if cat not in ("VFR", "MVFR", "IFR", "LIFR"):
+        cat = ""
+    obs = _apt_num(row.get("obsTime"), 1e9, 1e11)
+    out = {
+        "available": True,
+        "category": cat,
+        "wind": _apt_wind(row.get("wdir"), row.get("wspd"), row.get("wgst")),
+        "visibility": _apt_vis(row.get("visib")),
+        "sky": sky,
+        "ceiling_ft": int(ceiling) if ceiling is not None else None,
+        "temperature": _apt_temp(row.get("temp")),
+        "dewpoint": _apt_temp(row.get("dewp")),
+        "altimeter": _apt_altim(raw, row.get("altim")),
+        "observed": int(obs) if obs else None,
+        "raw": raw,
+        "source": _apt_text(row.get("source"), 60) or "aviationweather.gov",
+    }
+    if not raw:
+        out["available"] = False
+        out["note"] = "%s has no current METAR." % code
+    return out
+
+
+def _apt_taf_period(f):
+    if not isinstance(f, dict):
+        return ""
+    bits = []
+    change = _apt_text(f.get("fcstChange"), 8).upper()
+    prob = _apt_num(f.get("probability"), 0, 100)
+    head = ""
+    if change:
+        head = change
+    if prob:
+        head = (head + " " if head else "") + "PROB%d" % int(prob)
+    t_from = _apt_num(f.get("timeFrom"), 1e9, 1e11)
+    t_to = _apt_num(f.get("timeBec") or f.get("timeTo"), 1e9, 1e11)
+    if t_from:
+        a = time.gmtime(t_from)
+        span = "%02d%02dZ" % (a.tm_mday, a.tm_hour)
+        if t_to:
+            b = time.gmtime(t_to)
+            span += "-%02d%02dZ" % (b.tm_mday, b.tm_hour)
+        head = (head + " " if head else "") + span
+    if head:
+        bits.append(head.strip())
+    w = _apt_wind(f.get("wdir"), f.get("wspd"), f.get("wgst"))
+    if w:
+        bits.append("wind " + w)
+    v = _apt_vis(f.get("visib"))
+    if v:
+        bits.append("visibility " + v)
+    wx = _apt_text(f.get("wxString"), 60)
+    if wx:
+        bits.append(wx)
+    sky, _ = _apt_sky(f.get("clouds"))
+    if sky:
+        bits.append(sky)
+    return ": ".join([bits[0], ", ".join(bits[1:])]) if len(bits) > 1 else (bits[0] if bits else "")
+
+
+def _apt_taf(code):
+    state, rows = _apt_report("taf", code)
+    if state != "ok":
+        note = ("%s does not publish a TAF." % code) if state == "none" else "TAF temporarily unavailable."
+        return {"available": False, "note": note}
+    row = rows[0]
+    raw = _apt_text(row.get("rawTAF"), 3000)
+    periods = []
+    if isinstance(row.get("fcsts"), list):
+        for f in row["fcsts"][:24]:
+            line = _apt_taf_period(f)
+            if line:
+                periods.append(line)
+    if not raw and not periods:
+        return {"available": False, "note": "%s does not publish a TAF." % code}
+    return {"available": True, "periods": periods, "raw": raw,
+            "source": _apt_text(row.get("source"), 60) or "aviationweather.gov"}
+
+
+def _apt_atis(code, freqs):
+    state, text = _apt_report("atis", code)
+    freq_bits = []
+    for f in freqs:
+        if f["type"] in ("ATIS", "AWOS", "ASOS"):
+            freq_bits.append("%s %s" % (f["type"], f["mhz"]))
+    if state == "ok":
+        clean_lines = []
+        for ln in text.replace("\r", "").split("\n"):
+            ln = "".join(ch if ch >= " " else " " for ch in ln).rstrip()
+            if ln.strip() in ("{}", "[]", "null", "undefined") or '{"' in ln:
+                continue
+            clean_lines.append(ln)
+        clean = "\n".join(clean_lines).strip()
+        if clean:
+            return {"available": True, "text": clean[:4000], "source": "ATIS Relay (FAA D-ATIS)"}
+        state = "none"
+    if state == "none":
+        note = "%s does not publish FAA Digital ATIS (D-ATIS)." % code
+    else:
+        note = "D-ATIS temporarily unavailable."
+    if freq_bits:
+        note += " Listen on " + ", ".join(dict.fromkeys(freq_bits)) + " MHz."
+    else:
+        note += " Use the METAR below for current conditions."
+    return {"available": False, "note": note}
+
+
+def _apt_surface(s):
+    s = _apt_text(s, 30).upper()
+    if not s:
+        return ""
+    base = s.split("-")[0]
+    return _AIRPORT_SURFACE.get(s) or _AIRPORT_SURFACE.get(base) or s.title()
+
+
+def _apt_runways(rec, aw):
+    out = []
+    if rec and isinstance(rec[9], list):
+        for r in rec[9][:20]:
+            if not isinstance(r, list) or len(r) < 6:
+                continue
+            rid = _apt_text(r[0], 12)
+            if not rid:
+                continue
+            out.append({"id": rid, "length_ft": r[1] if isinstance(r[1], int) else None,
+                        "width_ft": r[2] if isinstance(r[2], int) else None,
+                        "surface": _apt_surface(r[3]), "lighted": bool(r[4]), "closed": bool(r[5])})
+    if not out and isinstance(aw, dict) and isinstance(aw.get("runways"), list):
+        surf = {"A": "Asphalt", "C": "Concrete", "T": "Turf", "G": "Gravel", "W": "Water"}
+        for r in aw["runways"][:20]:
+            if not isinstance(r, dict):
+                continue
+            rid = _apt_text(r.get("id"), 12)
+            dim = _apt_text(r.get("dimension"), 20)
+            m = re.fullmatch(r"(\d+)x(\d+)", dim)
+            if rid:
+                out.append({"id": rid, "length_ft": int(m.group(1)) if m else None,
+                            "width_ft": int(m.group(2)) if m else None,
+                            "surface": surf.get(_apt_text(r.get("surface"), 4).upper(), ""),
+                            "lighted": None, "closed": False})
+    return out
+
+
+def _apt_freqs(rec, aw):
+    out = []
+    if rec and isinstance(rec[10], list):
+        for f in rec[10][:60]:
+            if not isinstance(f, list) or len(f) < 3:
+                continue
+            kind = _apt_text(f[0], 12).upper()
+            mhz = _apt_text(f[2], 10)
+            if not mhz or not re.fullmatch(r"\d{2,3}(\.\d{1,3})?", mhz):
+                continue
+            label = _AIRPORT_FREQ_LABEL.get(kind, kind.title() if kind else "Other")
+            desc = _apt_text(f[1], 80)
+            if desc.upper() in (kind, label.upper(), "CLNC DEL", "APP/DEP", "UNICOM", "GND", "TWR"):
+                desc = ""
+            out.append({"type": label, "mhz": mhz, "note": desc})
+    if not out and isinstance(aw, dict):
+        for item in _apt_text(aw.get("freqs"), 400).split(";"):
+            if "," in item:
+                k, v = item.split(",", 1)
+                v = v.strip()
+                if re.fullmatch(r"\d{2,3}(\.\d{1,3})?", v):
+                    k = k.strip().upper().split("/")[0]
+                    out.append({"type": _AIRPORT_FREQ_LABEL.get(k, k.title()), "mhz": v, "note": ""})
+    out.sort(key=lambda f: _AIRPORT_FREQ_ORDER.index(f["type"]) if f["type"] in _AIRPORT_FREQ_ORDER else 50)
+    return out
+
+
+def _apt_supplemental(aw, rec):
+    info = []
+    if rec:
+        info.append(["Type", _AIRPORT_TYPE_LABEL.get(rec[8], _apt_text(rec[8], 30).replace("_", " ").capitalize())])
+    if isinstance(aw, dict):
+        owner = {"P": "Public", "R": "Private"}.get(_apt_text(aw.get("owner"), 2).upper())
+        if owner:
+            info.append(["Ownership", owner])
+        tower = {"T": "Control tower", "N": "No control tower"}.get(_apt_text(aw.get("tower"), 2).upper())
+        if not tower and rec:
+            tower = "Control tower" if any(isinstance(f, list) and f and f[0] == "TWR" for f in rec[10]) else None
+        if tower:
+            info.append(["Tower", tower])
+        if _apt_text(aw.get("beacon"), 2).upper() == "B":
+            info.append(["Beacon", "Lighted beacon"])
+        if _apt_text(aw.get("services"), 2).upper() == "S":
+            info.append(["Services", "Services available"])
+        md = _apt_text(aw.get("magdec"), 6)
+        if md:
+            info.append(["Magnetic variation", md])
+        faa = _apt_text(aw.get("faaId"), 6)
+        if faa:
+            info.append(["FAA ID", faa])
+    return [{"label": a, "value": b} for a, b in info if b]
+
+
+def _apt_build(code):
+    ident, rec = _apt_resolve(code)
+    aw_doc = None
+    results = {}
+
+    def run(name, fn, *args):
+        try:
+            results[name] = fn(*args)
+        except Exception:
+            results[name] = None
+
+    aw_ids = ident if len(ident) == 4 else code
+    jobs = [("aw", _apt_fetch_json, "https://aviationweather.gov/api/data/airport?ids=%s&format=json" % aw_ids, 86400)]
+    threads = []
+    import contextvars
+    for name, fn, *args in jobs:
+        ctx = contextvars.copy_context()
+        t = threading.Thread(target=ctx.run, args=(run, name, fn, *args), daemon=True)
+        threads.append(t)
+    # Frequencies are needed for the ATIS fallback note, so compute them first (local data only).
+    for t in threads:
+        t.start()
+    pre_freqs = _apt_freqs(rec, None)
+    jobs2 = [("metar", _apt_metar, ident), ("taf", _apt_taf, ident), ("atis", _apt_atis, ident, pre_freqs)]
+    threads2 = []
+    for name, fn, *args in jobs2:
+        ctx = contextvars.copy_context()
+        t = threading.Thread(target=ctx.run, args=(run, name, fn, *args), daemon=True)
+        threads2.append(t)
+        t.start()
+    for t in threads + threads2:
+        t.join(20)
+    aw = None
+    doc = results.get("aw")
+    if isinstance(doc, list):
+        for row in doc:
+            if isinstance(row, dict):
+                aw = row
+                break
+    if rec is None and aw is None and not (isinstance(results.get("metar"), dict) and results["metar"].get("available")):
+        return None
+    name = city = region = country = iata = ""
+    lat = lon = elev = None
+    if rec:
+        name, city, region, country, iata = (_apt_text(rec[0], 100), _apt_text(rec[1], 80), _apt_text(rec[2], 40),
+                                             _apt_text(rec[3], 4), _apt_text(rec[4], 4))
+        lat, lon = _apt_num(rec[5], -90, 90), _apt_num(rec[6], -180, 180)
+        elev = _apt_num(rec[7], -1500, 30000)
+    if isinstance(aw, dict):
+        if not name:
+            name = _apt_text(aw.get("name"), 100).title()
+        if not region:
+            region = _apt_text(aw.get("state"), 40)
+        if not country:
+            country = _apt_text(aw.get("country"), 4)
+        if not iata:
+            iata = _apt_text(aw.get("iataId"), 4)
+        if lat is None or lon is None:
+            lat, lon = _apt_num(aw.get("lat"), -90, 90), _apt_num(aw.get("lon"), -180, 180)
+        if elev is None:
+            m = _apt_num(aw.get("elev"), -500, 9000)
+            elev = m * 3.28084 if m is not None else None
+    if not city or not name:
+        db_rec = _route_db_lookup(ident, False)
+        if isinstance(db_rec, list) and len(db_rec) >= 3:
+            city = city or _apt_text(db_rec[0], 80)
+            region = region or _apt_text(db_rec[1], 40)
+            name = name or _apt_text(db_rec[2], 100)
+    freqs = _apt_freqs(rec, aw)
+    atis = results.get("atis")
+    if not isinstance(atis, dict):
+        atis = {"available": False, "note": "D-ATIS temporarily unavailable."}
+    elif not atis.get("available") and not pre_freqs and freqs:
+        listen = ", ".join(dict.fromkeys("%s %s" % (f["type"], f["mhz"]) for f in freqs if f["type"] in ("ATIS", "AWOS", "ASOS")))
+        if listen:
+            atis = dict(atis, note=atis.get("note", "").replace(" Use the METAR below for current conditions.", "") + " Listen on " + listen + " MHz.")
+    metar = results.get("metar") if isinstance(results.get("metar"), dict) else {"available": False, "note": "METAR temporarily unavailable."}
+    taf = results.get("taf") if isinstance(results.get("taf"), dict) else {"available": False, "note": "TAF temporarily unavailable."}
+    faa_id = _apt_text(aw.get("faaId"), 6) if isinstance(aw, dict) else ""
+    link_id = ident
+    links = [
+        {"label": "FAA Chart Supplement (d-CS)", "url": "https://www.faa.gov/air_traffic/flight_info/aeronav/digital_products/dafd/"},
+        {"label": "AirNav", "url": "https://www.airnav.com/airport/%s" % link_id},
+        {"label": "SkyVector", "url": "https://skyvector.com/airport/%s" % link_id},
+    ]
+    if country and country != "US":
+        links = links[1:]
+    return {
+        "code": ident,
+        "icao": ident,
+        "iata": iata,
+        "faa": faa_id,
+        "name": name or ident,
+        "city": city,
+        "region": region,
+        "country": country,
+        "elevation_ft": int(round(elev)) if elev is not None else None,
+        "lat": round(lat, 5) if lat is not None else None,
+        "lon": round(lon, 5) if lon is not None else None,
+        "atis": atis,
+        "metar": metar,
+        "taf": taf,
+        "runways": _apt_runways(rec, aw),
+        "frequencies": freqs,
+        "supplemental": _apt_supplemental(aw, rec),
+        "links": links,
+        "sources": "OurAirports (public domain), AviationWeather.gov, NOAA, ATIS Relay",
+    }
+
+
+def api_airport(p):
+    _only(p, {"code"})
+    try:
+        code = p["code"][0].strip().upper()
+    except (KeyError, IndexError, AttributeError):
+        raise Bad("code must be a 3-4 character airport code")
+    if not _AIRPORT_CODE.fullmatch(code):
+        raise Bad("code must be a 3-4 character airport code")
+    now = time.monotonic()
+    with _AIRPORT_INFO_LOCK:
+        hit = _AIRPORT_INFO_CACHE.get(code)
+        if hit and hit[0] > now:
+            _AIRPORT_INFO_CACHE.move_to_end(code)
+            status, body = hit[1], hit[2]
+            return status, "application/json", body
+    info = _apt_build(code)
+    if info is None:
+        status, body, ttl = 404, b'{"error":"airport unknown"}', 60
+    else:
+        status, body, ttl = 200, json.dumps(info, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), _AIRPORT_INFO_TTL
+        # Do not cache a response whose live weather legs all failed temporarily.
+        if info["metar"].get("note") == "METAR temporarily unavailable.":
+            ttl = 10
+    with _AIRPORT_INFO_LOCK:
+        _AIRPORT_INFO_CACHE[code] = (now + ttl, status, body)
+        _AIRPORT_INFO_CACHE.move_to_end(code)
+        while len(_AIRPORT_INFO_CACHE) > _AIRPORT_INFO_CAP:
+            _AIRPORT_INFO_CACHE.popitem(last=False)
+    return status, "application/json", body
+
+
 API_ROUTES = {
     "/api/elevation": api_elevation,
     "/api/observed-precip": api_observed_precip,
@@ -2266,6 +2912,7 @@ API_ROUTES = {
     "/api/rainviewer": api_rainviewer,
     "/api/geocode": api_geocode,
     "/api/route": api_route,
+    "/api/airport": api_airport,
 }
 
 # ---------------------------------------------------------------- tiles

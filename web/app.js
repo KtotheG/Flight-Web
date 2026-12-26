@@ -30,13 +30,13 @@ function show(el, on) {
   if (!el) return;
   var changed = el.classList.contains('hidden') === on;
   if (changed &&
-      /^(legend|find|settings|notice|confirm|setup|detail-panel|weather-panel|layers-panel|toolbar)$/.test(el.id)) {
+      /^(legend|find|settings|notice|confirm|setup|detail-panel|weather-panel|airport-panel|layers-panel|toolbar)$/.test(el.id)) {
     cancelMapHold();
   }
   el.classList.toggle('hidden', !on);
   /* v31: keep the bottom-left cloud legend clear of sheets and overlays (no :has(), iPad Air 2). */
-  if (el.id === 'detail-panel' || el.id === 'weather-panel')
-    document.body.classList.toggle('v31-sheet-open', !$('detail-panel').classList.contains('hidden') || !$('weather-panel').classList.contains('hidden'));
+  if (el.id === 'detail-panel' || el.id === 'weather-panel' || el.id === 'airport-panel')
+    document.body.classList.toggle('v31-sheet-open', !$('detail-panel').classList.contains('hidden') || !$('weather-panel').classList.contains('hidden') || (!!$('airport-panel') && !$('airport-panel').classList.contains('hidden')));
   if (el.id === 'legend') document.body.classList.toggle('v31-overlay-open', !!on);
   if (changed && el.id === 'setup') syncSetupModal(el, on);
   if (changed && !chromeBatchDepth && typeof syncHudRepaint === 'function') syncHudRepaint();
@@ -2296,11 +2296,12 @@ function updateChrome() {
     for (var i = 0; i < lbs.length; i++) lbs[i].classList.toggle('on', !!(S.layers & (1 << i)));
     updateFollowChip();
     var detOpen = !$('detail-panel').classList.contains('hidden'), wxOpen = !$('weather-panel').classList.contains('hidden');
+    var aptShown = !!$('airport-panel') && !$('airport-panel').classList.contains('hidden');
     document.body.classList.toggle('controls-open', controlsOpen);
     document.body.classList.toggle('following', !!followHex);
-    document.body.classList.toggle('sheet-open', detOpen || wxOpen);
-    if (detOpen || wxOpen) {
-      var sh = (detOpen ? $('detail-panel') : $('weather-panel')).offsetHeight;
+    document.body.classList.toggle('sheet-open', detOpen || wxOpen || aptShown);
+    if (detOpen || wxOpen || aptShown) {
+      var sh = (detOpen ? $('detail-panel') : aptShown ? $('airport-panel') : $('weather-panel')).offsetHeight;
       document.body.style.setProperty('--sheet-h', sh + 'px');
     }
     show($('setup'), !S.home);
@@ -2314,8 +2315,10 @@ function updateChrome() {
 function syncPanels() {
   var sel = !!(selected && aircraft[selected]);
   if (selected && !aircraft[selected]) { selected = ''; sel = false; }
+  var aptOpen = !!selectedAirport && !sel && !!$('airport-panel');
   show($('detail-panel'), sel);
-  show($('weather-panel'), controlsOpen && !sel);
+  show($('airport-panel'), aptOpen);
+  show($('weather-panel'), controlsOpen && !sel && !aptOpen);
   show($('layers-panel'), controlsOpen && !overlayOpen());
   show($('toolbar'), controlsOpen);
   show($('btn-rain'), controlsOpen);
@@ -2549,8 +2552,232 @@ function renderDetail() {
 function pad3(n) { return (n < 10 ? '00' : n < 100 ? '0' : '') + n; }
 
 /* ---------------------------------------------------------------- selection & follow */
+
+/* FC-74: tap an airport marker to open the Airport Info panel (ATIS, METAR, TAF, runways,
+   frequencies, supplemental). Aircraft taps keep priority. Data: same-origin /api/airport. */
+var selectedAirport = '', airportInfoSeq = 0, airportInfoCache = new Map();
+function airportPanelEl() { return $('airport-panel'); }
+function airportMarkerVisible(s) {
+  return !!s && Number.isFinite(s.lat) && Number.isFinite(s.lon) && weatherFresh(s.sourceAt, 5400000);
+}
+function airportAtPoint(pt, touch) {
+  if (replay || !drawAirportMarkers() || !metars) return '';
+  var radius = touch ? 24 : 18, best = '', bd = 1e9;
+  for (var i = 0; i < metars.length; i++) {
+    var s = metars[i];
+    if (!airportMarkerVisible(s) || typeof s.icaoId !== 'string' || !/^[A-Z0-9]{3,4}$/.test(s.icaoId)) continue;
+    var q = project(s.lat, s.lon);
+    if (q.x < -30 || q.y < -30 || q.x > W + 30 || q.y > H + 30) continue;
+    var d = Math.hypot(pt.x - q.x, pt.y - q.y);
+    var dl = Math.hypot(pt.x - q.x, pt.y - (q.y - 19)); /* the ICAO label sits above the marker */
+    var dd = Math.min(d, dl + 4);
+    if (dd <= radius && dd < bd) { bd = dd; best = s.icaoId; }
+  }
+  return best;
+}
+function airportSafeText(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : '';
+  if (typeof v !== 'string') return '';
+  var t = v.trim();
+  if (!t || t === '{}' || t === '[]' || t === 'null' || t === 'undefined' || /^[\[{]/.test(t) || t.indexOf('{"') >= 0) return '';
+  return t;
+}
+function airportAdd(parent, tag, cls, text) {
+  var el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  parent.appendChild(el);
+  return el;
+}
+function airportSection(body, title) {
+  var sec = airportAdd(body, 'section', 'airport-section');
+  airportAdd(sec, 'h3', 'airport-h', title);
+  return sec;
+}
+function airportRow(sec, label, value) {
+  value = airportSafeText(value);
+  if (!value) return;
+  var row = airportAdd(sec, 'div', 'airport-row');
+  airportAdd(row, 'span', 'airport-k', label);
+  airportAdd(row, 'span', 'airport-v', value);
+}
+function airportPre(sec, text, cls) {
+  text = airportSafeText(text);
+  if (!text) return;
+  airportAdd(sec, 'pre', 'airport-pre' + (cls ? ' ' + cls : ''), text);
+}
+function airportDistanceNm(lat, lon) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || typeof haversineNm !== 'function') return '';
+  return haversineNm(view.lat, view.lon, lat, lon).toFixed(1) + ' NM from map center';
+}
+function renderAirportInfo(code, info) {
+  var body = $('airport-body');
+  if (!body) return;
+  body.textContent = '';
+  var name = airportSafeText(info.name) || code;
+  $('airport-title').textContent = 'AIRPORT  /  ' + code;
+  var head = airportSection(body, name);
+  head.classList.add('airport-identity');
+  var place = [airportSafeText(info.city), airportSafeText(info.region)].filter(Boolean).join(', ');
+  if (!place) place = airportSafeText(info.country);
+  airportRow(head, 'Location', place);
+  var codes = [airportSafeText(info.icao) || code];
+  var iata = airportSafeText(info.iata);
+  if (iata && codes.indexOf(iata) < 0) codes.push(iata);
+  airportRow(head, 'Codes', codes.join(' / '));
+  if (typeof info.elevation_ft === 'number' && Number.isFinite(info.elevation_ft))
+    airportRow(head, 'Elevation', Math.round(info.elevation_ft).toLocaleString('en-US') + ' ft');
+  if (typeof info.lat === 'number' && typeof info.lon === 'number' && Number.isFinite(info.lat) && Number.isFinite(info.lon)) {
+    var dist = airportDistanceNm(info.lat, info.lon);
+    airportRow(head, 'Coordinates', info.lat.toFixed(4) + ', ' + info.lon.toFixed(4) + (dist ? ' \u00b7 ' + dist : ''));
+  }
+
+  var atis = info.atis && typeof info.atis === 'object' ? info.atis : {};
+  var sec = airportSection(body, 'ATIS');
+  if (atis.available && airportSafeText(atis.text)) {
+    airportPre(sec, atis.text);
+    airportRow(sec, 'Source', atis.source);
+  } else {
+    airportAdd(sec, 'p', 'airport-note', airportSafeText(atis.note) || 'No D-ATIS published for ' + code + '.');
+  }
+
+  var m = info.metar && typeof info.metar === 'object' ? info.metar : {};
+  sec = airportSection(body, 'METAR');
+  if (m.available) {
+    var cat = airportSafeText(m.category).toUpperCase();
+    if (/^(VFR|MVFR|IFR|LIFR)$/.test(cat)) airportAdd(sec, 'span', 'airport-cat cat-' + cat.toLowerCase(), cat);
+    airportRow(sec, 'Wind', m.wind);
+    airportRow(sec, 'Visibility', m.visibility);
+    var sky = airportSafeText(m.sky);
+    if (sky && typeof m.ceiling_ft === 'number') sky += ' \u00b7 ceiling ' + m.ceiling_ft.toLocaleString('en-US') + ' ft';
+    airportRow(sec, 'Sky', sky);
+    airportRow(sec, 'Temperature', m.temperature);
+    airportRow(sec, 'Dewpoint', m.dewpoint);
+    airportRow(sec, 'Altimeter', m.altimeter);
+    if (typeof m.observed === 'number' && m.observed > 0) {
+      var od = new Date(m.observed * 1000);
+      airportRow(sec, 'Observed', ('0' + od.getUTCDate()).slice(-2) + ' ' + ('0' + od.getUTCHours()).slice(-2) + ('0' + od.getUTCMinutes()).slice(-2) + 'Z');
+    }
+    airportPre(sec, m.raw, 'airport-raw');
+  } else {
+    airportAdd(sec, 'p', 'airport-note', airportSafeText(m.note) || 'METAR unavailable for ' + code + '.');
+  }
+
+  var t = info.taf && typeof info.taf === 'object' ? info.taf : {};
+  sec = airportSection(body, 'TAF');
+  if (t.available) {
+    if (Array.isArray(t.periods)) t.periods.forEach(function (line) {
+      line = airportSafeText(line);
+      if (line) airportAdd(sec, 'div', 'airport-period', line);
+    });
+    airportPre(sec, t.raw, 'airport-raw');
+  } else {
+    airportAdd(sec, 'p', 'airport-note', airportSafeText(t.note) || 'No TAF published for ' + code + '.');
+  }
+
+  sec = airportSection(body, 'RUNWAYS');
+  var rwys = Array.isArray(info.runways) ? info.runways : [];
+  var shown = 0;
+  rwys.forEach(function (r) {
+    if (!r || typeof r !== 'object') return;
+    var id = airportSafeText(r.id);
+    if (!id) return;
+    var bits = [];
+    if (typeof r.length_ft === 'number' && r.length_ft > 0)
+      bits.push(r.length_ft.toLocaleString('en-US') + ' x ' + (typeof r.width_ft === 'number' && r.width_ft > 0 ? r.width_ft.toLocaleString('en-US') : '?') + ' ft');
+    var surf = airportSafeText(r.surface);
+    if (surf) bits.push(surf);
+    if (r.lighted === true) bits.push('lighted');
+    else if (r.lighted === false) bits.push('unlighted');
+    if (r.closed === true) bits.push('CLOSED');
+    airportRow(sec, id, bits.join(' \u00b7 ') || 'Details not published');
+    shown++;
+  });
+  if (!shown) airportAdd(sec, 'p', 'airport-note', 'Runway details not published.');
+
+  sec = airportSection(body, 'FREQUENCIES');
+  var freqs = Array.isArray(info.frequencies) ? info.frequencies : [];
+  shown = 0;
+  freqs.forEach(function (f) {
+    if (!f || typeof f !== 'object') return;
+    var mhz = airportSafeText(f.mhz);
+    if (!mhz) return;
+    var note = airportSafeText(f.note);
+    airportRow(sec, airportSafeText(f.type) || 'Other', mhz + ' MHz' + (note ? ' \u00b7 ' + note : ''));
+    shown++;
+  });
+  if (!shown) airportAdd(sec, 'p', 'airport-note', 'Frequencies not published.');
+
+  sec = airportSection(body, 'SUPPLEMENTAL');
+  var supp = Array.isArray(info.supplemental) ? info.supplemental : [];
+  shown = 0;
+  supp.forEach(function (x) {
+    if (!x || typeof x !== 'object') return;
+    var label = airportSafeText(x.label), value = airportSafeText(x.value);
+    if (label && value) { airportRow(sec, label, value); shown++; }
+  });
+  if (!shown) airportAdd(sec, 'p', 'airport-note', 'No supplemental details published.');
+  var links = Array.isArray(info.links) ? info.links : [];
+  var linkRow = null;
+  links.forEach(function (l) {
+    if (!l || typeof l !== 'object') return;
+    var label = airportSafeText(l.label), url = airportSafeText(l.url);
+    if (!label || !/^https:\/\/(www\.faa\.gov|www\.airnav\.com|skyvector\.com)\//.test(url)) return;
+    if (!linkRow) linkRow = airportAdd(sec, 'div', 'airport-links');
+    var a = airportAdd(linkRow, 'a', 'airport-link', label);
+    a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  });
+  var src = airportSafeText(info.sources);
+  if (src) airportAdd(body, 'div', 'source', 'Sources: ' + src);
+}
+function openAirportInfo(code) {
+  if (!airportPanelEl()) return;
+  code = String(code || '').toUpperCase();
+  if (selected) selectAircraft('');
+  selectedAirport = code;
+  var seq = ++airportInfoSeq;
+  $('airport-title').textContent = 'AIRPORT  /  ' + code;
+  var body = $('airport-body');
+  body.textContent = '';
+  var cached = airportInfoCache.get(code);
+  if (cached && Date.now() - cached.at < 120000) renderAirportInfo(code, cached.info);
+  else airportAdd(body, 'p', 'airport-note', 'Loading airport information for ' + code + '\u2026');
+  body.scrollTop = 0;
+  airportPanelEl().scrollTop = 0;
+  updateChrome();
+  fetch('/api/airport?code=' + encodeURIComponent(code), { cache: 'no-store' }).then(function (r) {
+    if (r.status === 404) return { unknown: true };
+    if (!r.ok) throw new Error('status ' + r.status);
+    return r.json();
+  }).then(function (info) {
+    if (seq !== airportInfoSeq || selectedAirport !== code) return;
+    if (!info || typeof info !== 'object' || info.unknown || Array.isArray(info)) {
+      body.textContent = '';
+      airportAdd(body, 'p', 'airport-note', 'No airport information found for ' + code + '.');
+      return;
+    }
+    airportInfoCache.delete(code);
+    airportInfoCache.set(code, { at: Date.now(), info: info });
+    if (airportInfoCache.size > 20) airportInfoCache.delete(airportInfoCache.keys().next().value);
+    renderAirportInfo(code, info);
+  }).catch(function () {
+    if (seq !== airportInfoSeq || selectedAirport !== code) return;
+    if (cached) return;
+    body.textContent = '';
+    airportAdd(body, 'p', 'airport-note', 'Airport information for ' + code + ' is temporarily unavailable. Try again in a moment.');
+  });
+}
+function closeAirportInfo() {
+  if (!selectedAirport) return;
+  selectedAirport = '';
+  ++airportInfoSeq;
+  updateChrome();
+}
+
 function selectAircraft(hex) {
   selected = hex || '';
+  if (selected) { selectedAirport = ''; ++airportInfoSeq; }
   /* Closing the card or tapping the map leaves follow running. */
   if (selected) renderDetail();
   updateChrome();
@@ -3220,7 +3447,7 @@ document.addEventListener('pointercancel', function (e) {
 }, true);
 
 /* Keep a finger-drag inside a panel on that panel. The map canvas uses touch-action: none. */
-['sheet', 'weather-panel', 'detail-panel', 'control-stack', 'layers-panel', 'toolbar'].forEach(function (id) {
+['sheet', 'weather-panel', 'detail-panel', 'airport-panel', 'control-stack', 'layers-panel', 'toolbar'].forEach(function (id) {
   var el = $(id);
   if (!el) return;
   el.addEventListener('touchstart', function (e) { e.stopPropagation(); }, { passive: true });
@@ -3436,9 +3663,13 @@ canvas.addEventListener('pointerup', function (e) {
           pt.y >= box.y && pt.y <= box.y + box.h) { best = box.hex; break; }
     }
   }
-  if (best) { notice = ''; selectAircraft(best); return; }  /* a plane tap shows ONLY the details panel */
+  if (best) { notice = ''; selectedAirport = ''; ++airportInfoSeq; selectAircraft(best); return; }  /* a plane tap shows ONLY the details panel */
+  /* FC-74: tapping an airport marker opens its Airport Info panel (aircraft win when on top). */
+  var airportHit = airportAtPoint(pt, e.pointerType === 'touch');
+  if (airportHit) { notice = ''; openAirportInfo(airportHit); return; }
   /* Keith's rule: tapping empty map closes the aircraft panel. */
   if (selected) selectAircraft('');
+  if (selectedAirport) closeAirportInfo();
 });
 canvas.addEventListener('contextmenu', function (e) {
   if (e.pointerType === 'touch' || (downAt && downAt.type === 'touch')) e.preventDefault();
@@ -4007,4 +4238,7 @@ window.FlightWeb = { state: function () { return { S: S, selected: selected, fol
   /* v34 audit hooks: placed callsign pill rects and the visible map frame (canvas CSS px). */
   labels: function () { return placedLabelRects.map(function (r) { return { hex: r.hex, text: r.text, x: r.x, y: r.y, w: r.w, h: r.h }; }); },
   mapFrame: function () { return mapFrameBounds(); } };
+/* FC-74: Airport Info panel close button. */
+if ($('airport-close')) $('airport-close').addEventListener('click', function () { closeAirportInfo(); });
+
 })();

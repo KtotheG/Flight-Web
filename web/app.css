@@ -376,3 +376,25 @@ body.portrait #btm-range { margin-left: auto; }
   body.portrait #bottom { font-size: 11px; }
   body.portrait #bottom span { padding: 0 5px; }
 }
+
+/* FC-74: Airport Info panel (tap an airport marker). */
+.airport-body { display: block; color: #fff; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; word-break: break-word; }
+.airport-section { margin: 0 0 10px; padding: 8px 10px; background: #07101d; border-radius: 5px; min-width: 0; }
+.airport-identity { border: 1px solid var(--cyan); }
+.airport-h { margin: 0 0 6px; font-size: 13px; letter-spacing: 1.5px; color: var(--cyan); font-weight: 600; overflow-wrap: anywhere; }
+.airport-identity .airport-h { font-size: 16px; letter-spacing: 0.5px; color: #fff; }
+.airport-row { display: flex; gap: 8px; align-items: baseline; padding: 2px 0; min-width: 0; }
+.airport-k { flex: 0 0 38%; max-width: 38%; color: #9fd3ea; overflow-wrap: anywhere; }
+.airport-v { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.airport-note { margin: 0; color: #dbe7ef; }
+.airport-pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font-family: inherit; font-size: 13px; color: #fff; }
+.airport-raw { color: #c9d6df; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+.airport-period { padding: 2px 0; overflow-wrap: anywhere; }
+.airport-cat { display: inline-block; padding: 2px 10px; border-radius: 10px; font-weight: 700; letter-spacing: 1px; margin: 0 0 4px; color: #04101a; }
+.cat-vfr { background: #22c55e; }
+.cat-mvfr { background: #3b82f6; color: #fff; }
+.cat-ifr { background: #ef4444; color: #fff; }
+.cat-lifr { background: #d946ef; color: #fff; }
+.airport-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.airport-link { display: inline-block; padding: 8px 10px; min-height: 20px; border: 1px solid var(--cyan); border-radius: 5px; color: var(--cyan); text-decoration: none; }
+#airport-close { min-height: 36px; min-width: 64px; }
