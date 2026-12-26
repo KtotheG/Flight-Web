@@ -83,7 +83,7 @@ function show(hex,row,provider=live){
   const visible=show('abc123',{});
   assert.equal(otherReqs().length,0,'tapping a public commercial aircraft must not make an enrichment request other than the same-origin callsign route');
   assert.equal(routeReqs().length,1,'public commercial selection makes one same-origin route lookup');
-  assert.equal(routeReqs()[0].url,'/api/route?callsign=AAL123');
+  assert.match(routeReqs()[0].url,/^\/api\/route\?callsign=AAL123&lat=32\.0100&lon=-111\.0000&track=91\.0$/,'route lookup carries the live position and track');
   assert.match(visible,/adsb\.lol/);assert.match(visible,/AAL123/);
   assert.match(visible,/Position age/);assert.match(visible,/Distance .* NM/);
   assert.match(visible,/Altitude 23,000 ft MSL/);assert.match(visible,/Ground speed 280 kt/);

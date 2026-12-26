@@ -1867,6 +1867,11 @@ def _route_airport(ap):
         value = ap.get(key)
         if isinstance(value, str) and value.strip():
             out[key] = value.strip()[:80]
+    # Internal only (stripped before responding): used by the position sanity check.
+    for key, lo, hi in (("latitude", -90, 90), ("longitude", -180, 180)):
+        value = ap.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and lo <= value <= hi:
+            out[key] = float(value)
     return out or None
 
 
@@ -1906,12 +1911,15 @@ def _route_from_hexdb(callsign):
 
 
 def api_route(p):
-    _only(p, {"callsign"})
+    _only(p, {"callsign", "lat", "lon", "track"})
     raw = (p.get("callsign") or [""])[0].strip().upper()
     # v31 HOLD: only commercial airline callsigns (3-letter ICAO prefix + flight
     # number); registrations such as N123AB are rejected even when called directly.
     if not _ROUTE_COMMERCIAL.fullmatch(raw) or _route_label_restricted(raw):
         raise Bad("invalid or restricted callsign", 400, "invalid or restricted callsign")
+    position = _route_position(p)
+    if position is not None:
+        return _route_checked(raw, position)
     reached = False
     partial = None
     for source in (_route_from_adsbdb, _route_from_hexdb):
@@ -1936,10 +1944,209 @@ def api_route(p):
             if partial and partial.get("airline") and not found.get("airline"):
                 found["airline"] = partial["airline"]
             found["callsign"] = raw
-            return 200, "application/json", json.dumps(found, separators=(",", ":")).encode()
+            return 200, "application/json", json.dumps(_route_public_found(found), separators=(",", ":")).encode()
     if partial:
         partial["callsign"] = raw
-        return 200, "application/json", json.dumps(partial, separators=(",", ":")).encode()
+        return 200, "application/json", json.dumps(_route_public_found(partial), separators=(",", ":")).encode()
+    if reached:
+        return 404, "application/json", b'{"error":"route unknown"}'
+    raise Bad("route unavailable", 502, "all route sources unavailable")
+
+
+def _route_public(ap):
+    """Drop internal airport coordinates so the card payload keeps its original shape."""
+    if not isinstance(ap, dict):
+        return ap
+    return {k: v for k, v in ap.items() if k not in ("latitude", "longitude")} or None
+
+
+def _route_public_found(found):
+    if isinstance(found, dict):
+        for key in ("origin", "destination"):
+            if key in found:
+                found[key] = _route_public(found[key])
+    return found
+
+
+_ROUTE_EARTH_NM = 3440.065
+
+
+def _route_nm(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * _ROUTE_EARTH_NM * math.asin(min(1.0, math.sqrt(max(0.0, h))))
+
+
+def _route_bearing(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def _route_finite_coord(lat, lon):
+    if isinstance(lat, bool) or isinstance(lon, bool):
+        return None
+    if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return float(lat), float(lon)
+
+
+def _route_airport_coords(code):
+    """Airport coordinates from hexdb.io (free, no key), cached for a day. None if unknown."""
+    if not isinstance(code, str):
+        return None
+    code = code.strip().upper()
+    if not _ROUTE_AIRPORT.fullmatch(code):
+        return None
+    kinds = ("icao", "iata") if len(code) == 4 else ("iata", "icao")
+    for kind in kinds:
+        try:
+            with _leg_deadline(ROUTE_LEG_TIMEOUT):
+                status, _, body = fetch("https://hexdb.io/api/v1/airport/%s/%s" % (kind, code.lower()),
+                                        ttl=86400, max_bytes=16 * KiB)
+            if status != 200:
+                continue
+            data = json.loads(body.decode("utf-8", "replace"))
+            if isinstance(data, dict):
+                got = _route_finite_coord(data.get("latitude"), data.get("longitude"))
+                if got:
+                    return got
+        except Exception:
+            continue
+    return None
+
+
+def _route_coords_of(ap):
+    if not isinstance(ap, dict):
+        return None
+    got = _route_finite_coord(ap.get("latitude"), ap.get("longitude"))
+    if got:
+        return got
+    for key in ("icao_code", "iata_code"):
+        got = _route_airport_coords(ap.get(key))
+        if got:
+            return got
+    return None
+
+
+def _route_endpoints_plausible(found, lat, lon, track):
+    """True only when the aircraft position (and heading, if known) fits origin -> destination.
+
+    Corridor: the detour origin->aircraft->destination must stay near the direct leg.
+    Heading: away from both airports, the track must not point away from the destination.
+    Unverifiable endpoints (no coordinates) are treated as not plausible.
+    """
+    origin = _route_coords_of(found.get("origin"))
+    dest = _route_coords_of(found.get("destination"))
+    if not origin or not dest:
+        return False
+    d_od = _route_nm(origin[0], origin[1], dest[0], dest[1])
+    d_oa = _route_nm(origin[0], origin[1], lat, lon)
+    d_ad = _route_nm(lat, lon, dest[0], dest[1])
+    if d_oa + d_ad > max(d_od * 1.45 + 120.0, 200.0):
+        return False
+    if track is not None and d_od >= 1.0 and d_oa > 25.0 and d_ad > 25.0:
+        bearing = _route_bearing(lat, lon, dest[0], dest[1])
+        diff = abs((track - bearing + 180.0) % 360.0 - 180.0)
+        if diff > 105.0:
+            return False
+    return True
+
+
+def _route_from_standing(callsign):
+    """adsb.lol VRS standing-data route (free, no key). Used only as an extra candidate
+    when the aircraft position is known, so a stale primary leg can be replaced by a
+    position-consistent one. Multi-leg routes use the first and last airport."""
+    prefix = callsign[:2]
+    if not prefix.isalnum() or not callsign.isalnum():
+        return None
+    with _leg_deadline(ROUTE_LEG_TIMEOUT):
+        status, _, body = fetch("https://vrs-standing-data.adsb.lol/routes/%s/%s.json" % (prefix, callsign),
+                                ttl=ROUTE_TTL, max_bytes=64 * KiB)
+    if status != 200:
+        return None
+    data = json.loads(body.decode("utf-8", "replace"))
+    airports = data.get("_airports") if isinstance(data, dict) else None
+    if not isinstance(airports, list) or len(airports) < 2:
+        return None
+
+    def conv(ap):
+        if not isinstance(ap, dict):
+            return None
+        return _route_airport({"icao_code": ap.get("icao"), "iata_code": ap.get("iata"),
+                               "municipality": ap.get("location"), "name": ap.get("name"),
+                               "latitude": ap.get("lat"), "longitude": ap.get("lon")})
+
+    origin, dest = conv(airports[0]), conv(airports[-1])
+    if not origin or not dest:
+        return None
+    return {"airline": None, "origin": origin, "destination": dest,
+            "source": "vrs-standing-data.adsb.lol", "kind": "callsign-route"}
+
+
+def _route_position(p):
+    """Optional live aircraft position. Returns (lat, lon, track) or None when not supplied."""
+    has_lat, has_lon = "lat" in p, "lon" in p
+    if not has_lat and not has_lon:
+        if "track" in p:
+            _num(p, "track", 0, 360)  # validate, but heading alone cannot place the aircraft
+        return None
+    if not has_lat:
+        raise Bad("missing or invalid lat")
+    if not has_lon:
+        raise Bad("missing or invalid lon")
+    lat = _num(p, "lat", -90, 90)
+    lon = _num(p, "lon", -180, 180)
+    track = _num(p, "track", 0, 360) if "track" in p else None
+    return lat, lon, track
+
+
+def _route_checked(raw, position):
+    lat, lon, track = position
+    reached = False
+    airline = None
+    candidates = []
+    partial = None
+    for source in (_route_from_adsbdb, _route_from_hexdb, _route_from_standing):
+        try:
+            found = source(raw)
+            reached = True
+        except Bad as exc:
+            if "HTTP 404" in str(getattr(exc, "detail", "") or "") or "HTTP 404" in " ".join(map(str, exc.args)):
+                reached = True
+            continue
+        except Exception:
+            continue
+        if not found:
+            continue
+        incomplete = bool(found.pop("_incomplete", False))
+        if found.get("airline") and not airline:
+            airline = found["airline"]
+        if not incomplete and found.get("origin") and found.get("destination"):
+            candidates.append(found)
+        elif partial is None:
+            partial = found
+    for found in candidates:
+        if _route_endpoints_plausible(found, lat, lon, track):
+            if not found.get("airline") and airline:
+                found["airline"] = airline
+            found["callsign"] = raw
+            found["route_check"] = "position-verified"
+            return 200, "application/json", json.dumps(_route_public_found(found), separators=(",", ":")).encode()
+    if candidates or partial or airline:
+        src = candidates[0].get("source") if candidates else (partial or {}).get("source")
+        body = {"airline": airline, "origin": None, "destination": None, "source": src,
+                "kind": "callsign-route", "callsign": raw,
+                "route_check": "rejected" if candidates else "unverified"}
+        return 200, "application/json", json.dumps(body, separators=(",", ":")).encode()
     if reached:
         return 404, "application/json", b'{"error":"route unknown"}'
     raise Bad("route unavailable", 502, "all route sources unavailable")

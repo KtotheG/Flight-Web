@@ -168,7 +168,7 @@ const results = [];
   const routeReqs = () => requests.filter(r => r.url.startsWith('/api/route?'));
   api.select('a1b2c3'); await flush();
   assert.equal(routeReqs().length, 1, 'commercial callsign selection requests its route');
-  assert.equal(routeReqs()[0].url, '/api/route?callsign=ASA641');
+  assert.match(routeReqs()[0].url, /^\/api\/route\?callsign=ASA641&lat=32\.1000&lon=-111\.0000$/, 'route lookup carries the live position');
   routeReqs()[0].resolve({ ok: true, status: 200, json: async () => ({ kind: 'callsign-route', airline: 'Alaska Airlines',
     origin: { icao_code: 'KTUS' }, destination: { icao_code: 'KSEA' }, source: 'adsbdb.com' }) });
   await flush(); await flush();

@@ -2414,23 +2414,57 @@ function routeLine(cs) {
   var airline = typeof r.airline === 'string' ? r.airline.replace(/[\r\n]+/g, ' ').trim().slice(0, 60) : '';
   return (airline ? airline + ' · ' : '') + from + ' → ' + to + ' (callsign route)';
 }
-function requestRoute(cs) {
-  if (!cs || (cs in routeCache && !routePartialExpired(cs)) || routePending[cs] || (routeRetryAt[cs] && Date.now() < routeRetryAt[cs])) return;
-  var refreshing = cs in routeCache;
-  routePending[cs] = true;
-  fetch(API + '/api/route?callsign=' + encodeURIComponent(cs), { cache: 'no-store' }).then(function (res) {
+/* Route position check: the lookup carries the aircraft's live position and track so the
+   server can reject a callsign route that does not fit where the plane is or where it is
+   heading. The cache is keyed by aircraft + coarse position/track, so a route accepted (or
+   rejected) at one position is never reused for the same callsign somewhere else. */
+var routeCacheKey = Object.create(null), routeSeq = Object.create(null);
+function routePositionKey(a) {
+  if (!a || !Number.isFinite(a.lat) || !Number.isFinite(a.lon)) return String(a && a.hex || '') + ':nopos';
+  var tr = Number.isFinite(a.track) ? String(Math.round(((a.track % 360) + 360) % 360 / 30) % 12) : 'x';
+  return String(a.hex || '') + ':' + a.lat.toFixed(1) + ':' + a.lon.toFixed(1) + ':' + tr;
+}
+function routeQuery(cs, a) {
+  var q = '/api/route?callsign=' + encodeURIComponent(cs);
+  if (a && Number.isFinite(a.lat) && Number.isFinite(a.lon) && Math.abs(a.lat) <= 90 && Math.abs(a.lon) <= 180) {
+    q += '&lat=' + a.lat.toFixed(4) + '&lon=' + a.lon.toFixed(4);
+    if (Number.isFinite(a.track)) q += '&track=' + (((a.track % 360) + 360) % 360).toFixed(1);
+  }
+  return q;
+}
+function routeCachedFor(cs, a) {
+  return (cs in routeCache) && routeCacheKey[cs] === routePositionKey(a);
+}
+function requestRoute(cs, a) {
+  var key = routePositionKey(a);
+  var samePlace = (cs in routeCache) && routeCacheKey[cs] === key;
+  if (!cs || (samePlace && !routePartialExpired(cs)) || routePending[cs] ||
+      (routeRetryAt[cs] && routeRetryAt[cs].key === key && Date.now() < routeRetryAt[cs].at)) return;
+  var refreshing = samePlace;
+  routePending[cs] = key;
+  /* One lookup per callsign at a time (as before); when it settles, renderDetail asks again
+     if the selected aircraft or its position key still needs its own answer. */
+  var seq = (routeSeq[cs] || 0) + 1;
+  routeSeq[cs] = seq;
+  fetch(API + routeQuery(cs, a), { cache: 'no-store' }).then(function (res) {
     if (res.status === 200) return res.json();
     if (res.status === 404 || res.status === 400) return null;
     throw new Error('route unavailable');
   }).then(function (data) {
+    if (routeSeq[cs] !== seq) return; /* a newer lookup for this callsign superseded this answer */
     var fresh = data && data.kind === 'callsign-route' ? data : null;
     /* A refresh that failed or came back empty keeps the cached partial answer. */
     if (!(refreshing && routeCache[cs] && !fresh)) routeCache[cs] = fresh;
+    routeCacheKey[cs] = key;
     routeCacheAt[cs] = Date.now();
     if (routeOrder.indexOf(cs) < 0) routeOrder.push(cs);
-    if (routeOrder.length > 64) delete routeCache[routeOrder.shift()];
-  }).catch(function () { routeRetryAt[cs] = Date.now() + 60000; /* unavailable: omit quietly */ })
-    .then(function () { delete routePending[cs]; if (selected && aircraft[selected]) renderDetail(); });
+    if (routeOrder.length > 64) { var old = routeOrder.shift(); delete routeCache[old]; delete routeCacheKey[old]; }
+  }).catch(function () {
+    if (routeSeq[cs] === seq) routeRetryAt[cs] = { key: key, at: Date.now() + 60000 }; /* unavailable: omit quietly */
+  }).then(function () {
+    if (routePending[cs] === key) delete routePending[cs];
+    if (selected && aircraft[selected]) renderDetail();
+  });
 }
 /* AGL: approximate height above terrain = altitude minus terrain elevation at the aircraft
    position (same-origin /api/elevation, ~1 km grid cache, in-flight deduped). */
@@ -2489,8 +2523,8 @@ function renderDetail() {
   var routeCs = replay ? '' : routeLookupCallsign(a);
   var routeBlock = '';
   if (routeCs) {
-    requestRoute(routeCs);
-    routeBlock = routeBlockText(routeCs);
+    requestRoute(routeCs, a);
+    if (routeCachedFor(routeCs, a)) routeBlock = routeBlockText(routeCs);
   }
   /* Re-check the privacy guards at render time before showing the route. */
   if (routeBlock && (replay || routeLookupCallsign(a) !== routeCs || a.detailRestricted)) routeBlock = '';
