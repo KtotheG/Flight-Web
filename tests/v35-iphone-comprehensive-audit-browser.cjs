@@ -444,7 +444,7 @@ async function reviewRegressions(browser) {
     const context = await browser.newContext({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
     const page = await context.newPage(), errors = [];
     page.on('pageerror', e => errors.push(e.message));
-    await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), { home: { lat: 0.5, lon: -110.94 }, range: 2.5, photo, layers: 32 });
+    await page.addInitScript(s => localStorage.setItem('flight-web-settings-v1', JSON.stringify(s)), { home: { lat: 0.5, lon: -110.94 }, range: 0.5, photo, layers: 32 });
     await page.route('**/*', async r => {
       const u = new URL(r.request().url());
       if (u.origin !== 'https://v35.test') return r.abort();

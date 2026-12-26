@@ -1,0 +1,13 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const src = fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8');
+assert.match(src, /sharpCols \* sharpRows <= 112/);
+assert.match(src, /var photoDpr = Math\.min\(DPR, 2\);/);
+assert.match(src, /t\.retryAt = Date\.now\(\) \+ \(t\.tries >= 5 \? 15000 : wait\);/);
+assert.match(src, /if \(mapGestureInProgress\(\)\) \{ schedule\(400\); return; \}/);
+assert.match(src, /if \(pollTimer == null\) \{[\s\S]*schedule\(0\);/);
+assert.match(src, /clamp\(sq\.x, half, W - half\)/);
+assert.match(src, /clamp\(sl\.x, labHalf, W - labHalf\)/);
+console.log('PASS fc76 screenshot regression anchors');

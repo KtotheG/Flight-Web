@@ -257,7 +257,7 @@ function tile(url) {
     }
     return t.img;
   }
-  if (t && (t.loading || (t.failed && (t.tries >= 5 || now < t.retryAt)))) return null;
+  if (t && (t.loading || (t.failed && now < t.retryAt))) return null;
   if (tileInFlight >= TILE_LIMIT) return null;
   t = t || (tiles[url] = { tries: 0, usedAt: now });
   var img = new Image();
@@ -288,7 +288,9 @@ function tile(url) {
     }
     t.tries++;
     var wait = [3000, 6000, 12000, 12000, 12000][t.tries - 1] || 12000;
-    t.retryAt = t.tries >= 5 ? Infinity : Date.now() + wait;
+    /* Keep retrying failed visible tiles. Stopping after 5 tries left an edge
+       column on a stretched parent ("Satellite: lower detail") after a transient failure. */
+    t.retryAt = Date.now() + (t.tries >= 5 ? 15000 : wait);
   }
   var deadline = setTimeout(function () { finish(false, true); }, TILE_TIMEOUT_MS);
   img.onload = function () { finish(true, false); };
@@ -505,6 +507,23 @@ function drawPhotoLayer() {
      which queued behind the download limit and left the lower rows as stretched fallbacks. */
   var photoDpr = Math.min(DPR, 2);
   var requestedZ = Math.ceil(Math.log(sc * photoDpr / 256) / Math.LN2 - 0.02);
+  /* Use the full device DPR when the sharper zoom still fits a modest tile budget
+     (about 45-50 NM on a 3x iPhone). Keep the 2x cap at close zoom, where the
+     sharper level would request ~128-200 tiles and stall edge rows. */
+  if (DPR > photoDpr) {
+    var sharpRequestedZ = Math.ceil(Math.log(sc * DPR / 256) / Math.LN2 - 0.02);
+    if (sharpRequestedZ > requestedZ) {
+      var sharpZ = clamp(sharpRequestedZ, minZ, maxZ);
+      var sharpN = Math.pow(2, sharpZ), sharpSize = sc / sharpN;
+      var sharpCx = mercX(view.lon) * sharpN, sharpCy = mercY(view.lat) * sharpN;
+      var sharpCols = Math.floor(sharpCx + W / (2 * sharpSize)) - Math.floor(sharpCx - W / (2 * sharpSize)) + 1;
+      var sharpRows = Math.floor(sharpCy + H / (2 * sharpSize)) - Math.floor(sharpCy - H / (2 * sharpSize)) + 1;
+      if (sharpCols * sharpRows <= 112) {
+        photoDpr = DPR;
+        requestedZ = sharpRequestedZ;
+      }
+    }
+  }
   var z = clamp(requestedZ, minZ, maxZ);
   var n = Math.pow(2, z), size = sc / n;
   var cx = mercX(view.lon) * n, cy = mercY(view.lat) * n;
@@ -988,7 +1007,8 @@ function providerLagMs(stamp, received) {
 }
 function poll(ticket) {
   if (ticket === undefined) ticket = ++pollGeneration;
-  if (ticket !== pollGeneration || mapGestureInProgress() || document.visibilityState === 'hidden') return;
+  if (ticket !== pollGeneration || document.visibilityState === 'hidden') return;
+  if (mapGestureInProgress()) { schedule(400); return; }
   var now = Date.now();
   /* v35: a Retry-After hold delivered alongside a successful fallback scan must not
      block the FREE MAP rescan after the user pans/zooms away from the last search;
@@ -1667,14 +1687,16 @@ function drawRings(anchor, projection) {
   for (var d = 0; d < 4; d++) {
     var q = destPoint(center.lat, center.lon, dirs[d][1], R * 1.03);
     var sq = mapPoint(q.lat, q.lon);
-    ctx.fillText(dirs[d][0], sq.x, sq.y);
+    var half = Math.max(8, (ctx.measureText ? ctx.measureText(dirs[d][0]).width : 8) / 2 + 2);
+    ctx.fillText(dirs[d][0], clamp(sq.x, half, W - half), clamp(sq.y, 9, H - 9));
   }
   /* ring labels along the NE diagonal-ish top, like the 7B: at the top of each ring */
   for (var k = 1; k <= 3; k++) {
     var lab = fmtRange(S.range * k / 3);
     var lp = destPoint(center.lat, center.lon, 28, R * k / 3);
     var sl = mapPoint(lp.lat, lp.lon);
-    ctx.fillText(lab, sl.x, sl.y);
+    var labHalf = Math.max(8, (ctx.measureText ? ctx.measureText(lab).width : String(lab).length * 8) / 2 + 2);
+    ctx.fillText(lab, clamp(sl.x, labHalf, W - labHalf), clamp(sl.y, 9, H - 9));
   }
   /* home marker */
   ctx.fillStyle = col;
@@ -2180,7 +2202,17 @@ function recoverUnscannedViewport() {
   if (now < Math.max(forcedViewportScan ? adsbHardHoldUntil : adsbRetryUntil, aircraftRetryAt)) return;
   /* v35 review: the 4 s grace belongs to the current poll timer. A fired or replaced
      timer (or no timer) restarts it, so a fresh timer is never cancelled early. */
-  if (pollTimer == null) { pollTimerStaleSince = 0; pollTimerObserved = null; }
+  if (pollTimer == null) {
+    /* No poll is scheduled. A dropped gesture or an early poll return used to
+       leave the timer empty, and this branch returned without rescheduling,
+       so FREE MAP stayed on "Outside last ADS-B search: not scanned". */
+    pollTimerStaleSince = 0; pollTimerObserved = null;
+    if (now - lastCoverageRecoveryAt < 3000) return;
+    lastCoverageRecoveryAt = now;
+    panWeatherPending = true;
+    schedule(0);
+    return;
+  }
   else if (pollTimerObserved !== pollTimer || !pollTimerStaleSince) {
     pollTimerObserved = pollTimer; pollTimerStaleSince = now; return;
   } else if (pollTimerDueAt > 0 ? now < pollTimerDueAt + 4000 : now - pollTimerStaleSince < 4000) return;
