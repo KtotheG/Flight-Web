@@ -1907,8 +1907,16 @@ def _route_from_hexdb(callsign):
     parts = [x.strip().upper() for x in route.split("-")]
     if len(parts) < 2 or not all(_ROUTE_AIRPORT.fullmatch(x) for x in (parts[0], parts[-1])):
         return None
-    return {"airline": None, "origin": {"icao_code": parts[0]}, "destination": {"icao_code": parts[-1]},
-            "source": "hexdb.io", "kind": "callsign-route"}
+    found = {"airline": None, "origin": {"icao_code": parts[0]}, "destination": {"icao_code": parts[-1]},
+             "source": "hexdb.io", "kind": "callsign-route"}
+    updated = json.loads(body.decode("utf-8", "replace")).get("updatetime")
+    if isinstance(updated, (int, float)) and not isinstance(updated, bool) and math.isfinite(updated):
+        found["_updated"] = float(updated)
+    legs = [(a, b) for a, b in zip(parts, parts[1:])
+            if a != b and _ROUTE_AIRPORT.fullmatch(a) and _ROUTE_AIRPORT.fullmatch(b)]
+    if len(parts) > 2 and legs:
+        found["_legs"] = [{"icao_code": a} for a, _ in legs], [{"icao_code": b} for _, b in legs]
+    return found
 
 
 def api_route(p):
@@ -1945,8 +1953,9 @@ def api_route(p):
             if partial and partial.get("airline") and not found.get("airline"):
                 found["airline"] = partial["airline"]
             found["callsign"] = raw
-            return 200, "application/json", json.dumps(_route_public_found(found), separators=(",", ":")).encode()
+            return 200, "application/json", json.dumps(_route_public_found(_route_strip_internal(found)), separators=(",", ":")).encode()
     if partial:
+        partial = _route_strip_internal(partial)
         partial["callsign"] = raw
         return 200, "application/json", json.dumps(_route_public_found(partial), separators=(",", ":")).encode()
     if reached:
@@ -2164,10 +2173,18 @@ def _route_fit(found, lat, lon, track):
     if track is not None and d_oa > 25.0 and d_ad > 25.0:
         bearing = _route_bearing(lat, lon, dest[0], dest[1])
         diff = abs((track - bearing + 180.0) % 360.0 - 180.0)
-        if diff > 105.0:
+        # In cruise a leg whose destination lies well off the nose is a crossing or
+        # unrelated leg, even when the aircraft happens to sit near that leg's line
+        # (ASA588 southbound over central California crossed Las Vegas -> San Francisco).
+        if diff > 80.0:
             return None
         heading_pen = diff
-    return abs(xt) + 0.35 * heading_pen
+    # Heading agreement and progress toward the destination count strongly; a small
+    # cross-track distance alone must not let a crossing leg win.
+    progress_pen = 0.0
+    if d_od > 0:
+        progress_pen = 15.0 * max(0.0, min(1.0, d_ad / d_od) - 1.0)
+    return 0.30 * abs(xt) + 1.6 * heading_pen + progress_pen
 
 
 def _route_endpoints_plausible(found, lat, lon, track):
@@ -2205,11 +2222,192 @@ def _route_from_standing(callsign):
                                "municipality": ap.get("location"), "name": ap.get("name"),
                                "latitude": ap.get("lat"), "longitude": ap.get("lon")})
 
-    origin, dest = conv(airports[0]), conv(airports[-1])
+    stops = [conv(ap) for ap in airports]
+    origin, dest = stops[0], stops[-1]
+    legs = [(a, b) for a, b in zip(stops, stops[1:])
+            if a and b and _route_leg_codes(a) != _route_leg_codes(b)]
+    if len(airports) > 2 and legs:
+        # e.g. KPDX-KSNA-KPDX: first and last are the same airport, so the whole
+        # record is useless until it is split into the leg actually being flown.
+        base = {"airline": None, "source": "vrs-standing-data.adsb.lol", "kind": "callsign-route"}
+        if not origin or not dest or _route_leg_codes(origin) == _route_leg_codes(dest):
+            origin, dest = legs[0]
+        base.update({"origin": origin, "destination": dest,
+                     "_legs": ([a for a, _ in legs], [b for _, b in legs])})
+        return base
     if not origin or not dest:
         return None
     return {"airline": None, "origin": origin, "destination": dest,
             "source": "vrs-standing-data.adsb.lol", "kind": "callsign-route"}
+
+
+def _route_leg_codes(ap):
+    if not isinstance(ap, dict):
+        return None
+    return (ap.get("icao_code") or ap.get("iata_code") or "").upper() or None
+
+
+def _route_expand_legs(found):
+    """Split a multi-leg record into its individual legs (internal _legs removed)."""
+    legs = found.pop("_legs", None)
+    if not legs:
+        return [found]
+    out = []
+    for origin, dest in zip(legs[0], legs[1]):
+        leg = dict(found)
+        leg["origin"], leg["destination"] = origin, dest
+        out.append(leg)
+    return out
+
+
+def _route_is_stale(found, now=None):
+    updated = found.get("_updated")
+    if not isinstance(updated, (int, float)):
+        return False
+    return (time.time() if now is None else now) - updated > _ROUTE_STALE_SECONDS
+
+
+# Observed track history and per-flight route stability. Route lookups carry the
+# aircraft position, so successive lookups of one callsign show where it came from.
+# Keyed by callsign; a jump that no aircraft could fly starts a new flight.
+_ROUTE_STALE_SECONDS = 3 * 365 * 86400
+_ROUTE_HIST_LOCK = threading.Lock()
+_ROUTE_HIST = OrderedDict()
+_ROUTE_HIST_CAP = 4000
+_ROUTE_HIST_GAP = 6 * 3600
+
+
+def _route_history_add(callsign, lat, lon, track, now=None):
+    now = time.time() if now is None else now
+    with _ROUTE_HIST_LOCK:
+        entry = _ROUTE_HIST.get(callsign)
+        if entry is not None:
+            last = entry["pts"][-1]
+            gap = now - last[0]
+            moved = _route_nm(last[1], last[2], lat, lon)
+            if gap > _ROUTE_HIST_GAP or gap < -60 or moved > 250.0 + max(0.0, gap) / 3600.0 * 650.0:
+                entry = None
+        if entry is None:
+            entry = {"pts": [], "lock": None}
+            _ROUTE_HIST[callsign] = entry
+        _ROUTE_HIST.move_to_end(callsign)
+        pts = entry["pts"]
+        if not pts or _route_nm(pts[-1][1], pts[-1][2], lat, lon) >= 3.0 or now - pts[-1][0] > 600:
+            pts.append((now, lat, lon, track))
+            if len(pts) > 60:
+                del pts[1:len(pts) - 59]
+        while len(_ROUTE_HIST) > _ROUTE_HIST_CAP:
+            _ROUTE_HIST.popitem(last=False)
+        return list(pts), entry.get("lock")
+
+
+def _route_history_lock(callsign, choice):
+    with _ROUTE_HIST_LOCK:
+        entry = _ROUTE_HIST.get(callsign)
+        if entry is not None:
+            entry["lock"] = choice
+
+
+def _route_history_adjust(found, pts, lat, lon):
+    """Use earlier observed positions: the aircraft should have been closer to the
+    origin (and farther from the destination) earlier in the flight, and its earlier
+    positions should lie along the same leg. Returns a penalty, or None to reject."""
+    if len(pts) < 2:
+        return 0.0
+    origin = _route_coords_of(found.get("origin"))
+    dest = _route_coords_of(found.get("destination"))
+    if not origin or not dest:
+        return None
+    _, at_now, d_od = _route_cross_along(origin, dest, lat, lon)
+    penalty = 0.0
+    checked = 0
+    for _, plat, plon, _ptrack in pts[:-1]:
+        if _route_nm(plat, plon, lat, lon) < 15.0:
+            continue
+        xt0, at0, _ = _route_cross_along(origin, dest, plat, plon)
+        checked += 1
+        # Earlier position ahead of the current one along this leg: flying the other way.
+        if at0 > at_now + 25.0:
+            return None
+        if at0 > at_now + 8.0:
+            penalty += 20.0
+        xt_limit = min(170.0, max(95.0, 0.28 * d_od))
+        if abs(xt0) > xt_limit + 40.0:
+            penalty += 25.0
+    first = pts[0]
+    # The earliest observed point should be on the origin side of the leg.
+    d_first_origin = _route_nm(first[1], first[2], origin[0], origin[1])
+    d_now_origin = _route_nm(lat, lon, origin[0], origin[1])
+    if d_first_origin > d_now_origin + 40.0:
+        penalty += 30.0
+    # If the earliest observed position is at an airport, compare it with where the
+    # aircraft is now: moving away means it departed there, moving closer means it
+    # is arriving there. The opposite leg of a round trip otherwise fits near the
+    # airport, where the heading check is relaxed.
+    anchor = _route_anchor_airport(first[1], first[2])
+    if anchor is not None:
+        d_first_anchor = _route_nm(first[1], first[2], anchor[0], anchor[1])
+        d_now_anchor = _route_nm(lat, lon, anchor[0], anchor[1])
+        if d_now_anchor > d_first_anchor + 4.0 and d_first_origin > 30.0:
+            return None
+        if d_now_anchor + 4.0 < d_first_anchor:
+            d_first_dest = _route_nm(first[1], first[2], dest[0], dest[1])
+            if d_first_dest > 30.0:
+                return None
+    return penalty
+
+
+_ROUTE_ANCHOR_CACHE = {}
+
+
+def _route_anchor_airport(lat, lon):
+    """Nearest large/medium airport within 12 NM of a point, from the bundled
+    OurAirports extract (which carries coordinates). None when not near one."""
+    key = (round(lat, 2), round(lon, 2))
+    if key in _ROUTE_ANCHOR_CACHE:
+        return _ROUTE_ANCHOR_CACHE[key]
+    best = None
+    try:
+        data = _airport_detail_db()
+    except Exception:
+        data = None
+    table = data
+    if isinstance(table, dict):
+        for code, rec in table.items():
+            if len(code) != 4 or not isinstance(rec, list) or len(rec) < 9:
+                continue
+            if rec[8] not in ("large_airport", "medium_airport"):
+                continue
+            try:
+                d = _route_nm(lat, lon, float(rec[5]), float(rec[6]))
+            except (TypeError, ValueError):
+                continue
+            if d <= 12.0 and (best is None or d < best[0]):
+                best = (d, float(rec[5]), float(rec[6]))
+    result = None if best is None else (best[1], best[2])
+    if len(_ROUTE_ANCHOR_CACHE) > 2000:
+        _ROUTE_ANCHOR_CACHE.clear()
+    _ROUTE_ANCHOR_CACHE[key] = result
+    return result
+
+
+def _route_direction_ambiguous(scored, lat, lon, pts):
+    """Near an endpoint, before any movement is observed, a leg and its reverse can
+    both fit. If the plausible legs disagree on direction, show no route yet."""
+    if len(pts) > 1 or len(scored) < 2:
+        return False
+    pairs = set()
+    for _, _, _, found in scored:
+        o, d = _route_coords_of(found.get("origin")), _route_coords_of(found.get("destination"))
+        if not o or not d:
+            continue
+        if min(_route_nm(lat, lon, o[0], o[1]), _route_nm(lat, lon, d[0], d[1])) > 30.0:
+            return False
+        pairs.add((_route_leg_codes(found.get("origin")), _route_leg_codes(found.get("destination"))))
+    for o, d in pairs:
+        if (d, o) in pairs:
+            return True
+    return False
 
 
 def _route_position(p):
@@ -2227,6 +2425,12 @@ def _route_position(p):
     lon = _num(p, "lon", -180, 180)
     track = _num(p, "track", 0, 360) if "track" in p else None
     return lat, lon, track
+
+
+def _route_strip_internal(found):
+    for key in [k for k in found if k.startswith("_")]:
+        found.pop(key, None)
+    return found
 
 
 def _route_checked(raw, position):
@@ -2251,20 +2455,52 @@ def _route_checked(raw, position):
         if found.get("airline") and not airline:
             airline = found["airline"]
         if not incomplete and found.get("origin") and found.get("destination"):
-            candidates.append(found)
+            candidates.extend(_route_expand_legs(found))
         elif partial is None:
+            found.pop("_legs", None)
             partial = found
-    # Consider every source, then keep the candidate that best matches the live
-    # position and heading. Source order only breaks an exact tie.
-    best = None
-    best_score = None
-    for found in candidates:
+    pts, locked = _route_history_add(raw, lat, lon, track)
+    # Consider every source and every leg, then keep the candidate that best matches
+    # the live position, heading and observed track history. A stale record (hexdb
+    # update years old) loses to any fresher candidate that fits. Source order only
+    # breaks an exact tie.
+    scored = []
+    for order, found in enumerate(candidates):
         score = _route_fit(found, lat, lon, track)
         if score is None:
             continue
-        if best is None or score < best_score - 1e-6:
-            best, best_score = found, score
+        hist = _route_history_adjust(found, pts, lat, lon)
+        if hist is None:
+            continue
+        scored.append((_route_is_stale(found), score + hist, order, found))
+    best = None
+    if scored and _route_direction_ambiguous(scored, lat, lon, pts):
+        scored = []
+        ambiguous = True
+    else:
+        ambiguous = False
+    if scored:
+        fresh = [x for x in scored if not x[0]]
+        pool = fresh or scored
+        pool.sort(key=lambda x: (x[1], x[2]))
+        best = pool[0][3]
+        # Keep one flight's route stable: if the leg chosen earlier still fits and is
+        # not clearly worse than the new best, keep showing it instead of flipping.
+        if locked is not None:
+            for stale, score, order, found in pool:
+                if (_route_leg_codes(found.get("origin")), _route_leg_codes(found.get("destination"))) == locked:
+                    # It still fits the position, heading and observed history, so keep it.
+                    best = found
+                    break
+        near_end = False
+        for ap in (best.get("origin"), best.get("destination")):
+            c = _route_coords_of(ap)
+            if c and _route_nm(lat, lon, c[0], c[1]) <= 30.0:
+                near_end = True
+        if not near_end or len(pts) > 1:
+            _route_history_lock(raw, (_route_leg_codes(best.get("origin")), _route_leg_codes(best.get("destination"))))
     if best is not None:
+        best = _route_strip_internal(dict(best))
         if not best.get("airline") and airline:
             best["airline"] = airline
         best["callsign"] = raw
