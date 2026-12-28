@@ -315,7 +315,7 @@ function noteHostRateLimit(r) {
   hostEdgeHoldUntil = Math.max(hostEdgeHoldUntil, Date.now() + clamp(wait, 1000, 30000) + 500);
 }
 function hostEdgeHeld(now) { return now < hostEdgeHoldUntil; }
-var tileInFlight = 0, tileDecodedBytes = 0;
+var tileInFlight = 0, photoTileInFlight = 0, tileDecodedBytes = 0;
 var TILE_LIMIT = 24, TILE_TIMEOUT_MS = 8000, TILE_DECODED_LIMIT = 64 * 1024 * 1024;
 function tile(url) {
   var now = Date.now(), t = tiles[url];
@@ -332,20 +332,25 @@ function tile(url) {
   }
   if (t && (t.loading || (t.failed && now < t.retryAt))) return null;
   var limit = TILE_LIMIT;
-  /* FC-78: on the hosted edge, keep satellite bursts small so the edge limiter is not tripped. */
-  if (typeof hostedEdge === 'function' && hostedEdge() && url.indexOf('/tiles/eox/') !== -1) limit = Math.min(TILE_LIMIT, 6);
+  /* FC-78: on the hosted edge, keep satellite bursts small so the edge limiter is not tripped.
+     Count satellite tiles separately so radar/other tiles already in flight cannot starve them,
+     while the shared TILE_LIMIT still bounds the total. */
+  var hostedPhoto = typeof hostedEdge === 'function' && hostedEdge() && url.indexOf('/tiles/eox/') !== -1;
+  if (hostedPhoto && photoTileInFlight >= Math.min(TILE_LIMIT, 6)) return null;
   if (tileInFlight >= limit || (typeof hostEdgeHeld === 'function' && hostEdgeHeld(now))) return null;
   t = t || (tiles[url] = { tries: 0, usedAt: now });
   var img = new Image();
   t.img = img; t.ok = false; t.failed = false; t.loading = true; t.startedAt = now;
   t.radarFallback = false; t.objectUrl = null;
   tileInFlight++;
+  if (hostedPhoto) photoTileInFlight++;
   img.crossOrigin = 'anonymous';
   function finish(loaded, timedOut) {
     if (!t.loading || t.img !== img) return;
     clearTimeout(deadline);
     img.onload = img.onerror = null;
     tileInFlight--;
+    if (hostedPhoto) photoTileInFlight = Math.max(0, photoTileInFlight - 1);
     t.loading = false;
     var bytes = img.naturalWidth * img.naturalHeight * 4;
     if (loaded && Number.isFinite(bytes) && bytes > 0 && bytes <= TILE_DECODED_LIMIT) {
@@ -509,6 +514,7 @@ function releaseAbandonedTiles() {
     var img = t.img;
     t.loading = false;
     tileInFlight = Math.max(0, tileInFlight - 1);
+    if (url.indexOf('/tiles/eox/') !== -1 && typeof hostedEdge === 'function' && hostedEdge()) photoTileInFlight = Math.max(0, photoTileInFlight - 1);
     if (img) { img.onload = img.onerror = null; if (img.removeAttribute) img.removeAttribute('src'); }
     if (t.abort) { try { t.abort.abort(); } catch (e) { /* ignore */ } }
     t.abort = null;
@@ -623,7 +629,19 @@ function drawCachedPhotoChildren(z, x, y, sx, sy, size, minDetail, coverage) {
     else coverage.missing += rect.area;
   }
 }
-function photoLoading(url) { return !tiles[url] ? tileInFlight >= TILE_LIMIT : tiles[url].loading; }
+function photoLoading(url) {
+  /* A tile not yet started is queued (still loading) when the in-flight limit that applies
+     to it is reached, or while the hosted edge hold defers new requests. A failed tile that
+     is waiting to retry is not loading, so a real failure still reports lower detail. */
+  if (!tiles[url]) {
+    if (typeof hostEdgeHeld === 'function' && hostEdgeHeld(Date.now())) return true;
+    if (tileInFlight >= TILE_LIMIT) return true;
+    return typeof hostedEdge === 'function' && hostedEdge() && url.indexOf('/tiles/eox/') !== -1 &&
+      photoTileInFlight >= Math.min(TILE_LIMIT, 6);
+  }
+  if (tiles[url].loading) return true;
+  return !!(tiles[url].failed && typeof hostEdgeHeld === 'function' && hostEdgeHeld(Date.now()));
+}
 function drawPhotoLayer() {
   var minZ = 2, maxZ = 19, sc = scale(); /* Esri World Imagery serves native tiles through z19, so close zoom stays sharp */
   /* Cap the photo tile DPR at 2x: a 3x iPhone otherwise asks for ~3-4x more tiles per view,
@@ -652,6 +670,18 @@ function drawPhotoLayer() {
   var cx = mercX(view.lon) * n, cy = mercY(view.lat) * n;
   var x0 = Math.floor(cx - W / (2 * size)), x1 = Math.floor(cx + W / (2 * size));
   var y0 = Math.floor(cy - H / (2 * size)), y1 = Math.floor(cy + H / (2 * size));
+  /* FC-78: on the hosted edge, a wide view (100 NM and up) on a 3x phone can ask for
+     50-80 satellite tiles (exact plus coarse fallback) and trip the edge limiter, which
+     then blanks the satellite and delays the ADS-B rescan. Drop one zoom level while the
+     visible tile count is high so the whole view, fallback included, stays well under it. */
+  if (typeof hostedEdge === 'function' && hostedEdge() && S.range >= 1000 && z > minZ &&
+      (x1 - x0 + 1) * (y1 - y0 + 1) > 32) {
+    z -= 1;
+    n = Math.pow(2, z); size = sc / n;
+    cx = mercX(view.lon) * n; cy = mercY(view.lat) * n;
+    x0 = Math.floor(cx - W / (2 * size)); x1 = Math.floor(cx + W / (2 * size));
+    y0 = Math.floor(cy - H / (2 * size)); y1 = Math.floor(cy + H / (2 * size));
+  }
   var coverage = { missing: 0, lower: 0, ready: 0, loading: false, lowerLoading: false, detailLimited: requestedZ > maxZ };
   var preview = pinch && pinch.changed;
   /* Request visible tiles center-outward so the middle of the map sharpens first. */

@@ -46,7 +46,7 @@ button { cursor: pointer; }
 .tb.toggle.on { color: #fff; }
 
 /* Bottom bar */
-#bottom { position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--bottom) + var(--sab)); padding: 0 var(--sar) var(--sab) var(--sal);
+#bottom { position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--bottom) + var(--sab)); padding: 0 var(--sar) var(--sab) var(--sal); background-color: #06121f; /* FC-78: opaque, so map imagery cannot show through the home-indicator strip */
   display: flex; align-items: center; border-width: 1px 0 0 0; z-index: 20; font-size: 13px; pointer-events: none; }
 #bottom span { flex: 1 1 0; padding: 0 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #btm-range { text-align: right; }
