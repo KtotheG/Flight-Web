@@ -240,5 +240,102 @@ class Endpoint(Base):
         self.assertIs(server.API_ROUTES["/api/flight-times"], ft.api_flight_times)
 
 
+class HttpLegCheck(Base):
+    """Real HTTP handler: the request cache group must let airport coordinates load."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = server.make_server("127.0.0.1", 0)
+        cls.base = "http://127.0.0.1:" + str(cls.httpd.server_address[1])
+        cls.worker = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.worker.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.worker.join(timeout=2)
+
+    def setUp(self):
+        super().setUp()
+        self.hexdb = []
+        for group in server._cache:
+            server._cache[group].clear()
+            server._cache_bytes[group] = 0
+
+    def get(self, path):
+        import urllib.error
+        import urllib.request
+        try:
+            response = urllib.request.urlopen(self.base + path, timeout=8)
+        except urllib.error.HTTPError as exc:
+            response = exc
+        with response:
+            return response.status, response.read()
+
+    def hexdb_upstream(self):
+        import io
+
+        class Reply(io.BytesIO):
+            def __init__(self, body, status=200):
+                super().__init__(body)
+                self.status = status
+                self.headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def upstream(req, timeout):
+            url = req.full_url
+            self.hexdb.append(url)
+            if "hexdb.io/api/v1/airport/" not in url:
+                raise OSError("unexpected upstream " + url)
+            code = url.rsplit("/", 1)[-1].upper()
+            if code not in COORDS:
+                return Reply(b"{}", 404)
+            lat, lon = COORDS[code]
+            return Reply(json.dumps({"latitude": lat, "longitude": lon}).encode())
+
+        return patch.object(server, "_open_upstream", side_effect=upstream)
+
+    def test_http_position_on_leg_is_verified(self):
+        with self.upstream(), self.no_rate_limit(), self.hexdb_upstream():
+            status, body = self.get("/api/flight-times?callsign=ASA588&lat=40.0&lon=-121.0&track=170")
+        data = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["leg_check"], "position-verified")
+        self.assertTrue(data["prefer_leg"])
+        self.assertTrue(self.hexdb, "airport coordinates were not loaded over HTTP")
+        self.assertTrue(any("kpdx" in u or "pdx" in u for u in self.hexdb), self.hexdb)
+
+    def test_http_position_off_leg_is_rejected(self):
+        with self.upstream(), self.no_rate_limit(), self.hexdb_upstream():
+            status, body = self.get("/api/flight-times?callsign=ASA588&lat=36.9&lon=-115.3&track=300")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": False, "kind": "flight-times"})
+        self.assertTrue(self.hexdb, "airport coordinates were not loaded over HTTP")
+
+    def test_http_airport_lookup_uses_route_cache_group(self):
+        with self.upstream(), self.no_rate_limit(), self.hexdb_upstream():
+            self.get("/api/flight-times?callsign=ASA588&lat=40.0&lon=-121.0&track=170")
+        self.assertTrue(server._cache["route"], "flight-times airport lookup did not use the route cache")
+        self.assertNotIn("flight-times", server.CACHE_BUDGET)
+
+    def test_every_api_route_cache_group_is_budgeted_or_unused(self):
+        for path in server.API_ROUTES:
+            resolved = server._cache_group_for_route(server._route_group(path))
+            self.assertTrue(resolved is None or resolved in server.CACHE_BUDGET, path)
+        self.assertEqual(server._cache_group_for_route(server._route_group("/api/flight-times")), "route")
+        self.assertEqual(server._route_group("/api/flight-times"), "flight-times")
+        self.assertIn("observed-precip", server.CACHE_BUDGET)
+        self.assertEqual(server._cache_group_for_route("observed-precip"), "observed-precip")
+        # Groups that never touch the shared TTL cache stay uncached instead of raising.
+        self.assertIsNone(server._cache_group_for_route("elevation"))
+        self.assertIsNone(server._cache_group_for_route("observed-cloud"))
+
+
 if __name__ == "__main__":
     unittest.main()

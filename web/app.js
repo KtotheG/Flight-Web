@@ -2791,9 +2791,13 @@ function applyFlightTimes(cs, a, routeBlock) {
   var prefer = t.prefer_leg === true && t.leg_check === 'position-verified';
   var matches = !!r && ftSameAirport(r.origin, t.departure) && ftSameAirport(r.destination, t.arrival);
   var routeHasEnds = !!r && !!(routeAirportLabel(r.origin) && routeAirportLabel(r.destination));
-  /* Times are only shown with SkyLink's own airports. If the displayed route is a
-     different leg and SkyLink's leg is not position-verified, omit the times. */
-  if (!prefer && routeHasEnds && !matches) return routeBlock;
+  var routeVerified = !!r && r.route_check === 'position-verified';
+  /* SkyLink times appear only on a verified leg: SkyLink's own airports were
+     checked against the aircraft position, or the displayed route is the same
+     leg and that route was itself position-verified. An unverified SkyLink leg
+     is not shown just because the card has no route, or because a matching
+     route was not position-checked. */
+  if (!prefer && !(matches && routeVerified)) return routeBlock;
   var dep = routeAirportLabel(t.departure), arr = routeAirportLabel(t.arrival);
   if (!dep || !arr) return routeBlock;
   var lines = [];

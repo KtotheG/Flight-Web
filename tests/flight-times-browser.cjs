@@ -184,6 +184,55 @@ const VIEWPORTS = [
         console.log('PASS non-airline aircraft not looked up');
       } finally { await context.close(); }
     }
+    // 6. Unverified SkyLink leg and no route on the card -> SkyLink airports and times stay hidden.
+    {
+      const { context, page, errors, hits } = await openPage(browser, { width: 390, height: 844 },
+        { route: null, times: Object.assign({}, LATE, { leg_check: 'unverified', prefer_leg: false }) });
+      try {
+        assert.ok(await selectByFind(page, 'ASA588'), 'no-route detail opened');
+        const st = await cardState(page);
+        assert.doesNotMatch(st.text, /Scheduled|delay|Updated arrival|Portland|Santa Ana|local airport/,
+          'unverified leg with no route shows no SkyLink times: ' + st.text);
+        assert.ok(hits.times.length >= 1 && hits.times.every(s => /callsign=ASA588/.test(s) && /lat=/.test(s) && /lon=/.test(s) && /track=/.test(s)),
+          'lookup carries lat, lon and track: ' + hits.times);
+        assert.equal(st.text, '', 'no route and unverified times leave the route block empty: ' + st.text);
+        assert.deepEqual(errors, []);
+        checks++;
+        console.log('PASS unverified leg with no route omits SkyLink times');
+      } finally { await context.close(); }
+    }
+    // 7. Unverified SkyLink leg matching a route that was not position-verified -> times hidden.
+    {
+      const { context, page, errors } = await openPage(browser, { width: 375, height: 812 },
+        { route: ROUTE_OK, times: Object.assign({}, LATE, { leg_check: 'unverified', prefer_leg: false }) });
+      try {
+        assert.ok(await selectByFind(page, 'ASA588'), 'unchecked matching route detail opened');
+        const st = await cardState(page);
+        assert.match(st.text, /Portland/, 'matching unchecked route stays: ' + st.text);
+        assert.doesNotMatch(st.text, /Scheduled|delay|Updated arrival|local airport/,
+          'times omitted when the matching route was not position-verified: ' + st.text);
+        checks++;
+        console.log('PASS unverified leg matching an unchecked route omits times');
+      } finally { await context.close(); }
+    }
+    // 8. Unverified SkyLink leg matching a position-verified route -> times shown on that route.
+    {
+      const { context, page, errors } = await openPage(browser, { width: 375, height: 812 },
+        { route: Object.assign({}, ROUTE_OK, { route_check: 'position-verified' }),
+          times: Object.assign({}, LATE, { leg_check: 'unverified', prefer_leg: false }) });
+      try {
+        assert.ok(await selectByFind(page, 'ASA588'), 'verified matching route detail opened');
+        const st = await cardState(page);
+        assert.match(st.text, /Departure: Portland, OR/, 'verified matching route kept: ' + st.text);
+        assert.match(st.text, /Scheduled departure: 10:41 PDX/, 'times shown on verified matching route: ' + st.text);
+        assert.match(st.text, /Arrival delay: 47 min/, 'delay shown on verified matching route: ' + st.text);
+        assert.match(st.text, /Times are local airport times/, 'local label');
+        checkBounds(st, 'verified matching route');
+        assert.deepEqual(errors, []);
+        checks++;
+        console.log('PASS unverified leg matching a position-verified route shows times');
+      } finally { await context.close(); }
+    }
   } finally { await browser.close(); }
   console.log('PASS flight times browser: ' + checks + ' checks');
 })().catch(e => { console.error(e); process.exitCode = 1; });

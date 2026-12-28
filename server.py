@@ -187,7 +187,21 @@ MiB = 1024 * 1024
 CACHE_BUDGET = {"aircraft": 4 * MiB, "metar": 4 * MiB, "weather": 4 * MiB,
                 "weather-report": 2 * MiB, "rainviewer": MiB, "geocode": MiB,
                 "eox": 12 * MiB, "lights": 8 * MiB, "sectional": 12 * MiB,
-                "rain": 8 * MiB, "route": MiB, "airport": 2 * MiB}
+                "rain": 8 * MiB, "route": MiB, "airport": 2 * MiB,
+                "observed-precip": 2 * MiB}
+# Request log labels stay as the route name. The shared fetch cache must use a
+# group that exists in CACHE_BUDGET, otherwise _cache_get raises KeyError and
+# the caller treats the lookup as a miss. /api/flight-times reuses the route
+# cache so hexdb airport coordinates are shared with /api/route.
+_CACHE_GROUP_ALIAS = {"flight-times": "route"}
+
+
+def _cache_group_for_route(group):
+    """Cache group for a request, or None when this route does not use the shared cache."""
+    if group is None:
+        return None
+    group = _CACHE_GROUP_ALIAS.get(group, group)
+    return group if group in CACHE_BUDGET else None
 CACHE_ENTRY_LIMIT = 512
 _cache_group = ContextVar("cache_group", default=None)
 _cache = {group: OrderedDict() for group in CACHE_BUDGET}
@@ -3491,7 +3505,7 @@ class Handler(SimpleHTTPRequestHandler):
             parts = urllib.parse.urlsplit(self.path)
             path = parts.path
             group = _route_group(path)
-            _cache_group.set(group)
+            _cache_group.set(_cache_group_for_route(group))
             if path == "/readyz":
                 return self._ready()
             if path == "/healthz":
