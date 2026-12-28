@@ -2628,6 +2628,121 @@ function altitudeDetail(a) {
   var base = a.altGeom != null ? a.altGeom : a.alt;
   return text + ' (~' + fmtFeet(Math.max(0, Math.round(base - elev))) + ' ft AGL)';
 }
+/* FC-80: scheduled departure/arrival, delays and updated arrival for the selected or
+   followed airline flight (server /api/flight-times, SkyLink). Looked up only from the
+   open detail card, never for every aircraft on the map. Times are local airport times
+   and are always labelled with the airports SkyLink returned. */
+var ftCache = Object.create(null), ftPending = Object.create(null), ftKey = Object.create(null),
+    ftAt = Object.create(null), ftRetryAt = Object.create(null), ftOrder = [];
+var FT_TTL_MS = 12 * 60000, FT_NONE_TTL_MS = 5 * 60000, FT_MEANINGFUL_MIN = 5;
+function ftClock(v) {
+  return typeof v === 'string' && /^\d{2}:\d{2}$/.test(v) ? v : '';
+}
+function ftDate(v) {
+  return typeof v === 'string' && /^\d{1,2} [A-Z][a-z]{2}$/.test(v) ? v : '';
+}
+function ftDelay(v) {
+  return typeof v === 'number' && isFinite(v) && Math.abs(v) < 1440 ? Math.round(v) : null;
+}
+function ftCodes(ap) {
+  var out = [];
+  if (!ap || typeof ap !== 'object') return out;
+  ['iata_code', 'icao_code'].forEach(function (k) {
+    var c = typeof ap[k] === 'string' ? ap[k].replace(/[^A-Z0-9]/gi, '').toUpperCase() : '';
+    if (c) out.push(c);
+    if (c.length === 4 && c.charAt(0) === 'K') out.push(c.slice(1));
+  });
+  return out;
+}
+function ftSameAirport(a, b) {
+  var x = ftCodes(a), y = ftCodes(b);
+  return x.some(function (c) { return y.indexOf(c) >= 0; });
+}
+function ftAirportTag(ap) {
+  var codes = ftCodes(ap);
+  return codes.length ? codes[0] : '';
+}
+function ftCachedFor(cs, a) {
+  if (!(cs in ftCache) || ftKey[cs] !== routePositionKey(a)) return false;
+  var age = Date.now() - (ftAt[cs] || 0);
+  return age < (ftCache[cs] ? FT_TTL_MS : FT_NONE_TTL_MS);
+}
+function requestFlightTimes(cs, a) {
+  var key = routePositionKey(a);
+  if (!cs || ftCachedFor(cs, a) || ftPending[cs] ||
+      (ftRetryAt[cs] && ftRetryAt[cs].key === key && Date.now() < ftRetryAt[cs].at)) return;
+  ftPending[cs] = key;
+  var q = '/api/flight-times?callsign=' + encodeURIComponent(cs);
+  if (a && Number.isFinite(a.lat) && Number.isFinite(a.lon) && Math.abs(a.lat) <= 90 && Math.abs(a.lon) <= 180) {
+    q += '&lat=' + a.lat.toFixed(4) + '&lon=' + a.lon.toFixed(4);
+    if (Number.isFinite(a.track)) q += '&track=' + (((a.track % 360) + 360) % 360).toFixed(1);
+  }
+  fetch(API + q, { cache: 'no-store' }).then(function (res) {
+    if (res.status === 200) return res.json();
+    if (res.status === 400 || res.status === 404) return null;
+    throw new Error('flight times unavailable');
+  }).then(function (data) {
+    var fresh = data && data.ok === true && data.kind === 'flight-times' &&
+      data.departure && data.arrival ? data : null;
+    ftCache[cs] = fresh;
+    ftKey[cs] = key;
+    ftAt[cs] = Date.now();
+    if (ftOrder.indexOf(cs) < 0) ftOrder.push(cs);
+    if (ftOrder.length > 64) {
+      var old = ftOrder.shift();
+      delete ftCache[old]; delete ftKey[old]; delete ftAt[old];
+    }
+  }).catch(function () {
+    ftRetryAt[cs] = { key: key, at: Date.now() + 60000 };
+  }).then(function () {
+    if (ftPending[cs] === key) delete ftPending[cs];
+    if (selected && aircraft[selected]) renderDetail();
+  });
+}
+/* Returns the route block text, merging SkyLink times when usable. */
+function applyFlightTimes(cs, a, routeBlock) {
+  if (!ftCachedFor(cs, a)) return routeBlock;
+  var t = ftCache[cs];
+  if (!t) return routeBlock;
+  var r = routeCachedFor(cs, a) ? routeCache[cs] : null;
+  var prefer = t.prefer_leg === true && t.leg_check === 'position-verified';
+  var matches = !!r && ftSameAirport(r.origin, t.departure) && ftSameAirport(r.destination, t.arrival);
+  var routeHasEnds = !!r && !!(routeAirportLabel(r.origin) && routeAirportLabel(r.destination));
+  /* Times are only shown with SkyLink's own airports. If the displayed route is a
+     different leg and SkyLink's leg is not position-verified, omit the times. */
+  if (!prefer && routeHasEnds && !matches) return routeBlock;
+  var dep = routeAirportLabel(t.departure), arr = routeAirportLabel(t.arrival);
+  if (!dep || !arr) return routeBlock;
+  var lines = [];
+  if (prefer || !routeHasEnds) {
+    var airline = r && typeof r.airline === 'string' ?
+      r.airline.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+    if (airline) lines.push('Airline: ' + airline);
+    lines.push('Departure: ' + dep);
+    lines.push('Arrival: ' + arr);
+  } else {
+    lines = routeBlock ? routeBlock.split('\n').filter(function (l) { return l !== '(callsign route)'; }) : [];
+    if (!lines.length) return routeBlock;
+  }
+  var depTag = ftAirportTag(t.departure), arrTag = ftAirportTag(t.arrival);
+  var sd = ftClock(t.scheduled_departure), sa = ftClock(t.scheduled_arrival);
+  if (sd) lines.push('Scheduled departure: ' + sd + (depTag ? ' ' + depTag : ''));
+  var depDelay = ftDelay(t.departure_delay_min), actualDep = ftClock(t.actual_departure);
+  if (depDelay !== null && actualDep && Math.abs(depDelay) >= FT_MEANINGFUL_MIN) {
+    lines.push((depDelay > 0 ? 'Departure ' + depDelay + ' min late: ' : 'Departure ' + (-depDelay) + ' min early: ') + actualDep);
+  }
+  if (sa) lines.push('Scheduled arrival: ' + sa + (arrTag ? ' ' + arrTag : ''));
+  var arrDelay = ftDelay(t.arrival_delay_min), est = ftClock(t.estimated_arrival);
+  if (arrDelay !== null && est && Math.abs(arrDelay) >= FT_MEANINGFUL_MIN) {
+    lines.push((arrDelay > 0 ? 'Arrival delay: ' + arrDelay + ' min' : 'Arriving early: ' + (-arrDelay) + ' min'));
+    var estDate = ftDate(t.estimated_arrival_date);
+    lines.push('Updated arrival: ' + est + (estDate ? ' (' + estDate + ')' : '') + (arrTag ? ' ' + arrTag : ''));
+  }
+  if (!sd && !sa) return routeBlock;
+  lines.push('Times are local airport times');
+  return lines.join('\n');
+}
+
 function renderDetail() {
   var a = aircraft[selected];
   if (!a) return;
@@ -2660,6 +2775,11 @@ function renderDetail() {
   }
   /* Re-check the privacy guards at render time before showing the route. */
   if (routeBlock && (replay || routeLookupCallsign(a) !== routeCs || a.detailRestricted)) routeBlock = '';
+  if (routeCs && !replay) {
+    requestFlightTimes(routeCs, a);
+    routeBlock = applyFlightTimes(routeCs, a, routeBlock);
+    if (routeBlock && (replay || routeLookupCallsign(a) !== routeCs || a.detailRestricted)) routeBlock = '';
+  }
   renderRouteBlock(routeBlock);
   if (following) info.push('Following: path shows last ' + followTrail.length + ' positions');
   var source = $('detail-source'), footer = info.join('\n');

@@ -38,6 +38,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import observed_cloud as cloud
 import observed_precip as precip
+import flight_times
 import tile_sources
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2977,6 +2978,7 @@ API_ROUTES = {
     "/api/geocode": api_geocode,
     "/api/route": api_route,
     "/api/airport": api_airport,
+    "/api/flight-times": flight_times.api_flight_times,
 }
 
 # ---------------------------------------------------------------- tiles
