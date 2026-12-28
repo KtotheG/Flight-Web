@@ -197,6 +197,9 @@ function layout() {
   }
   DPR = Math.min(window.devicePixelRatio || 1, 3);
   canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  /* FC-78: keep the explicit CSS px size (pinch mapping and an auto-sized #app rely on it),
+     but cap it in app.css to the viewport (max-width/max-height 100vw/100vh) so a size left
+     over from the previous orientation cannot widen the iPhone page during rotation. */
   canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
   portrait = H > W;
   document.body.classList.toggle('portrait', portrait);
@@ -206,6 +209,53 @@ function layout() {
 }
 window.addEventListener('resize', layout);
 window.addEventListener('orientationchange', function () { setTimeout(layout, 150); });
+
+/* FC-78: iPhone Safari / home-screen PWA can keep a stale scroll offset or an automatic
+   page zoom (visualViewport.scale > 1) across portrait <-> landscape rotations, which
+   pushes the top bar off the top and clips Controls / RANGE on the right; repeated
+   rotations compound it. After every orientation or viewport change, and again after
+   iOS settles (rAF, 120 ms, 350 ms, 700 ms), clear scroll offsets, drop any stale inline
+   canvas size, and if the page is zoomed or offset right after a rotation, reset the
+   zoom by briefly applying maximum-scale=1 and then restoring the normal viewport meta
+   (page zoom stays available for accessibility the rest of the time). */
+(function orientationFramingRecovery() {
+  if (!document || typeof document.querySelector !== 'function' || typeof window.addEventListener !== 'function') return;
+  var timers = [], rotatedAt = -1e9, meta = document.querySelector('meta[name="viewport"]');
+  var baseContent = meta ? meta.getAttribute('content') : '';
+  var restoreTimer = null;
+  function now() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
+  function resetZoom() {
+    if (!meta || restoreTimer != null) return;
+    meta.setAttribute('content', baseContent + ', maximum-scale=1');
+    restoreTimer = setTimeout(function () { restoreTimer = null; meta.setAttribute('content', baseContent); }, 400);
+  }
+  function settle() {
+    try {
+      if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+      var de = document.documentElement, b = document.body;
+      if (de && (de.scrollTop || de.scrollLeft)) { de.scrollTop = 0; de.scrollLeft = 0; }
+      if (b && (b.scrollTop || b.scrollLeft)) { b.scrollTop = 0; b.scrollLeft = 0; }
+      var vv = window.visualViewport;
+      if (vv && now() - rotatedAt < 2500 && ((vv.scale && vv.scale > 1.01) || vv.offsetLeft > 0.5 || vv.offsetTop > 0.5)) resetZoom();
+      layout();
+    } catch (e) {}
+  }
+  function schedule(rotated) {
+    if (rotated) rotatedAt = now();
+    for (var i = 0; i < timers.length; i++) clearTimeout(timers[i]);
+    timers = [];
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(settle); else settle();
+    var delays = rotated ? [120, 350, 700] : [150, 400];
+    for (var j = 0; j < delays.length; j++) timers.push(setTimeout(settle, delays[j]));
+  }
+  window.addEventListener('orientationchange', function () { schedule(true); });
+  if (window.screen && screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', function () { schedule(true); });
+  window.addEventListener('resize', function () { schedule(false); });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () { schedule(false); });
+  }
+  window.addEventListener('pageshow', function () { schedule(false); });
+})();
 
 /* ---------------------------------------------------------------- networking */
 function api(path, opts) {
@@ -281,7 +331,10 @@ function tile(url) {
     return t.img;
   }
   if (t && (t.loading || (t.failed && now < t.retryAt))) return null;
-  if (tileInFlight >= TILE_LIMIT || (typeof hostEdgeHeld === 'function' && hostEdgeHeld(now))) return null;
+  var limit = TILE_LIMIT;
+  /* FC-78: on the hosted edge, keep satellite bursts small so the edge limiter is not tripped. */
+  if (typeof hostedEdge === 'function' && hostedEdge() && url.indexOf('/tiles/eox/') !== -1) limit = Math.min(TILE_LIMIT, 6);
+  if (tileInFlight >= limit || (typeof hostEdgeHeld === 'function' && hostEdgeHeld(now))) return null;
   t = t || (tiles[url] = { tries: 0, usedAt: now });
   var img = new Image();
   t.img = img; t.ok = false; t.failed = false; t.loading = true; t.startedAt = now;
