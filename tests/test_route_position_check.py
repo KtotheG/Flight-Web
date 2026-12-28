@@ -182,3 +182,77 @@ class RoutePositionCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+LAS = {"icao_code": "KLAS", "iata_code": "LAS", "municipality": "Las Vegas", "latitude": 36.0801, "longitude": -115.152}
+SFO = {"icao_code": "KSFO", "iata_code": "SFO", "municipality": "San Francisco", "latitude": 37.6190, "longitude": -122.375}
+PSP = {"icao_code": "KPSP", "iata_code": "PSP", "municipality": "Palm Springs", "latitude": 33.8297, "longitude": -116.507}
+NRT = {"icao_code": "RJTT", "iata_code": "HND", "municipality": "Tokyo", "latitude": 35.5523, "longitude": 139.7798}
+LAX2 = LAX
+
+
+class RouteDisagreementAndCorridor(unittest.TestCase):
+    call = RoutePositionCheck.call
+    assertNoCoords = RoutePositionCheck.assertNoCoords
+
+    def test_asa588_southbound_over_northern_california_is_portland_to_palm_springs(self):
+        # Keith, Dec 28 2026: ASA588 left Portland for Palm Springs, but the card said Las Vegas.
+        # adsbdb's stale KLAS->KSFO lies ~198 NM off its own leg; hexdb's KPDX->KPSP fits.
+        standing = {"_airports": [
+            {"icao": "KPDX", "iata": "PDX", "location": "Portland", "lat": 45.5887, "lon": -122.598},
+            {"icao": "KPDX", "iata": "PDX", "location": "Portland", "lat": 45.5887, "lon": -122.598}]}
+        _, data, _ = self.call(
+            {"callsign": ["ASA588"], "lat": ["40.764816"], "lon": ["-121.069702"], "track": ["175.52"]},
+            primary=adsbdb(LAS, SFO),
+            hexdb={"route": "KPDX-KPSP"},
+            standing=standing,
+            airports={"kpdx": PDX, "kpsp": PSP})
+        self.assertEqual(data["origin"]["icao_code"], "KPDX")
+        self.assertEqual(data["destination"]["icao_code"], "KPSP")
+        self.assertEqual(data["airline"], "Alaska Airlines")
+        self.assertEqual(data["route_check"], "position-verified")
+        self.assertNoCoords(data)
+
+    def test_stale_primary_alone_is_rejected_not_shown(self):
+        _, data, _ = self.call(
+            {"callsign": ["ASA588"], "lat": ["40.764816"], "lon": ["-121.069702"], "track": ["175.52"]},
+            primary=adsbdb(LAS, SFO))
+        self.assertIsNone(data["origin"])
+        self.assertIsNone(data["destination"])
+        self.assertEqual(data["airline"], "Alaska Airlines")
+        self.assertEqual(data["route_check"], "rejected")
+
+    def test_better_matching_later_source_wins_when_both_are_plausible(self):
+        # Both legs can pass a loose check; the one the aircraft is actually flying wins.
+        _, data, _ = self.call(
+            {"callsign": ["ASA588"], "lat": ["40.764816"], "lon": ["-121.069702"], "track": ["175.52"]},
+            primary=adsbdb(LAS, SFO),
+            hexdb={"route": "KPDX-KPSP"},
+            airports={"kpdx": PDX, "kpsp": PSP})
+        self.assertEqual(data["origin"]["icao_code"], "KPDX")
+        self.assertEqual(data["destination"]["icao_code"], "KPSP")
+        self.assertEqual(data["source"], "hexdb.io")
+        self.assertEqual(data["airline"], "Alaska Airlines")
+
+    def test_normal_eastbound_portland_to_new_york_still_shown(self):
+        _, data, _ = self.call(
+            {"callsign": ["ASA123"], "lat": ["46.5"], "lon": ["-110.0"], "track": ["080"]},
+            primary=adsbdb(PDX, JFK))
+        self.assertEqual(data["origin"]["icao_code"], "KPDX")
+        self.assertEqual(data["destination"]["icao_code"], "KJFK")
+
+    def test_departure_turn_near_origin_is_kept(self):
+        # Just departed Portland, heading north on the departure before turning east.
+        _, data, _ = self.call(
+            {"callsign": ["ASA123"], "lat": ["45.75"], "lon": ["-122.60"], "track": ["010"]},
+            primary=adsbdb(PDX, JFK))
+        self.assertEqual(data["destination"]["icao_code"], "KJFK")
+
+    def test_dateline_route_tokyo_to_los_angeles_is_kept(self):
+        # Mid-Pacific, eastbound, crossing the dateline.
+        _, data, _ = self.call(
+            {"callsign": ["JAL62"], "lat": ["47.7192"], "lon": ["-173.0632"], "track": ["088"]},
+            primary=adsbdb(NRT, LAX, "Japan Airlines"))
+        self.assertEqual(data["origin"]["icao_code"], "RJTT")
+        self.assertEqual(data["destination"]["icao_code"], "KLAX")
+        self.assertEqual(data["route_check"], "position-verified")

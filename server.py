@@ -2102,28 +2102,83 @@ def _route_coords_of(ap):
     return None
 
 
-def _route_endpoints_plausible(found, lat, lon, track):
-    """True only when the aircraft position (and heading, if known) fits origin -> destination.
+def _route_cross_along(origin, dest, lat, lon):
+    """Cross-track and along-track distance (NM) of the aircraft from origin -> destination.
 
-    Corridor: the detour origin->aircraft->destination must stay near the direct leg.
-    Heading: away from both airports, the track must not point away from the destination.
-    Unverifiable endpoints (no coordinates) are treated as not plausible.
+    Along-track is negative behind the origin and greater than the leg length past
+    the destination. Spherical, so routes across the dateline are handled.
+    """
+    d_od = _route_nm(origin[0], origin[1], dest[0], dest[1])
+    d13 = _route_nm(origin[0], origin[1], lat, lon) / _ROUTE_EARTH_NM
+    t13 = math.radians(_route_bearing(origin[0], origin[1], lat, lon))
+    t12 = math.radians(_route_bearing(origin[0], origin[1], dest[0], dest[1]))
+    xt = math.asin(max(-1.0, min(1.0, math.sin(d13) * math.sin(t13 - t12)))) * _ROUTE_EARTH_NM
+    c = math.cos(xt / _ROUTE_EARTH_NM)
+    if abs(c) < 1e-12:
+        at = 0.0
+    else:
+        at = math.acos(max(-1.0, min(1.0, math.cos(d13) / c))) * _ROUTE_EARTH_NM
+    if math.cos(t13 - t12) < 0:
+        at = -at
+    return xt, at, d_od
+
+
+def _route_fit(found, lat, lon, track):
+    """Score how well origin -> destination fits the live position and heading.
+
+    Lower is better. None means the route does not fit and must not be shown.
+    The aircraft must lie beside the leg (cross-track), between its ends
+    (along-track, with room for departure/arrival maneuvering), and, away from
+    both airports, not be heading away from the destination.
     """
     origin = _route_coords_of(found.get("origin"))
     dest = _route_coords_of(found.get("destination"))
     if not origin or not dest:
-        return False
-    d_od = _route_nm(origin[0], origin[1], dest[0], dest[1])
+        return None
+    xt, at, d_od = _route_cross_along(origin, dest, lat, lon)
+    if d_od < 5.0:
+        return None
     d_oa = _route_nm(origin[0], origin[1], lat, lon)
     d_ad = _route_nm(lat, lon, dest[0], dest[1])
+    # Keep the previous detour corridor as a coarse guard.
     if d_oa + d_ad > max(d_od * 1.45 + 120.0, 200.0):
-        return False
-    if track is not None and d_od >= 1.0 and d_oa > 25.0 and d_ad > 25.0:
+        return None
+    # Lateral allowance grows with leg length but is capped, so a short leg
+    # cannot accept an aircraft hundreds of miles off to the side, while
+    # airways and weather deviations on longer legs still fit.
+    xt_limit = min(170.0, max(95.0, 0.28 * d_od))
+    # Long-haul airways and oceanic tracks can sit farther off the great circle
+    # in absolute miles while still being a small fraction of the leg. A short
+    # leg that is far off to the side (large fraction) stays rejected.
+    if d_od >= 1200.0 and abs(xt) <= 260.0 and abs(xt) <= 0.16 * d_od:
+        xt_limit = max(xt_limit, abs(xt))
+    if abs(xt) > xt_limit:
+        return None
+    # Behind the origin or beyond the destination, unless still close to that airport
+    # (departure turn, arrival overshoot / procedure).
+    if d_oa > 40.0 and at < -60.0:
+        return None
+    if d_ad > 40.0 and at > d_od + 60.0:
+        return None
+    heading_pen = 0.0
+    if track is not None and d_oa > 25.0 and d_ad > 25.0:
         bearing = _route_bearing(lat, lon, dest[0], dest[1])
         diff = abs((track - bearing + 180.0) % 360.0 - 180.0)
         if diff > 105.0:
-            return False
-    return True
+            return None
+        heading_pen = diff
+    return abs(xt) + 0.35 * heading_pen
+
+
+def _route_endpoints_plausible(found, lat, lon, track):
+    """True only when the aircraft position (and heading, if known) fits origin -> destination.
+
+    Corridor: the detour origin->aircraft->destination must stay near the direct leg.
+    Cross-track / along-track: the aircraft must be beside the leg and between its ends.
+    Heading: away from both airports, the track must not point away from the destination.
+    Unverifiable endpoints (no coordinates) are treated as not plausible.
+    """
+    return _route_fit(found, lat, lon, track) is not None
 
 
 def _route_from_standing(callsign):
@@ -2199,13 +2254,22 @@ def _route_checked(raw, position):
             candidates.append(found)
         elif partial is None:
             partial = found
+    # Consider every source, then keep the candidate that best matches the live
+    # position and heading. Source order only breaks an exact tie.
+    best = None
+    best_score = None
     for found in candidates:
-        if _route_endpoints_plausible(found, lat, lon, track):
-            if not found.get("airline") and airline:
-                found["airline"] = airline
-            found["callsign"] = raw
-            found["route_check"] = "position-verified"
-            return 200, "application/json", json.dumps(_route_public_found(found), separators=(",", ":")).encode()
+        score = _route_fit(found, lat, lon, track)
+        if score is None:
+            continue
+        if best is None or score < best_score - 1e-6:
+            best, best_score = found, score
+    if best is not None:
+        if not best.get("airline") and airline:
+            best["airline"] = airline
+        best["callsign"] = raw
+        best["route_check"] = "position-verified"
+        return 200, "application/json", json.dumps(_route_public_found(best), separators=(",", ":")).encode()
     if candidates or partial or airline:
         src = candidates[0].get("source") if candidates else (partial or {}).get("source")
         body = {"airline": airline, "origin": None, "destination": None, "source": src,
