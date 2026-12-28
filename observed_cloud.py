@@ -13,6 +13,9 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 import xml.etree.ElementTree as ET
 
 
+
+RENDER_WAIT = 2.0  # seconds a tile request may wait for a render slot
+
 def _safe_xml_root(xml):
     """v33 static audit (B314/S314): parse NOAA S3 listing XML only after rejecting
     any DOCTYPE or ENTITY declaration, so external-entity and entity-expansion
@@ -713,7 +716,9 @@ class CloudService:
             if key in self.tiles:
                 self.tiles.move_to_end(key)
                 return self.tiles[key]
-        if not self.render_slots.acquire(blocking=False):
+        # FC-77: a cold open asks for ~72 cloud tiles at once; wait briefly for a render
+        # slot instead of answering 429 (each 429 costs a retry and edge request budget).
+        if not self.render_slots.acquire(timeout=RENDER_WAIT):
             raise BlockingIOError("cloud tile renderer busy")
         try:
             value = render_tile(frame,z,x,y)

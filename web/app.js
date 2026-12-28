@@ -212,6 +212,7 @@ function api(path, opts) {
   var o = opts || {};
   o.cache = 'no-store';
   return fetch(API + path, o).then(function (r) {
+    if (r.status === 429) noteHostRateLimit(r);
     if (!r.ok && r.status !== 204) {
       var error = new Error('HTTP ' + r.status);
       error.status = r.status;
@@ -242,6 +243,28 @@ function apiOperation(path, consume) {
 }
 function apiJson(path) { return apiOperation(path, function (r) { return r.status === 204 ? null : r.json(); }); }
 
+/* FC-77: the published apps.grok.bot host sits behind an edge request limiter that
+   answers bursts with an HTML 429 + Retry-After. A cold 152 NM landscape open with WX on
+   sent ~270-310 requests in ~15 s (72 satellite + parents, ~72 cloud and ~72 precip
+   tiles, plus retries), and the edge began rejecting after ~50-110 requests: satellite
+   tiles failed ("Satellite coverage incomplete (unavailable)"), retries kept the limit
+   tripped, and /api/adsb could be rejected too ("Live feed retrying... Updated --").
+   Only the hosted edge answers 429 with HTML; the relay's own 429 is JSON, so relay
+   quota semantics are unchanged. While the edge hold lasts, new tile/weather requests
+   wait and failed tiles retry when it ends instead of re-tripping the limiter. */
+var hostEdgeHoldUntil = 0;
+function hostedEdge() {
+  try { return /(^|\.)apps\.grok\.bot$/.test(location.hostname); } catch (e) { return false; }
+}
+function noteHostRateLimit(r) {
+  if (!hostedEdge()) return;
+  var type = (r.headers && r.headers.get && r.headers.get('Content-Type')) || '';
+  if (!/text\/html/i.test(type)) return;
+  var raw = String((r.headers.get && r.headers.get('Retry-After')) || '').trim();
+  var wait = /^\d{1,4}$/.test(raw) ? Number(raw) * 1000 : 8000;
+  hostEdgeHoldUntil = Math.max(hostEdgeHoldUntil, Date.now() + clamp(wait, 1000, 30000) + 500);
+}
+function hostEdgeHeld(now) { return now < hostEdgeHoldUntil; }
 var tileInFlight = 0, tileDecodedBytes = 0;
 var TILE_LIMIT = 24, TILE_TIMEOUT_MS = 8000, TILE_DECODED_LIMIT = 64 * 1024 * 1024;
 function tile(url) {
@@ -258,10 +281,10 @@ function tile(url) {
     return t.img;
   }
   if (t && (t.loading || (t.failed && now < t.retryAt))) return null;
-  if (tileInFlight >= TILE_LIMIT) return null;
+  if (tileInFlight >= TILE_LIMIT || (typeof hostEdgeHeld === 'function' && hostEdgeHeld(now))) return null;
   t = t || (tiles[url] = { tries: 0, usedAt: now });
   var img = new Image();
-  t.img = img; t.ok = false; t.failed = false; t.loading = true;
+  t.img = img; t.ok = false; t.failed = false; t.loading = true; t.startedAt = now;
   t.radarFallback = false; t.objectUrl = null;
   tileInFlight++;
   img.crossOrigin = 'anonymous';
@@ -291,13 +314,45 @@ function tile(url) {
     /* Keep retrying failed visible tiles. Stopping after 5 tries left an edge
        column on a stretched parent ("Satellite: lower detail") after a transient failure. */
     t.retryAt = Date.now() + (t.tries >= 5 ? 15000 : wait);
+    if (typeof hostEdgeHoldUntil === 'number' && t.retryAt < hostEdgeHoldUntil) t.retryAt = hostEdgeHoldUntil;
   }
   var deadline = setTimeout(function () { finish(false, true); }, TILE_TIMEOUT_MS);
   img.onload = function () { finish(true, false); };
   img.onerror = function () { finish(false, false); };
   if (radarTileUrl(url) && radarHeaderFetchSupported()) loadRadarTileViaFetch(url, t, img, finish);
+  else if (typeof hostedEdge === 'function' && hostedEdge() && photoTileFetchSupported()) loadPhotoTileViaFetch(url, t, img, finish);
   else img.src = url;
   return null;
+}
+/* FC-77: on the hosted edge, satellite tiles load through fetch so an edge HTML 429 and
+   its Retry-After are visible (an <img> error hides the status). The decoded bitmap is
+   shown from a blob: URL that is revoked once it decodes, fails, times out, or is superseded. */
+function photoTileFetchSupported() {
+  return typeof fetch === 'function' && typeof Blob === 'function' && typeof URL === 'function' &&
+    typeof URL.createObjectURL === 'function' && typeof URL.revokeObjectURL === 'function';
+}
+function loadPhotoTileViaFetch(url, t, img, finish) {
+  var controller = typeof AbortController === 'function' ? new AbortController() : null;
+  t.abort = controller;
+  function current() { return t.loading && t.img === img; }
+  var opts = { credentials: 'same-origin' };
+  if (controller) opts.signal = controller.signal;
+  var pending;
+  try { pending = fetch(url, opts); } catch (e) { pending = Promise.reject(e); }
+  Promise.resolve(pending).then(function (r) {
+    if (!current()) return null;
+    if (r && r.status === 429) noteHostRateLimit(r);
+    if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status));
+    return r.blob().then(function (blob) {
+      if (!current()) return;
+      if (!blob || !blob.size) throw new Error('Empty photo tile');
+      var objectUrl = URL.createObjectURL(blob);
+      t.objectUrl = objectUrl;
+      img.src = objectUrl;
+    });
+  }).catch(function () {
+    if (current()) finish(false, false);
+  });
 }
 /* v31 final audit (Codex r4995446864): radar provenance must not depend on the
    browser's bounded resource-timing buffer (250 entries by default), which fills
@@ -392,6 +447,21 @@ function refreshRadarFallbackTile(url, t) {
       img.src = objectUrl;
     });
   }).catch(function () { done(false); });
+}
+function releaseAbandonedTiles() {
+  var now = Date.now();
+  Object.keys(tiles).forEach(function (url) {
+    var t = tiles[url];
+    if (!t.loading || t.refreshing || !t.startedAt || now - t.startedAt < TILE_TIMEOUT_MS) return;
+    var img = t.img;
+    t.loading = false;
+    tileInFlight = Math.max(0, tileInFlight - 1);
+    if (img) { img.onload = img.onerror = null; if (img.removeAttribute) img.removeAttribute('src'); }
+    if (t.abort) { try { t.abort.abort(); } catch (e) { /* ignore */ } }
+    t.abort = null;
+    releaseTileObjectUrl(t);
+    t.img = null; t.failed = true; t.retryAt = 0;
+  });
 }
 function resetTileRetries() {
   Object.keys(tiles).forEach(function (url) {
@@ -1010,6 +1080,8 @@ function poll(ticket) {
   if (ticket !== pollGeneration || document.visibilityState === 'hidden') return;
   if (mapGestureInProgress()) { schedule(400); return; }
   var now = Date.now();
+  /* FC-77: while the hosted edge is rejecting bursts, do not add ADS-B requests to it. */
+  if (hostEdgeHeld(now)) { schedule(hostEdgeHoldUntil - now); return; }
   /* v35: a Retry-After hold delivered alongside a successful fallback scan must not
      block the FREE MAP rescan after the user pans/zooms away from the last search;
       the relay itself fails over between providers. Failure backoff still applies.
@@ -1373,6 +1445,19 @@ function fetchRain() {
 
 var rainLatestTime = 0;
 
+/* FC-77: on the hosted edge, weather tiles yield to the satellite base map and ADS-B on a
+   cold open, so the burst stays under the edge request limit. They start once every
+   visible satellite tile is exact (or stopped loading), and in any case 6 s after boot. */
+var observedTilesOpenAt = Date.now() + 6000;
+function observedTilesAllowed() {
+  if (!hostedEdge()) return true;
+  var now = Date.now();
+  if (hostEdgeHeld(now)) return false;
+  if (now >= observedTilesOpenAt) return true;
+  var pv = photoViewport;
+  if (!pv) return !(S.photo || (S.layers & 32));
+  return !(pv.missing > 0 || pv.loading || pv.lowerLoading);
+}
 /* observed precipitation start */
 var PRECIP_LAYER = 4, CLOUD_LAYER = 2, FORECAST_LAYERS = 9;
 /* Each observed layer keeps well above the ~120 tiles a Retina view can show. */
@@ -1427,7 +1512,8 @@ function createObservedLayer(config) {
     var tile = records.get(path), now = Date.now();
     if (tile) { records.delete(path); records.set(path, tile); }
     if (tile && (tile.value || tile.loading || now < tile.retryAt)) return tile;
-    if (inFlight >= 6 || !weatherCanFetch()) return tile;
+    if (inFlight >= (typeof hostedEdge === 'function' && hostedEdge() ? 2 : 6) || !weatherCanFetch() ||
+        (typeof observedTilesAllowed === 'function' && !observedTilesAllowed())) return tile;
     while (records.size >= OBSERVED_TILE_CACHE) {
       var evict = Array.from(records.entries()).find(function (pair) { return !pair[1].loading; });
       if (!evict) return tile;
@@ -1439,6 +1525,7 @@ function createObservedLayer(config) {
       var wait = error && error.status === 429 && /^[0-9]{1,3}$/.test(error.retryAfter || '') ?
         clamp(Number(error.retryAfter), 1, 30) * 1000 : 12000;
       tile.retryAt = Date.now() + wait;
+      if (typeof hostEdgeHoldUntil === 'number' && tile.retryAt < hostEdgeHoldUntil) tile.retryAt = hostEdgeHoldUntil;
     }).finally(function () { tile.loading = false; inFlight--; });
     return tile;
   }
@@ -3440,6 +3527,7 @@ $('setup-gps').addEventListener('click', function () { useGps('setup'); });
 $('settings-station-form').addEventListener('submit', function (e) { e.preventDefault(); lookupStation($('settings-station').value, true); closeSettings(); });
 function wakeLive() {
   if (document.visibilityState === 'hidden') return;
+  releaseAbandonedTiles();
   resetTileRetries();
   if (gestureRefreshOnResume || (pollTimer == null &&
       !(viewportAircraftRequest && viewportAircraftRequest.ticket === pollGeneration)))
@@ -3447,6 +3535,9 @@ function wakeLive() {
   refreshVisibleWeather();
 }
 window.addEventListener('online', wakeLive);
+/* iOS restores a suspended tab/PWA from the back-forward cache with pageshow, sometimes
+   without a visibilitychange; recover there too. */
+window.addEventListener('pageshow', function (e) { if (e && e.persisted) wakeLive(); });
 document.addEventListener('visibilitychange', function () {
   if (document.visibilityState === 'visible') {
     wakeLive();

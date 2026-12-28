@@ -234,7 +234,8 @@ class PrecipCache:
             if hit is not None:
                 self._tiles.move_to_end(key)
                 return hit
-        if not self._slots.acquire(blocking=False):
+        # FC-77: wait briefly for a render slot instead of an immediate 429.
+        if not self._slots.acquire(timeout=2.0):
             return None
         try:
             generated = render_tile(frame, z, x, y)
