@@ -117,6 +117,7 @@ async function test(name,fn){
       assert.ok(Math.abs(lb.y-la.y)>=16 || Math.abs(lb.x-la.x)>=(wa+wb)/2,'longer label moved off the coincident spot');
     }
     assert.equal(tap(edge,l.y),'','suppressed label is not interactive');
+    draw();
     const p=api.project(32,-111);
     assert.equal(tap(p.x,p.y),'def456','last-painted marker wins an exact tie');
     api.startFollow('abc123'); draw();

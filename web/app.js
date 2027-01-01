@@ -1062,8 +1062,10 @@ function shapePath(c, sym, s) {
     c.moveTo(0, -0.48 * s); c.lineTo(0.42 * s, 0.36 * s); c.lineTo(-0.42 * s, 0.36 * s); c.closePath();
   }
 }
-function drawSymbol(c, sym, x, y, span, track, color, selectedRing, heavy) {
+function drawSymbol(c, sym, x, y, span, track, color, selectedRing, heavy, wideT) {
   var unknown = track === null || track === undefined || isNaN(track);
+  var wt = wideT > 0 ? clamp(wideT, 0, 1) : 0;
+  var outlineColor = heavy ? '#1a0018' : (wt > 0 ? 'rgba(15,23,42,' + (1 - 0.48 * wt).toFixed(2) + ')' : '#000');
   if (selectedRing) {
     c.beginPath(); c.arc(x, y, span / 2 + 4, 0, 2 * Math.PI);
     c.strokeStyle = color; c.lineWidth = 2; c.stroke();
@@ -1072,18 +1074,21 @@ function drawSymbol(c, sym, x, y, span, track, color, selectedRing, heavy) {
   c.translate(x, y);
   c.rotate(unknown ? 0 : track * D2R);
   if (sym <= 3) {
-    var s = sym === 1 ? Math.max(10, span * 0.7) : sym === 3 ? span * 1.3 : span;
-    planePath(c, s * (heavy ? 1.28 : 1.12)); c.fillStyle = heavy ? '#1a0018' : '#000'; c.fill();
+    var s = sym === 1 ? Math.max(7, span * 0.7) : sym === 3 ? span * 1.3 : span;
+    var halo = heavy ? 1.28 : (1.12 - 0.07 * wt);
+    planePath(c, s * halo); c.fillStyle = outlineColor; c.fill();
     if (heavy) { c.lineWidth = 3; c.strokeStyle = '#0b1020'; c.stroke(); }
     planePath(c, s); c.fillStyle = color; c.fill();
   } else {
     c.lineJoin = 'round'; c.lineCap = 'round';
     if (sym === 5) {
-      shapePath(c, sym, span * (heavy ? 1.32 : 1.18)); c.strokeStyle = heavy ? '#0b1020' : '#000'; c.lineWidth = heavy ? 7 : 5; c.stroke();
-      shapePath(c, sym, span); c.strokeStyle = color; c.lineWidth = heavy ? 3.5 : 2.5; c.stroke();
+      var halo5 = heavy ? 1.32 : (1.18 - 0.10 * wt);
+      shapePath(c, sym, span * halo5); c.strokeStyle = heavy ? '#0b1020' : outlineColor; c.lineWidth = heavy ? 7 : (5 - 2.2 * wt); c.stroke();
+      shapePath(c, sym, span); c.strokeStyle = color; c.lineWidth = heavy ? 3.5 : (2.5 - 0.6 * wt); c.stroke();
     } else {
-      shapePath(c, sym, span * (heavy ? 1.32 : 1.18)); c.fillStyle = heavy ? '#1a0018' : '#000'; c.fill();
-      if (sym === 7 || heavy) { c.strokeStyle = heavy ? '#0b1020' : '#000'; c.lineWidth = heavy ? 4 : 4; c.stroke(); }
+      var haloS = heavy ? 1.32 : (1.18 - 0.10 * wt);
+      shapePath(c, sym, span * haloS); c.fillStyle = outlineColor; c.fill();
+      if (sym === 7 || heavy) { c.strokeStyle = heavy ? '#0b1020' : outlineColor; c.lineWidth = heavy ? 4 : (4 - 1.6 * wt); c.stroke(); }
       shapePath(c, sym, span); c.fillStyle = color; c.fill();
       if (sym === 7) { c.strokeStyle = color; c.lineWidth = 2; c.stroke(); }
     }
@@ -1144,13 +1149,30 @@ function aircraftSource(response) {
   var raw = response.headers && response.headers.get('X-Flight-Aircraft-Source');
   return raw === 'adsb.lol' || raw === 'airplanes.live' || raw === 'adsb.fi' ? raw : 'Aircraft feed';
 }
+var AIRCRAFT_MAX_AGE_MS = 60000;
+var AIRCRAFT_MISS_GRACE_MS = 12000;
+var AIRCRAFT_MISS_SCANS = 2;
+function aircraftScansHeldOrFailing(now) {
+  return (!feedOk && feedFails > 0) ||
+    hostEdgeHeld(now) ||
+    now < adsbHardHoldUntil ||
+    now < adsbRetryUntil ||
+    now < aircraftRetryAt;
+}
 function liveAircraftStale(a, now) {
   return positionStale(a, now) || (!feedOk && feedFails > 0);
 }
 function expireLiveAircraft(now) {
   var changed = false;
+  var held = aircraftScansHeldOrFailing(now);
   for (var h in aircraft) {
-    if (h !== followHex && now - aircraft[h].seenAt > 60000) { delete aircraft[h]; changed = true; }
+    if (h === followHex) continue;
+    var a = aircraft[h];
+    if (now - a.seenAt > AIRCRAFT_MAX_AGE_MS) {
+      delete aircraft[h]; changed = true;
+    } else if (!held && a.missing && a.missedSince && now - a.missedSince >= AIRCRAFT_MISS_GRACE_MS) {
+      delete aircraft[h]; changed = true;
+    }
   }
   markFollowedIdentityStale(now);
   if (changed) {
@@ -1264,6 +1286,8 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
     a.seenAt = posAt;
     a.positionSource = prov === 'adsb.lol' || prov === 'airplanes.live' || prov === 'adsb.fi' ? prov : '';
     a.missing = false;
+    a.missedScans = 0;
+    a.missedSince = 0;
     a.lastSeen = now;
     if (changed || !a.trail.length) {
       var last = a.trail[a.trail.length - 1];
@@ -1280,11 +1304,33 @@ function ingest(list, prov, now, sourceLagMs, coverage, obsolete) {
       }
     }
   }
+  var hasCoverage = !!(coverage && Number.isFinite(coverage.lat) && Number.isFinite(coverage.lon) &&
+    Number.isFinite(coverage.radius) && coverage.radius > 0);
+  var dropped = false;
   for (var h in aircraft) {
     if (seen[h]) continue;
-    aircraft[h].missing = true;
+    var cur = aircraft[h];
+    cur.missing = true;
+    if (h === followHex) continue;
+    if (hasCoverage) {
+      var inside = Number.isFinite(cur.lat) && Number.isFinite(cur.lon) &&
+        haversineNm(cur.lat, cur.lon, coverage.lat, coverage.lon) <= coverage.radius;
+      if (!inside) {
+        delete aircraft[h];
+        dropped = true;
+        continue;
+      }
+      cur.missedScans = (cur.missedScans || 0) + 1;
+      if (!cur.missedSince) cur.missedSince = now;
+      if (cur.missedScans >= AIRCRAFT_MISS_SCANS || now - cur.missedSince >= AIRCRAFT_MISS_GRACE_MS) {
+        delete aircraft[h];
+        dropped = true;
+        continue;
+      }
+    }
   }
   expireLiveAircraft(now);
+  if (dropped && selected && !aircraft[selected]) selectAircraft('');
   order = Object.keys(aircraft);
   lastUpdate = now;
   if (coverage) {
@@ -2233,45 +2279,76 @@ function hudObstacleRects() {
 /* v34 PR #11 HOLD: one frame-eligibility rule shared by rendering and the
    "N aircraft shown" status count, so an edge-clipped symbol that is not drawn
    (e.g. centre (8,195), left edge -3 at 844x390) is never counted as shown. */
-function aircraftSpan() { return clamp(Math.min(W, H) / 26, 20, 30); }
+function aircraftBaseSpan() { return clamp(Math.min(W, H) / 26, 20, 30); }
+function aircraftRangeScale(rangeNm) {
+  var r = rangeNm === undefined ? S.range / 10 : rangeNm;
+  var t = clamp((r - 40) / 210, 0, 1);
+  return 1 - 0.42 * t;
+}
+function aircraftWideOutlineT(rangeNm) {
+  var r = rangeNm === undefined ? S.range / 10 : rangeNm;
+  return clamp((r - 40) / 210, 0, 1);
+}
+function aircraftExemptFromScale(a) {
+  return !!(a && (a.hex === followHex || a.hex === selected || a.emergency));
+}
+function aircraftSpan(a) {
+  var base = aircraftBaseSpan();
+  if (a && a.hex === followHex) return base * 1.15;
+  if (aircraftExemptFromScale(a)) return base;
+  return base * aircraftRangeScale();
+}
 function aircraftInMapFrame(a, frame, span) {
   if (!a || !altPasses(a)) return false;
   var p = project(a.dLat, a.dLon);
   if (!onAircraftCanvas(p, 40)) return false;
-  var half = (a.hex === followHex ? span * 1.15 : span) * 0.55;
+  var drawSpan = a ? aircraftSpan(a) : span;
+  var half = drawSpan * 0.55;
   return rectInsideFrame({ x: p.x - half, y: p.y - half, w: half * 2, h: half * 2 }, frame);
 }
 function drawAircraft() {
   hitBoxes = []; labelHitBoxes = []; placedLabelRects = [];
   var frame = mapFrameBounds();
   var span = aircraftSpan();
+  var wideT = aircraftWideOutlineT();
+  var now = Date.now();
   ctx.font = '600 12px -apple-system, Helvetica, Arial, sans-serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  var items = [], symbolRects = [];
+  var items = [], symbolRects = [], priority = [];
   for (var i = 0; i < order.length; i++) {
     var a = aircraft[order[i]];
     if (!aircraftInMapFrame(a, frame, span)) continue;
     var p = project(a.dLat, a.dLon);
     var followed = a.hex === followHex;
-    var drawSpan = followed ? span * 1.15 : span;
+    var exempt = aircraftExemptFromScale(a);
+    var drawSpan = aircraftSpan(a);
     var half = drawSpan * 0.55;
-    var stale = liveAircraftStale(a, Date.now());
+    var stale = liveAircraftStale(a, now);
     var col = followed ? '#ff2ed1' : stale ? '#94a3b8' : (a.emergency ? '#ff3b30' : ringColor());
     if (!followed) {
-      drawSymbol(ctx, symbolFor(a.category), p.x, p.y, drawSpan, a.track, col, a.hex === selected);
-      hitBoxes.push({ hex: a.hex, x: p.x, y: p.y, r: Math.max(22, drawSpan) });
+      if (exempt) {
+        priority.push({ a: a, p: p, span: drawSpan, col: col });
+      } else {
+        drawSymbol(ctx, symbolFor(a.category), p.x, p.y, drawSpan, a.track, col, false, false, wideT);
+        hitBoxes.push({ hex: a.hex, x: p.x, y: p.y, r: Math.max(22, drawSpan) });
+      }
     }
     symbolRects.push({ x: p.x - half, y: p.y - half, w: half * 2, h: half * 2, hex: a.hex });
     var cap = (a.detailRestricted ? 'Identity withheld' : a.callsign || a.hex.toUpperCase()) + (a.track === null ? ' ?' : '') + (stale ? ' \u00b7 STALE' : '');
     items.push({ a: a, p: p, cap: cap, tw: ctx.measureText(cap).width + 8, ly: p.y + drawSpan / 2 + 11, rank: labelRank(a, p.x, p.y), span: drawSpan, followed: followed });
   }
+  for (var pr = 0; pr < priority.length; pr++) {
+    var pa = priority[pr];
+    drawSymbol(ctx, symbolFor(pa.a.category), pa.p.x, pa.p.y, pa.span, pa.a.track, pa.col, pa.a.hex === selected, false, 0);
+    hitBoxes.push({ hex: pa.a.hex, x: pa.p.x, y: pa.p.y, r: Math.max(22, pa.span) });
+  }
   for (var f = 0; f < items.length; f++) {
     if (!items[f].followed) continue;
     var fp = items[f];
-    var pulse = positionStale(fp.a, Date.now()) ? 0.25 : 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(Date.now() / 260));
+    var pulse = positionStale(fp.a, now) ? 0.25 : 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(now / 260));
     ctx.beginPath(); ctx.arc(fp.p.x, fp.p.y, fp.span * 0.95, 0, 2 * Math.PI);
     ctx.strokeStyle = 'rgba(255,46,209,' + pulse.toFixed(3) + ')'; ctx.lineWidth = 3; ctx.stroke();
-    drawSymbol(ctx, symbolFor(fp.a.category), fp.p.x, fp.p.y, fp.span, fp.a.track, '#ff2ed1', true, true);
+    drawSymbol(ctx, symbolFor(fp.a.category), fp.p.x, fp.p.y, fp.span, fp.a.track, '#ff2ed1', true, true, 0);
     hitBoxes.push({ hex: fp.a.hex, x: fp.p.x, y: fp.p.y, r: Math.max(22, fp.span) });
   }
   items.sort(function (u, v) { return v.rank - u.rank; });
