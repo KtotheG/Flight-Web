@@ -1,0 +1,46 @@
+'use strict';
+/* Driven by tests/test_v29_relay_regression.py with the actual relay output. */
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const [,,appPath,bodyHex,source]=process.argv;
+const relay=JSON.parse(Buffer.from(bodyHex,'hex').toString());
+let now=1797465601000, sequence=0; const requests=[], timeouts=new Map(), nodes=new Map();
+class Clock extends Date { static now(){return now;} }
+function elem(id){ if(!nodes.has(id)){const classes=new Set(['hidden']);nodes.set(id,{textContent:'',innerHTML:'',value:'',offsetHeight:10,
+ classList:{toggle(k,b){b?classes.add(k):classes.delete(k);},contains:k=>classes.has(k),add:k=>classes.add(k),remove:k=>classes.delete(k)},
+ style:{setProperty(){}},addEventListener(){},querySelectorAll:()=>[],getContext:()=>({}),getAttribute:()=>'0',setAttribute(){},appendChild(){},removeChild(){},focus(){},blur(){},setPointerCapture(){}});} return nodes.get(id);}
+const doc={getElementById:elem,querySelectorAll:()=>[],body:elem('body'),createElement:()=>elem('created'),visibilityState:'visible',addEventListener(){}};
+const win={document:doc,addEventListener(){},FLIGHT_WEB_CONFIG:{},location:{origin:'https://flight.example'},innerWidth:844,innerHeight:390};
+const sandbox={window:win,document:doc,navigator:{onLine:true},Date:Clock,console,Math,URL,URLSearchParams,Set,Map,
+ Image:class{set src(v){if(v){this.naturalWidth=128;this.naturalHeight=128;if(this.onload)this.onload();}}},
+ localStorage:{getItem:()=>JSON.stringify({home:{lat:32,lon:-111},range:250}),setItem(){}},
+ setTimeout(fn,ms){const id=++sequence;timeouts.set(id,{fn,ms});return id;},clearTimeout(id){timeouts.delete(id);},setInterval(){return ++sequence;},
+ fetch(url){return new Promise((resolve,reject)=>requests.push({url,resolve,reject}));}};
+const src=fs.readFileSync(appPath,'utf8'), split=src.indexOf('/* ---------------------------------------------------------------- boot */');
+const expose='window.oracle={poll:poll,enterReplay:enterReplay,leaveReplay:leaveReplay,mark:function(h){replay.pick={hex:h};replay.pickTrail=[{hex:h}];},'+
+ 'picked:function(){return replay&&replay.pick;},trail:function(h){return replayHistory.trail(h,Date.now(),Date.now());},hist:function(t){return replayHistory.at(t,Date.now());},'+
+ 'layout:function(){view.lat=32;view.lon=-111;layout();}};';
+vm.runInNewContext(src.slice(0,split)+expose+'})();',sandbox);
+const api=win.oracle; api.layout();
+const flush=()=>new Promise(setImmediate);
+const latest=()=>requests.filter(r=>r.url.startsWith('/api/adsb?')).at(-1);
+const send=(payload,src=source)=>latest().resolve({ok:true,status:200,redirected:false,url:'https://flight.example'+latest().url,
+ headers:{get:k=>k==='X-Flight-Aircraft-Source'?src:null},json:async()=>payload});
+const row={hex:'aaa001',flight:'N123AB',dbFlags:0,lat:32,lon:-111,seen_pos:0};
+const has=(t)=>!!api.hist(t)?.points.some(p=>p.hex==='aaa001');
+(async()=>{
+ api.poll();send({now,ac:[row]},'adsb.lol');await flush();
+ now+=2500;api.poll();send({now,ac:[row]},'adsb.lol');await flush();
+ const historical=now; api.enterReplay(); api.mark('aaa001');
+ assert.ok(has(historical),'ordinary track recorded in Replay');
+ assert.ok(api.trail('aaa001').length>0,'trail exists before restriction');
+ now+=2500;api.poll();send(relay);await flush();
+ assert.ok(!has(historical),'relayed restriction removes old Replay frames');
+ assert.ok(!api.picked(),'relayed restriction clears the Replay pick');
+ assert.equal(api.trail('aaa001').length,0,'relayed restriction clears the trail');
+ api.leaveReplay();
+ now+=2500;api.poll();send({now,ac:[row]},'adsb.lol');await flush();
+ api.enterReplay();
+ assert.ok(!has(now),'restricted identity stays absent on the next ordinary row');
+ assert.equal(api.trail('aaa001').length,0);
+ console.log('PASS relay privacy fallback revokes Replay frames, pick and trail');
+})().catch(e=>{console.error(e);process.exitCode=1;});
