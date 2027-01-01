@@ -576,6 +576,7 @@ function tileOverzoom(z) { return Math.pow(2, idealTileZoom() - z); }
 /* Draw a slippy tile layer covering the screen. urlFn(z, x, y). */
 function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
   var sc = scale();
+  var hosted = typeof hostedEdge === 'function' && hostedEdge();
   var z;
   if (kind === 'sec') {
     var secDpr = Math.min(DPR, 2);
@@ -587,7 +588,7 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
         var sharpSecCx = mercX(view.lon) * sharpSecN, sharpSecCy = mercY(view.lat) * sharpSecN;
         var sharpSecCols = Math.floor(sharpSecCx + W / (2 * sharpSecSize)) - Math.floor(sharpSecCx - W / (2 * sharpSecSize)) + 1;
         var sharpSecRows = Math.floor(sharpSecCy + H / (2 * sharpSecSize)) - Math.floor(sharpSecCy - H / (2 * sharpSecSize)) + 1;
-        if (sharpSecCols * sharpSecRows <= 112) z = sharpSecZ;
+        if (sharpSecCols * sharpSecRows <= (hosted ? 32 : 112)) z = sharpSecZ;
       }
     }
   } else {
@@ -597,17 +598,26 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
   var cx = mercX(view.lon) * n, cy = mercY(view.lat) * n;
   var x0 = Math.floor(cx - (W / 2) / size), x1 = Math.floor(cx + (W / 2) / size);
   var y0 = Math.max(0, Math.floor(cy - (H / 2) / size)), y1 = Math.min(n - 1, Math.floor(cy + (H / 2) / size));
-  if (kind === 'sec' && typeof hostedEdge === 'function' && hostedEdge() && S.range >= 1000 && z > minZ &&
-      (x1 - x0 + 1) * (y1 - y0 + 1) > 32) {
-    z -= 1;
-    n = Math.pow(2, z); size = sc / n;
-    cx = mercX(view.lon) * n; cy = mercY(view.lat) * n;
-    x0 = Math.floor(cx - (W / 2) / size); x1 = Math.floor(cx + (W / 2) / size);
-    y0 = Math.max(0, Math.floor(cy - (H / 2) / size)); y1 = Math.min(n - 1, Math.floor(cy + (H / 2) / size));
+  /* FC-84: keep hosted-edge Sectional bursts under the apps.grok.bot rate limiter at every
+     range (<= 48 tiles below 100 NM, <= 32 at 100+ NM) so 6 NM stays at full z12 while
+     mid-range views (10-56 NM) never fire 90-160 tile bursts that trip HTTP 429. */
+  if (kind === 'sec' && hosted) {
+    var secBudget = S.range >= 1000 ? 32 : 48;
+    while (z > minZ && (x1 - x0 + 1) * (y1 - y0 + 1) > secBudget) {
+      z -= 1;
+      n = Math.pow(2, z); size = sc / n;
+      cx = mercX(view.lon) * n; cy = mercY(view.lat) * n;
+      x0 = Math.floor(cx - (W / 2) / size); x1 = Math.floor(cx + (W / 2) / size);
+      y0 = Math.max(0, Math.floor(cy - (H / 2) / size)); y1 = Math.min(n - 1, Math.floor(cy + (H / 2) / size));
+    }
   }
   ctx.save();
   ctx.globalAlpha = alpha;
   if (filter) ctx.filter = filter;
+  if (kind === 'sec') {
+    ctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+  }
   /* v31 polish: translucent raster layers (radar, night lights, sectional)
      snap tile edges to device pixels and no longer overdraw by 0.6 px, so
      neighbouring tiles meet without darker/lighter seam lines. */
@@ -618,7 +628,77 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
       cells.push({ tx: tx, ty: ty, d: Math.pow(tx + 0.5 - cx, 2) + Math.pow(ty + 0.5 - cy, 2) });
     }
   }
-  if (kind === 'sec') cells.sort(function (a, b) { return a.d - b.d; });
+  if (kind === 'sec') {
+    cells.sort(function (a, b) { return a.d - b.d; });
+    var preview = !!(pinch && pinch.changed);
+    var prepared = [], allExactReady = true, missing = 0, total = cells.length;
+    for (var ci = 0; ci < cells.length; ci++) {
+      var tx = cells[ci].tx, ty = cells[ci].ty;
+      var wx = ((tx % n) + n) % n;
+      var u = urlFn(z, wx, ty);
+      var img;
+      if (preview) {
+        var ct = tiles[u];
+        img = ct && ct.ok ? (ct.usedAt = Date.now(), ct.img) : null;
+      } else {
+        img = tile(u);
+      }
+      if (!img) { allExactReady = false; missing++; }
+      var sx0 = W / 2 + (tx - cx) * size, sy0 = H / 2 + (ty - cy) * size;
+      var sx = snap(sx0), sy = snap(sy0), sw = snap(sx0 + size) - sx, sh = snap(sy0 + size) - sy;
+      prepared.push({ wx: wx, ty: ty, sx: sx, sy: sy, sw: sw, sh: sh, img: img });
+    }
+    var uniformFallbackZ = null;
+    if (!allExactReady && prepared.length > 0) {
+      for (var candZ = z - 1; candZ >= minZ; candZ--) {
+        var candF = Math.pow(2, z - candZ);
+        var coversAll = true;
+        for (var pi = 0; pi < prepared.length; pi++) {
+          var pit = prepared[pi];
+          var pt = tiles[urlFn(candZ, Math.floor(pit.wx / candF), Math.floor(pit.ty / candF))];
+          if (!(pt && pt.ok && pt.img)) { coversAll = false; break; }
+        }
+        if (coversAll) { uniformFallbackZ = candZ; break; }
+      }
+    }
+    if (allExactReady) {
+      for (var ei = 0; ei < prepared.length; ei++) {
+        var eit = prepared[ei];
+        ctx.drawImage(eit.img, eit.sx, eit.sy, eit.sw, eit.sh);
+      }
+    } else if (uniformFallbackZ !== null) {
+      var uf = Math.pow(2, z - uniformFallbackZ);
+      var nowU = Date.now();
+      for (var ui = 0; ui < prepared.length; ui++) {
+        var uit = prepared[ui];
+        var upt = tiles[urlFn(uniformFallbackZ, Math.floor(uit.wx / uf), Math.floor(uit.ty / uf))];
+        upt.usedAt = nowU;
+        var upimg = upt.img;
+        var uiw = upimg.naturalWidth || upimg.width || 256, uih = upimg.naturalHeight || upimg.height || 256;
+        ctx.drawImage(upimg, (uit.wx % uf) / uf * uiw, (uit.ty % uf) / uf * uih, uiw / uf, uih / uf, uit.sx, uit.sy, uit.sw, uit.sh);
+      }
+    } else {
+      for (var ri = 0; ri < prepared.length; ri++) {
+        var rit = prepared[ri];
+        if (rit.img) { ctx.drawImage(rit.img, rit.sx, rit.sy, rit.sw, rit.sh); continue; }
+        for (var up = 1; up <= 3; up++) {
+          if (z - up < minZ) break;
+          var f = Math.pow(2, up);
+          var purl = urlFn(z - up, Math.floor(rit.wx / f), Math.floor(rit.ty / f));
+          var pt2 = tiles[purl];
+          var pimg = pt2 && pt2.ok ? pt2.img : null;
+          if (pimg) {
+            pt2.usedAt = Date.now();
+            var piw = pimg.naturalWidth || pimg.width || 256, pih = pimg.naturalHeight || pimg.height || 256;
+            ctx.drawImage(pimg, (rit.wx % f) / f * piw, (rit.ty % f) / f * pih, piw / f, pih / f, rit.sx, rit.sy, rit.sw, rit.sh);
+            break;
+          }
+        }
+      }
+    }
+    ctx.restore();
+    return total ? 1 - missing / total : 1;
+  }
   var missing = 0, total = 0;
   for (var ci = 0; ci < cells.length; ci++) {
     var tx = cells[ci].tx, ty = cells[ci].ty;
@@ -643,8 +723,9 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
         if (pimg) {
           pt.usedAt = Date.now();
           if (kind === 'rain' && radarTileIsFallback(purl, pimg)) radarFallback = true;
-          var ox = (wx % f) / f * 256, oy = (ty % f) / f * 256;
-          ctx.drawImage(pimg, ox, oy, 256 / f, 256 / f, sx, sy, sw, sh);
+          var piw2 = pimg.naturalWidth || pimg.width || 256, pih2 = pimg.naturalHeight || pimg.height || 256;
+          var ox = (wx % f) / f * piw2, oy = (ty % f) / f * pih2;
+          ctx.drawImage(pimg, ox, oy, piw2 / f, pih2 / f, sx, sy, sw, sh);
           break;
         }
       }
@@ -710,14 +791,21 @@ function photoLoading(url) {
 }
 function drawPhotoLayer() {
   var minZ = 2, maxZ = 19, sc = scale(); /* Esri World Imagery serves native tiles through z19, so close zoom stays sharp */
+  var hosted = typeof hostedEdge === 'function' && hostedEdge();
+  /* FC-84: when FAA Sectional covers the map at full opacity (not Photo mode and not faded
+     out at extreme zoom), the satellite underlay is only for transparent voids and 15%
+     bleed-through; on the hosted edge keep it lightweight (<= 12 tiles, no redundant coarse
+     fetch) so Sectional + underlay never double-burst the apps.grok.bot rate limiter. */
+  var secUnderlayHosted = hosted && !!(S.layers & 32) && !S.photo && sectionalDetailFade() >= 0.99;
   /* Cap the photo tile DPR at 2x: a 3x iPhone otherwise asks for ~3-4x more tiles per view,
      which queued behind the download limit and left the lower rows as stretched fallbacks. */
   var photoDpr = Math.min(DPR, 2);
+  if (secUnderlayHosted) photoDpr = 1;
   var requestedZ = Math.ceil(Math.log(sc * photoDpr / 256) / Math.LN2 - 0.02);
   /* Use the full device DPR when the sharper zoom still fits a modest tile budget
      (about 45-50 NM on a 3x iPhone). Keep the 2x cap at close zoom, where the
      sharper level would request ~128-200 tiles and stall edge rows. */
-  if (DPR > photoDpr) {
+  if (!secUnderlayHosted && DPR > photoDpr) {
     var sharpRequestedZ = Math.ceil(Math.log(sc * DPR / 256) / Math.LN2 - 0.02);
     if (sharpRequestedZ > requestedZ) {
       var sharpZ = clamp(sharpRequestedZ, minZ, maxZ);
@@ -725,7 +813,7 @@ function drawPhotoLayer() {
       var sharpCx = mercX(view.lon) * sharpN, sharpCy = mercY(view.lat) * sharpN;
       var sharpCols = Math.floor(sharpCx + W / (2 * sharpSize)) - Math.floor(sharpCx - W / (2 * sharpSize)) + 1;
       var sharpRows = Math.floor(sharpCy + H / (2 * sharpSize)) - Math.floor(sharpCy - H / (2 * sharpSize)) + 1;
-      if (sharpCols * sharpRows <= 112) {
+      if (sharpCols * sharpRows <= 112 && (!hosted || sharpCols * sharpRows <= 32)) {
         photoDpr = DPR;
         requestedZ = sharpRequestedZ;
       }
@@ -736,17 +824,18 @@ function drawPhotoLayer() {
   var cx = mercX(view.lon) * n, cy = mercY(view.lat) * n;
   var x0 = Math.floor(cx - W / (2 * size)), x1 = Math.floor(cx + W / (2 * size));
   var y0 = Math.floor(cy - H / (2 * size)), y1 = Math.floor(cy + H / (2 * size));
-  /* FC-78: on the hosted edge, a wide view (100 NM and up) on a 3x phone can ask for
-     50-80 satellite tiles (exact plus coarse fallback) and trip the edge limiter, which
-     then blanks the satellite and delays the ADS-B rescan. Drop one zoom level while the
-     visible tile count is high so the whole view, fallback included, stays well under it. */
-  if (typeof hostedEdge === 'function' && hostedEdge() && S.range >= 1000 && z > minZ &&
-      (x1 - x0 + 1) * (y1 - y0 + 1) > 32) {
-    z -= 1;
-    n = Math.pow(2, z); size = sc / n;
-    cx = mercX(view.lon) * n; cy = mercY(view.lat) * n;
-    x0 = Math.floor(cx - W / (2 * size)); x1 = Math.floor(cx + W / (2 * size));
-    y0 = Math.floor(cy - H / (2 * size)); y1 = Math.floor(cy + H / (2 * size));
+  /* FC-78 / FC-84: on the hosted edge, keep satellite requests under the edge limiter at
+     every range (<= 12 tiles as Sectional underlay, <= 32 at 100+ NM, <= 48 in close Photo
+     mode) so panning/zooming on a 3x phone never trips HTTP 429 or delays ADS-B rescans. */
+  if (hosted) {
+    var photoBudget = secUnderlayHosted ? 12 : (S.range >= 1000 ? 32 : 48);
+    while (z > minZ && (x1 - x0 + 1) * (y1 - y0 + 1) > photoBudget) {
+      z -= 1;
+      n = Math.pow(2, z); size = sc / n;
+      cx = mercX(view.lon) * n; cy = mercY(view.lat) * n;
+      x0 = Math.floor(cx - W / (2 * size)); x1 = Math.floor(cx + W / (2 * size));
+      y0 = Math.floor(cy - H / (2 * size)); y1 = Math.floor(cy + H / (2 * size));
+    }
   }
   var coverage = { missing: 0, lower: 0, ready: 0, loading: false, lowerLoading: false, detailLimited: requestedZ > maxZ };
   var preview = pinch && pinch.changed;
@@ -779,7 +868,7 @@ function drawPhotoLayer() {
         if (loadedPhoto(pz, Math.floor(wx / pf), Math.floor(ty / pf), src)) { hasParent = true; break; }
       }
       if (!preview) {
-        if (!hasParent && z > minZ) {
+        if (!hasParent && z > minZ && !secUnderlayHosted) {
           var coarseZ = Math.max(minZ, z - 2);
           while (true) {
             var k = Math.pow(2, z - coarseZ);
@@ -884,6 +973,7 @@ function trafficCoverageNotice() {
   var pending = viewportAircraftRequest;
   if (pending && pending.ticket === pollGeneration && !mapGestureInProgress() &&
       haversineNm(view.lat, view.lon, pending.lat, pending.lon) <= pending.radius) return 'Updating aircraft here…';
+  if (forcedViewportScan && hostEdgeHeld(Date.now()) && !mapGestureInProgress()) return 'Updating aircraft here…';
   return confirmed ? 'Outside last ADS-B search: not scanned' : 'ADS-B coverage not confirmed';
 }
 function updateCoverageReadout() {
