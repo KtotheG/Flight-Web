@@ -19,6 +19,7 @@ sources used by the app so Safari never hits cross-origin (CORS) restrictions:
 """
 from collections import OrderedDict
 from contextvars import ContextVar
+import base64
 import gzip
 import hashlib
 import ipaddress
@@ -3293,8 +3294,15 @@ def _tile_cascade(chain, ttl):
 
 
 PHOTO_TILE_VERSION_QUERY = "v=esri1"
+SECTIONAL_TILE_VERSION_QUERY = "v=sec2"
+PHOTO_TILE_SOURCES = ("arcgis-world-imagery", "eox-s2cloudless", "gibs-blue-marble")
+SECTIONAL_MIN_ZOOM = 7
+SECTIONAL_NATIVE_MIN_ZOOM = 8
 BLUE_MARBLE_MAX_ZOOM = 8
 BLUE_MARBLE_CROP_MAX_ZOOM = 16  # deeper children would be a single parent pixel
+TRANSPARENT_1X1_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPgPAAEDAQAIicLsAAAAASUVORK5CYII="
+)
 
 
 def _crop_blue_marble(result, z, y, x):
@@ -3323,19 +3331,29 @@ def _crop_blue_marble(result, z, y, x):
     return 200, "image/jpeg", out.getvalue()
 
 
-def _photo_tile_cascade(z, y, x):
+def _photo_tile_cascade_with_source(z, y, x, preferred_source=None):
     chain = tile_sources.eox_chain(z, y, x)
     if z > BLUE_MARBLE_CROP_MAX_ZOOM:
         chain = [item for item in chain if item[0] != "gibs-blue-marble"]
+    if preferred_source in PHOTO_TILE_SOURCES:
+        names = [item[0] for item in chain]
+        if preferred_source in names:
+            chain = chain[names.index(preferred_source):]
+        else:
+            raise Bad("upstream unavailable", 502, "preferred photo tile source unavailable at zoom")
 
     token = _tile_budget()
     try:
-        return _photo_tile_cascade_legs(z, y, x, chain)
+        return _photo_tile_cascade_legs(z, y, x, chain, return_source=True)
     finally:
         _request_deadline.reset(token)
 
 
-def _photo_tile_cascade_legs(z, y, x, chain):
+def _photo_tile_cascade(z, y, x):
+    return _photo_tile_cascade_with_source(z, y, x)[:3]
+
+
+def _photo_tile_cascade_legs(z, y, x, chain, return_source=False):
     def fetch_one(url):
         with _leg_deadline(TILE_LEG_TIMEOUT):
             return _fetch_validated(url, _tile_payload, ttl=86400)
@@ -3351,6 +3369,8 @@ def _photo_tile_cascade_legs(z, y, x, chain):
             last = exc
             continue
         if result and result[0] in (200, 204):
+            if return_source:
+                return tuple(result) + ({"tile_source": name},)
             return result
         last = result
     if isinstance(last, Exception):
@@ -3358,7 +3378,127 @@ def _photo_tile_cascade_legs(z, y, x, chain):
     raise Bad("upstream unavailable", 502, "all photo tile sources unavailable")
 
 
-def tile_route(path):
+def _sectional_transparent_voids(body):
+    """Turn opaque near-white (#FDFDFD) border voids in FAA VFR Sectional JPEGs into
+    true PNG alpha transparency so the satellite underlay shows cleanly with no milky veil."""
+    from collections import deque
+    import io
+    import numpy as np
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(body)) as im:
+            arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    except Exception:
+        return (200, "image/jpeg", body)
+    h, w, _ = arr.shape
+    cmin = arr.min(axis=2)
+    cmax = arr.max(axis=2)
+    is_white = (cmin >= 244) & ((cmax - cmin) <= 12)
+    if float(is_white.mean()) >= 0.995:
+        return (200, "image/png", TRANSPARENT_1X1_PNG)
+    border_white = (
+        int(is_white[0, :].sum()) + int(is_white[-1, :].sum())
+        + int(is_white[:, 0].sum()) + int(is_white[:, -1].sum())
+    )
+    if border_white < 16:
+        return (200, "image/jpeg", body)
+    iw = is_white.tolist()
+    vis = [[False] * w for _ in range(h)]
+    q = deque()
+    for cx in range(w):
+        if iw[0][cx] and not vis[0][cx]:
+            vis[0][cx] = True; q.append((0, cx))
+        if iw[h - 1][cx] and not vis[h - 1][cx]:
+            vis[h - 1][cx] = True; q.append((h - 1, cx))
+    for cy in range(1, h - 1):
+        if iw[cy][0] and not vis[cy][0]:
+            vis[cy][0] = True; q.append((cy, 0))
+        if iw[cy][w - 1] and not vis[cy][w - 1]:
+            vis[cy][w - 1] = True; q.append((cy, w - 1))
+    void_count = 0
+    while q:
+        cy, cx = q.popleft()
+        void_count += 1
+        if cy > 0 and iw[cy - 1][cx] and not vis[cy - 1][cx]:
+            vis[cy - 1][cx] = True; q.append((cy - 1, cx))
+        if cy + 1 < h and iw[cy + 1][cx] and not vis[cy + 1][cx]:
+            vis[cy + 1][cx] = True; q.append((cy + 1, cx))
+        if cx > 0 and iw[cy][cx - 1] and not vis[cy][cx - 1]:
+            vis[cy][cx - 1] = True; q.append((cy, cx - 1))
+        if cx + 1 < w and iw[cy][cx + 1] and not vis[cy][cx + 1]:
+            vis[cy][cx + 1] = True; q.append((cy, cx + 1))
+    if void_count < 512:
+        return (200, "image/jpeg", body)
+    void_mask = np.asarray(vis, dtype=np.bool_)
+    alpha = np.where(void_mask, 0, 255).astype(np.uint8)
+    adj = np.zeros_like(void_mask)
+    adj[1:, :] |= void_mask[:-1, :]
+    adj[:-1, :] |= void_mask[1:, :]
+    adj[:, 1:] |= void_mask[:, :-1]
+    adj[:, :-1] |= void_mask[:, 1:]
+    feather = adj & (~void_mask) & (cmin >= 200) & ((cmax - cmin) <= 25)
+    alpha[feather] = 96
+    rgba = np.dstack((arr, alpha))
+    out = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(out, format="PNG", compress_level=1)
+    return (200, "image/png", out.getvalue())
+
+
+def _sectional_tile(tmpl, z, y, x):
+    """Serve FAA VFR Sectional tile with transparent voids; composite z=7 from 2x2 z=8 children."""
+    cache_key = "sectional:v2:%d:%d:%d" % (z, y, x)
+    now = time.monotonic()
+    cached = _cache_get("sectional", cache_key, now)
+    if cached is not None:
+        return cached
+    if z >= SECTIONAL_NATIVE_MIN_ZOOM:
+        raw = _fetch_validated(tmpl % (z, y, x), _tile_payload, ttl=86400)
+        res = _sectional_transparent_voids(raw[2]) if raw[0] == 200 and raw[1] == "image/jpeg" else raw
+        _cache_put("sectional", cache_key, time.monotonic() + 86400, res)
+        return res
+    if z == SECTIONAL_MIN_ZOOM:
+        import io
+        from PIL import Image
+        coords = [(2 * y + dy, 2 * x + dx, dx, dy) for dy in (0, 1) for dx in (0, 1)]
+        children = []
+        any_visible = False
+        for cy, cx, dx, dy in coords:
+            child = _sectional_tile(tmpl, SECTIONAL_NATIVE_MIN_ZOOM, cy, cx)
+            children.append((dx, dy, child))
+            if child and child[0] == 200 and child[2] != TRANSPARENT_1X1_PNG:
+                any_visible = True
+        if not any_visible:
+            res = (200, "image/png", TRANSPARENT_1X1_PNG)
+            _cache_put("sectional", cache_key, time.monotonic() + 86400, res)
+            return res
+        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        for dx, dy, child in children:
+            if not child or child[0] != 200 or child[2] == TRANSPARENT_1X1_PNG:
+                continue
+            try:
+                with Image.open(io.BytesIO(child[2])) as cim:
+                    canvas.paste(cim.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS), (dx * 256, dy * 256))
+            except Exception:
+                continue
+        out = io.BytesIO()
+        canvas.resize((256, 256), Image.Resampling.LANCZOS).save(out, format="PNG", compress_level=1)
+        res = (200, "image/png", out.getvalue())
+        _cache_put("sectional", cache_key, time.monotonic() + 86400, res)
+        return res
+    raise Bad("tile out of range")
+
+
+def _parse_photo_tile_query(query):
+    """Allow ?v=esri1 and optional &src=<valid_photo_source> on /tiles/eox/."""
+    if not query or query == PHOTO_TILE_VERSION_QUERY:
+        return None
+    for src in PHOTO_TILE_SOURCES:
+        if query == PHOTO_TILE_VERSION_QUERY + "&src=" + src:
+            return src
+    raise Bad("unexpected parameter")
+
+
+def tile_route(path, query=""):
     m = RAIN_RE.match(path)
     if m:
         z, x, y = (int(v) for v in m.groups())
@@ -3376,11 +3516,16 @@ def tile_route(path):
         if z > maxz or a >= 2 ** z or b >= 2 ** z:
             raise Bad("tile out of range")
         if "/tiles/eox/" in rx.pattern:
-            return _photo_tile_cascade(z, a, b)
+            preferred = _parse_photo_tile_query(query)
+            return _photo_tile_cascade_with_source(z, a, b, preferred_source=preferred)
         if "/tiles/lights/" in rx.pattern:
             chain = tile_sources.lights_chain(z, a, b)
             chain[0] = (chain[0][0], tmpl % (z, a, b))
             return _tile_cascade(chain, 86400)
+        if "/tiles/sectional/" in rx.pattern:
+            if z < SECTIONAL_MIN_ZOOM:
+                raise Bad("tile out of range")
+            return _sectional_tile(tmpl, z, a, b)
         return _fetch_validated(tmpl % (z, a, b), _tile_payload, ttl=86400)
     raise Bad("unknown tile", 404)
 
@@ -3416,7 +3561,7 @@ class Handler(SimpleHTTPRequestHandler):
         status = int(code) if isinstance(code, int) else 0
         _log(f"route={route} status={status}")
 
-    def _send(self, status, ctype, body, cache="no-store", retry_after=None, source=None, precip_tile=None, cloud_tile=None, radar_fallback=None):
+    def _send(self, status, ctype, body, cache="no-store", retry_after=None, source=None, precip_tile=None, cloud_tile=None, radar_fallback=None, tile_source=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -3440,6 +3585,9 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("X-Cloud-Coverage", coverage)
             self.send_header("X-Cloud-Present", "1" if present else "0")
             self.send_header("Access-Control-Expose-Headers", "X-Cloud-Coverage, X-Cloud-Present")
+        if status == 200 and tile_source is not None:
+            self.send_header("X-Tile-Source", tile_source)
+            self.send_header("Access-Control-Expose-Headers", "X-Tile-Source")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -3530,8 +3678,14 @@ class Handler(SimpleHTTPRequestHandler):
             if path.startswith("/tiles/"):
                 # Photo tiles accept only the imagery cache-bust marker (?v=esri1) so browsers
                 # holding the previous 1 h EOX-primary tile refetch the Esri-primary imagery.
-                if parts.query and not (path.startswith("/tiles/eox/") and parts.query == PHOTO_TILE_VERSION_QUERY):
-                    raise Bad("unexpected parameter")
+                if parts.query:
+                    if path.startswith("/tiles/eox/"):
+                        _parse_photo_tile_query(parts.query)
+                    elif path.startswith("/tiles/sectional/"):
+                        if parts.query != SECTIONAL_TILE_VERSION_QUERY:
+                            raise Bad("unexpected parameter")
+                    else:
+                        raise Bad("unexpected parameter")
                 if group == "precip":
                     match = PRECIP_RE.fullmatch(path)
                     if not match:
@@ -3564,13 +3718,19 @@ class Handler(SimpleHTTPRequestHandler):
                     if raster is None:
                         raise Bad("cloud frame unavailable", 404)
                     return self._send(200, "image/png", raster[0], cloud_tile=raster)
-                routed = tile_route(path)
+                routed = tile_route(path, parts.query)
                 status, ctype, body = routed[:3]
                 extra = routed[3] if len(routed) > 3 else {}
                 if extra.get("radar_fallback"):
                     # Fallback radar is not the requested RainViewer frame: short browser cache.
                     return self._send(status, ctype, body, cache="public, max-age=%d" % RADAR_FALLBACK_TTL,
                                       radar_fallback=extra["radar_fallback"])
+                if extra.get("tile_source"):
+                    tsrc = extra["tile_source"]
+                    ttl = 3600
+                    return self._send(status, ctype, body,
+                                      cache=("public, max-age=%d" % ttl) if status == 200 else "no-store",
+                                      tile_source=tsrc)
                 return self._send(status, ctype, body, cache="public, max-age=3600" if status == 200 else "no-store")
         except Bad as e:
             return self._fail(e)

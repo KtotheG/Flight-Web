@@ -315,7 +315,15 @@ function noteHostRateLimit(r) {
   hostEdgeHoldUntil = Math.max(hostEdgeHoldUntil, Date.now() + clamp(wait, 1000, 30000) + 500);
 }
 function hostEdgeHeld(now) { return now < hostEdgeHoldUntil; }
-var tileInFlight = 0, photoTileInFlight = 0, tileDecodedBytes = 0;
+var tileInFlight = 0, photoTileInFlight = 0, secTileInFlight = 0, tileDecodedBytes = 0;
+var PHOTO_PRIMARY_SOURCE = 'arcgis-world-imagery';
+var photoSource = PHOTO_PRIMARY_SOURCE, photoSourceFallbackAt = 0, PHOTO_SOURCE_RETRY_MS = 300000;
+function activePhotoSource() {
+  if (photoSource !== PHOTO_PRIMARY_SOURCE && photoSourceFallbackAt && Date.now() - photoSourceFallbackAt > PHOTO_SOURCE_RETRY_MS) {
+    photoSource = PHOTO_PRIMARY_SOURCE; photoSourceFallbackAt = 0;
+  }
+  return photoSource;
+}
 var TILE_LIMIT = 24, TILE_TIMEOUT_MS = 8000, TILE_DECODED_LIMIT = 64 * 1024 * 1024;
 function tile(url) {
   var now = Date.now(), t = tiles[url];
@@ -336,7 +344,9 @@ function tile(url) {
      Count satellite tiles separately so radar/other tiles already in flight cannot starve them,
      while the shared TILE_LIMIT still bounds the total. */
   var hostedPhoto = typeof hostedEdge === 'function' && hostedEdge() && url.indexOf('/tiles/eox/') !== -1;
+  var hostedSec = typeof hostedEdge === 'function' && hostedEdge() && url.indexOf('/tiles/sectional/') !== -1;
   if (hostedPhoto && photoTileInFlight >= Math.min(TILE_LIMIT, 6)) return null;
+  if (hostedSec && secTileInFlight >= Math.min(TILE_LIMIT, 6)) return null;
   if (tileInFlight >= limit || (typeof hostEdgeHeld === 'function' && hostEdgeHeld(now))) return null;
   t = t || (tiles[url] = { tries: 0, usedAt: now });
   var img = new Image();
@@ -344,6 +354,7 @@ function tile(url) {
   t.radarFallback = false; t.objectUrl = null;
   tileInFlight++;
   if (hostedPhoto) photoTileInFlight++;
+  if (hostedSec) secTileInFlight++;
   img.crossOrigin = 'anonymous';
   function finish(loaded, timedOut) {
     if (!t.loading || t.img !== img) return;
@@ -351,6 +362,7 @@ function tile(url) {
     img.onload = img.onerror = null;
     tileInFlight--;
     if (hostedPhoto) photoTileInFlight = Math.max(0, photoTileInFlight - 1);
+    if (hostedSec) secTileInFlight = Math.max(0, secTileInFlight - 1);
     t.loading = false;
     var bytes = img.naturalWidth * img.naturalHeight * 4;
     if (loaded && Number.isFinite(bytes) && bytes > 0 && bytes <= TILE_DECODED_LIMIT) {
@@ -378,6 +390,7 @@ function tile(url) {
   img.onload = function () { finish(true, false); };
   img.onerror = function () { finish(false, false); };
   if (radarTileUrl(url) && radarHeaderFetchSupported()) loadRadarTileViaFetch(url, t, img, finish);
+  else if (url.indexOf('/tiles/eox/') !== -1 && photoTileFetchSupported()) loadPhotoTileViaFetch(url, t, img, finish);
   else if (typeof hostedEdge === 'function' && hostedEdge() && photoTileFetchSupported()) loadPhotoTileViaFetch(url, t, img, finish);
   else img.src = url;
   return null;
@@ -401,6 +414,16 @@ function loadPhotoTileViaFetch(url, t, img, finish) {
     if (!current()) return null;
     if (r && r.status === 429) noteHostRateLimit(r);
     if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status));
+    if (url.indexOf('/tiles/eox/') !== -1 && r.headers && typeof r.headers.get === 'function') {
+      var tileSrc = r.headers.get('X-Tile-Source');
+      if (tileSrc) {
+        t.tileSource = tileSrc;
+        if (tileSrc !== photoSource) {
+          photoSource = tileSrc;
+          photoSourceFallbackAt = tileSrc === PHOTO_PRIMARY_SOURCE ? 0 : Date.now();
+        }
+      }
+    }
     return r.blob().then(function (blob) {
       if (!current()) return;
       if (!blob || !blob.size) throw new Error('Empty photo tile');
@@ -515,6 +538,7 @@ function releaseAbandonedTiles() {
     t.loading = false;
     tileInFlight = Math.max(0, tileInFlight - 1);
     if (url.indexOf('/tiles/eox/') !== -1 && typeof hostedEdge === 'function' && hostedEdge()) photoTileInFlight = Math.max(0, photoTileInFlight - 1);
+    if (url.indexOf('/tiles/sectional/') !== -1 && typeof hostedEdge === 'function' && hostedEdge()) secTileInFlight = Math.max(0, secTileInFlight - 1);
     if (img) { img.onload = img.onerror = null; if (img.removeAttribute) img.removeAttribute('src'); }
     if (t.abort) { try { t.abort.abort(); } catch (e) { /* ignore */ } }
     t.abort = null;
@@ -552,11 +576,35 @@ function tileOverzoom(z) { return Math.pow(2, idealTileZoom() - z); }
 /* Draw a slippy tile layer covering the screen. urlFn(z, x, y). */
 function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
   var sc = scale();
-  var z = tileZoomFor(minZ, maxZ);
+  var z;
+  if (kind === 'sec') {
+    var secDpr = Math.min(DPR, 2);
+    z = clamp(Math.ceil(Math.log(sc * secDpr / 256) / Math.LN2 - 0.02), minZ, maxZ);
+    if (DPR > secDpr) {
+      var sharpSecZ = clamp(Math.ceil(Math.log(sc * DPR / 256) / Math.LN2 - 0.02), minZ, maxZ);
+      if (sharpSecZ > z) {
+        var sharpSecN = Math.pow(2, sharpSecZ), sharpSecSize = sc / sharpSecN;
+        var sharpSecCx = mercX(view.lon) * sharpSecN, sharpSecCy = mercY(view.lat) * sharpSecN;
+        var sharpSecCols = Math.floor(sharpSecCx + W / (2 * sharpSecSize)) - Math.floor(sharpSecCx - W / (2 * sharpSecSize)) + 1;
+        var sharpSecRows = Math.floor(sharpSecCy + H / (2 * sharpSecSize)) - Math.floor(sharpSecCy - H / (2 * sharpSecSize)) + 1;
+        if (sharpSecCols * sharpSecRows <= 112) z = sharpSecZ;
+      }
+    }
+  } else {
+    z = tileZoomFor(minZ, maxZ);
+  }
   var n = Math.pow(2, z), size = sc / n; /* CSS px per tile */
   var cx = mercX(view.lon) * n, cy = mercY(view.lat) * n;
   var x0 = Math.floor(cx - (W / 2) / size), x1 = Math.floor(cx + (W / 2) / size);
   var y0 = Math.max(0, Math.floor(cy - (H / 2) / size)), y1 = Math.min(n - 1, Math.floor(cy + (H / 2) / size));
+  if (kind === 'sec' && typeof hostedEdge === 'function' && hostedEdge() && S.range >= 1000 && z > minZ &&
+      (x1 - x0 + 1) * (y1 - y0 + 1) > 32) {
+    z -= 1;
+    n = Math.pow(2, z); size = sc / n;
+    cx = mercX(view.lon) * n; cy = mercY(view.lat) * n;
+    x0 = Math.floor(cx - (W / 2) / size); x1 = Math.floor(cx + (W / 2) / size);
+    y0 = Math.max(0, Math.floor(cy - (H / 2) / size)); y1 = Math.min(n - 1, Math.floor(cy + (H / 2) / size));
+  }
   ctx.save();
   ctx.globalAlpha = alpha;
   if (filter) ctx.filter = filter;
@@ -564,28 +612,40 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
      snap tile edges to device pixels and no longer overdraw by 0.6 px, so
      neighbouring tiles meet without darker/lighter seam lines. */
   var snap = function (v) { return Math.round(v * DPR) / DPR; };
-  var missing = 0, total = 0;
+  var cells = [];
   for (var ty = y0; ty <= y1; ty++) {
     for (var tx = x0; tx <= x1; tx++) {
-      var wx = ((tx % n) + n) % n;
-      total++;
-      var img = tile(urlFn(z, wx, ty));
-      if (img && kind === 'rain' && radarTileIsFallback(urlFn(z, wx, ty), img)) radarFallback = true;
-      var sx0 = W / 2 + (tx - cx) * size, sy0 = H / 2 + (ty - cy) * size;
-      var sx = snap(sx0), sy = snap(sy0), sw = snap(sx0 + size) - sx, sh = snap(sy0 + size) - sy;
-      if (img) ctx.drawImage(img, sx, sy, sw, sh);
-      else {
-        missing++;
-        /* fall back to a parent tile so panning never shows blank holes */
-        for (var up = 1; up <= 3; up++) {
-          var pn = Math.pow(2, z - up); if (z - up < 1) break;
-          var pimg = tile(urlFn(z - up, Math.floor(wx / Math.pow(2, up)), Math.floor(ty / Math.pow(2, up))));
-          if (pimg) {
-            if (kind === 'rain' && radarTileIsFallback(urlFn(z - up, Math.floor(wx / Math.pow(2, up)), Math.floor(ty / Math.pow(2, up))), pimg)) radarFallback = true;
-            var f = Math.pow(2, up), ox = (wx % f) / f * 256, oy = (ty % f) / f * 256;
-            ctx.drawImage(pimg, ox, oy, 256 / f, 256 / f, sx, sy, sw, sh);
-            break;
-          }
+      cells.push({ tx: tx, ty: ty, d: Math.pow(tx + 0.5 - cx, 2) + Math.pow(ty + 0.5 - cy, 2) });
+    }
+  }
+  if (kind === 'sec') cells.sort(function (a, b) { return a.d - b.d; });
+  var missing = 0, total = 0;
+  for (var ci = 0; ci < cells.length; ci++) {
+    var tx = cells[ci].tx, ty = cells[ci].ty;
+    var wx = ((tx % n) + n) % n;
+    total++;
+    var u = urlFn(z, wx, ty);
+    var img = tile(u);
+    if (img && kind === 'rain' && radarTileIsFallback(u, img)) radarFallback = true;
+    var sx0 = W / 2 + (tx - cx) * size, sy0 = H / 2 + (ty - cy) * size;
+    var sx = snap(sx0), sy = snap(sy0), sw = snap(sx0 + size) - sx, sh = snap(sy0 + size) - sy;
+    if (img) ctx.drawImage(img, sx, sy, sw, sh);
+    else {
+      missing++;
+      /* Fall back only to an already-cached parent within [minZ, z-1]; never fire extra HTTP
+         requests for lower zooms (especially z < minZ which are guaranteed 404s on Sectional). */
+      for (var up = 1; up <= 3; up++) {
+        if (z - up < minZ) break;
+        var f = Math.pow(2, up);
+        var purl = urlFn(z - up, Math.floor(wx / f), Math.floor(ty / f));
+        var pt = tiles[purl];
+        var pimg = pt && pt.ok ? pt.img : null;
+        if (pimg) {
+          pt.usedAt = Date.now();
+          if (kind === 'rain' && radarTileIsFallback(purl, pimg)) radarFallback = true;
+          var ox = (wx % f) / f * 256, oy = (ty % f) / f * 256;
+          ctx.drawImage(pimg, ox, oy, 256 / f, 256 / f, sx, sy, sw, sh);
+          break;
         }
       }
     }
@@ -598,10 +658,16 @@ function drawTileLayer(kind, urlFn, minZ, maxZ, alpha, filter) {
  * snapshot. Loaded ancestors cover a child through their exact source crop;
  * loaded descendants cover only their own quadrants. */
 /* ?v=esri1: cache-bust so devices holding the old 1 h EOX-primary photo tiles load Esri World Imagery now. */
-function eoxTileUrl(z, x, y) { return API + '/tiles/eox/' + z + '/' + y + '/' + x + '.jpg?v=esri1'; }
-function loadedPhoto(z, x, y) {
-  var t = tiles[eoxTileUrl(z, x, y)];
+function eoxTileUrl(z, x, y, src) {
+  var s = src || activePhotoSource();
+  var base = API + '/tiles/eox/' + z + '/' + y + '/' + x + '.jpg?v=esri1';
+  return s && s !== PHOTO_PRIMARY_SOURCE ? base + '&src=' + encodeURIComponent(s) : base;
+}
+function loadedPhoto(z, x, y, src) {
+  var s = src || activePhotoSource();
+  var t = tiles[eoxTileUrl(z, x, y, s)];
   if (!t || !t.ok) return null;
+  if (t.tileSource && t.tileSource !== s) return null;
   t.usedAt = Date.now();
   return t.img;
 }
@@ -695,28 +761,29 @@ function drawPhotoLayer() {
     }
   }
   visible.sort(function (a, b) { return a.d - b.d; });
+  var src = activePhotoSource();
+  var inRange = [], allExactReady = true, anyExactFailed = false;
   for (var vi = 0; vi < visible.length; vi++) {
-    {
-      var cell = visible[vi], tx = cell.tx, ty = cell.ty, sx = cell.sx, sy = cell.sy, rect = cell.rect;
-      if (ty < 0 || ty >= n) { coverage.missing += rect.area; continue; }
-      var wx = ((tx % n) + n) % n;
-      var exact = loadedPhoto(z, wx, ty);
-      if (exact) { drawPhotoImage(exact, rect); coverage.ready += rect.area; continue; }
-      var parent = null, factor = 1;
+    var cell = visible[vi], tx = cell.tx, ty = cell.ty, rect = cell.rect;
+    if (ty < 0 || ty >= n) { coverage.missing += rect.area; continue; }
+    var wx = ((tx % n) + n) % n;
+    var exact = loadedPhoto(z, wx, ty, src);
+    var exactUrl = eoxTileUrl(z, wx, ty, src);
+    var coarseUrl = null;
+    if (!exact) {
+      allExactReady = false;
+      if (tiles[exactUrl] && tiles[exactUrl].failed && !photoLoading(exactUrl)) anyExactFailed = true;
+      var hasParent = false, pf = 1;
       for (var pz = z - 1; pz >= minZ; pz--) {
-        factor *= 2;
-        parent = loadedPhoto(pz, Math.floor(wx / factor), Math.floor(ty / factor));
-        if (parent) break;
+        pf *= 2;
+        if (loadedPhoto(pz, Math.floor(wx / pf), Math.floor(ty / pf), src)) { hasParent = true; break; }
       }
-      var exactUrl = eoxTileUrl(z, wx, ty), coarseUrl = null;
       if (!preview) {
-        // One shared fallback request per cell; if that level failed, try
-        // farther ancestors on following frames until the documented minimum.
-        if (!parent && z > minZ) {
+        if (!hasParent && z > minZ) {
           var coarseZ = Math.max(minZ, z - 2);
           while (true) {
             var k = Math.pow(2, z - coarseZ);
-            coarseUrl = eoxTileUrl(coarseZ, Math.floor(wx / k), Math.floor(ty / k));
+            coarseUrl = eoxTileUrl(coarseZ, Math.floor(wx / k), Math.floor(ty / k), src);
             if (coarseZ <= minZ || !tiles[coarseUrl] || !tiles[coarseUrl].failed) break;
             coarseZ--;
           }
@@ -724,24 +791,72 @@ function drawPhotoLayer() {
         }
         tile(exactUrl);
       }
-      if (parent) {
-        var iw = parent.naturalWidth || parent.width, ih = parent.naturalHeight || parent.height;
-        if (iw > 0 && ih > 0) {
-          drawPhotoImage(parent, rect, { x: (wx % factor) * iw / factor, y: (ty % factor) * ih / factor,
-            w: iw / factor, h: ih / factor });
-          coverage.lower += rect.area;
-          /* Lower detail is only a real fallback once the exact tile stopped trying (failed);
-             while it is downloading or queued, the stretched parent is just a placeholder. */
-          if (photoLoading(exactUrl)) coverage.lowerLoading = true;
-          continue;
+    }
+    inRange.push({ cell: cell, wx: wx, ty: ty, exact: exact, exactUrl: exactUrl, coarseUrl: coarseUrl });
+  }
+  var uniformFallbackZ = null;
+  if (!allExactReady && inRange.length > 0) {
+    for (var candZ = z - 1; candZ >= minZ; candZ--) {
+      var candFactor = Math.pow(2, z - candZ);
+      var coversAll = true;
+      for (var ci = 0; ci < inRange.length; ci++) {
+        var it = inRange[ci];
+        if (!loadedPhoto(candZ, Math.floor(it.wx / candFactor), Math.floor(it.ty / candFactor), src)) {
+          coversAll = false; break;
         }
       }
-      var missingBefore = coverage.missing;
-      if (z === maxZ) coverage.missing += rect.area;
-      else drawCachedPhotoChildren(z, wx, ty, sx, sy, size, Math.min(maxZ, z + 2), coverage);
-      if (coverage.missing > missingBefore && (photoLoading(exactUrl) || (coarseUrl && photoLoading(coarseUrl)))) {
-        coverage.loading = true;
+      if (coversAll) { uniformFallbackZ = candZ; break; }
+    }
+  }
+  if (allExactReady) {
+    for (var i = 0; i < inRange.length; i++) {
+      drawPhotoImage(inRange[i].exact, inRange[i].cell.rect);
+      coverage.ready += inRange[i].cell.rect.area;
+    }
+    return coverage;
+  }
+  if (uniformFallbackZ !== null) {
+    var uf = Math.pow(2, z - uniformFallbackZ);
+    for (var ui = 0; ui < inRange.length; ui++) {
+      var uit = inRange[ui], urect = uit.cell.rect;
+      var pimg = loadedPhoto(uniformFallbackZ, Math.floor(uit.wx / uf), Math.floor(uit.ty / uf), src);
+      var iw = pimg.naturalWidth || pimg.width, ih = pimg.naturalHeight || pimg.height;
+      if (iw > 0 && ih > 0) {
+        drawPhotoImage(pimg, urect, { x: (uit.wx % uf) * iw / uf, y: (uit.ty % uf) * ih / uf,
+          w: iw / uf, h: ih / uf });
+        coverage.lower += urect.area;
+        if (!uit.exact && photoLoading(uit.exactUrl)) coverage.lowerLoading = true;
+      } else {
+        coverage.missing += urect.area;
       }
+    }
+    if (!anyExactFailed && coverage.lower > 0) coverage.lowerLoading = true;
+    return coverage;
+  }
+  for (var ri = 0; ri < inRange.length; ri++) {
+    var rit = inRange[ri], rrect = rit.cell.rect;
+    if (rit.exact) { drawPhotoImage(rit.exact, rrect); coverage.ready += rrect.area; continue; }
+    var parent = null, factor = 1;
+    for (var fpz = z - 1; fpz >= minZ; fpz--) {
+      factor *= 2;
+      parent = loadedPhoto(fpz, Math.floor(rit.wx / factor), Math.floor(rit.ty / factor), src);
+      if (parent) break;
+    }
+    if (parent) {
+      var piw = parent.naturalWidth || parent.width, pih = parent.naturalHeight || parent.height;
+      if (piw > 0 && pih > 0) {
+        drawPhotoImage(parent, rrect, { x: (rit.wx % factor) * piw / factor, y: (rit.ty % factor) * pih / factor,
+          w: piw / factor, h: pih / factor });
+        coverage.lower += rrect.area;
+        if (photoLoading(rit.exactUrl)) coverage.lowerLoading = true;
+        continue;
+      }
+    }
+    var missingBefore = coverage.missing;
+    if (z === maxZ) coverage.missing += rrect.area;
+    else drawCachedPhotoChildren(z, rit.wx, rit.ty, rit.cell.sx, rit.cell.sy, size, Math.min(maxZ, z + 2), coverage);
+    if (coverage.missing > missingBefore && (photoLoading(rit.exactUrl) || (rit.coarseUrl && photoLoading(rit.coarseUrl)))) {
+      coverage.loading = true;
     }
   }
   return coverage;
@@ -1800,7 +1915,7 @@ function drawSectional() {
       photoViewport.lower === 0 && photoViewport.ready > 0 && !photoViewport.detailLimited)) sectionalFade = 1;
   if (sectionalFade <= 0.01) return;
   ctx.save();
-  drawTileLayer('sec', function (z, x, y) { return API + '/tiles/sectional/' + z + '/' + y + '/' + x; }, 8, 12, (S.photo ? 0.72 : 0.85) * sectionalFade, null);
+  drawTileLayer('sec', function (z, x, y) { return API + '/tiles/sectional/' + z + '/' + y + '/' + x + '?v=sec2'; }, 7, 12, (S.photo ? 0.72 : 0.85) * sectionalFade, null);
   ctx.restore();
 }
 
