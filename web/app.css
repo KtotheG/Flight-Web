@@ -398,3 +398,8 @@ body.portrait #btm-range { margin-left: auto; }
 .airport-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .airport-link { display: inline-block; padding: 8px 10px; min-height: 20px; border: 1px solid var(--cyan); border-radius: 5px; color: var(--cyan); text-decoration: none; }
 #airport-close { min-height: 36px; min-width: 64px; }
+
+/* FC-82: the longer "kt (mph)" ground-speed line must fit the two landscape columns, so the short-landscape aircraft card may grow wider (the left controls are hidden while the card is open). */
+@media (orientation: landscape) and (max-height: 520px) {
+  body.landscape #detail-panel { width: min(480px, calc(100% - 190px - var(--sal) - var(--sar))); }
+}

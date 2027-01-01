@@ -2524,6 +2524,7 @@ function syncPanels() {
   show($('layers-panel'), controlsOpen && !overlayOpen());
   show($('toolbar'), controlsOpen);
   show($('btn-rain'), controlsOpen);
+  detailScrollSync();
 }
 function overlayOpen() {
   return !$('legend').classList.contains('hidden') || !$('find').classList.contains('hidden') || !$('settings').classList.contains('hidden');
@@ -2830,11 +2831,95 @@ function applyFlightTimes(cs, a, routeBlock) {
   return lines.join('\n');
 }
 
+/* FC-82: show mph beside every decoded speed in knots (knots stay first). */
+var KT_TO_MPH = 1.15078;
+function speedKtMph(kt) {
+  return Math.round(kt) + ' kt (' + Math.round(kt * KT_TO_MPH) + ' mph)';
+}
+function withMph(text) {
+  if (typeof text !== 'string' || !text) return text;
+  return text.replace(/(\d+(?:\.\d+)?)\s*kt\b(?!\s*\()/g, function (m, n) {
+    return n + ' kt (' + Math.round(parseFloat(n) * KT_TO_MPH) + ' mph)';
+  });
+}
+
+/* FC-82: keep the aircraft detail pane scroll position across refreshes. While a
+   followed aircraft moves, its route position key changes and the route block is
+   hidden until the new lookup returns; the pane shrinks and the browser clamps
+   scrollTop to 0, so the pane jumped back to the top when the route came back.
+   The user's scroll offsets are remembered from scroll events (clamps caused by
+   shrinking content are ignored) and restored after every render / panel sync.
+   They reset only when a different aircraft is selected or the panel is newly opened. */
+var detailScroll = { hex: '', open: false, lock: false, pos: { panel: 0, body: 0, sheet: 0 } };
+function detailScrollEls() {
+  return { panel: $('detail-panel'), body: $('detail-body'), sheet: $('sheet') };
+}
+function detailScrollMax(el) { return el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0; }
+function detailScrollRemember(ev) {
+  var p = $('detail-panel');
+  if (detailScroll.lock || !p || p.classList.contains('hidden') || !selected) return;
+  var els = detailScrollEls(), key = null, el = ev && ev.currentTarget;
+  for (var k in els) if (els[k] && els[k] === el) key = k;
+  if (!key) return;
+  var top = Math.max(0, el.scrollTop), remembered = detailScroll.pos[key], max = detailScrollMax(el);
+  /* A shrink clamp parks the element at its new bottom, which is above the remembered
+     offset and below what the content could previously hold. A user scrolling up ends
+     above that bottom (or the content can still hold the remembered offset). */
+  var clamped = top < remembered - 1 && max < remembered - 1 && top >= max - 1;
+  if (!clamped) detailScroll.pos[key] = top;
+  detailScroll.hex = selected;
+}
+function detailScrollRestore() {
+  var p = $('detail-panel');
+  if (!p || p.classList.contains('hidden') || !selected || detailScroll.hex !== selected) return;
+  var els = detailScrollEls();
+  detailScroll.lock = true;
+  try {
+    for (var k in els) {
+      var el = els[k], want = detailScroll.pos[k];
+      if (el && want > 0 && Math.abs(el.scrollTop - want) > 0.5) el.scrollTop = want;
+    }
+  } finally { detailScroll.lock = false; }
+}
+function detailScrollReset() {
+  detailScroll.hex = selected || '';
+  var els = detailScrollEls();
+  detailScroll.lock = true;
+  try {
+    for (var k in els) { detailScroll.pos[k] = 0; if (els[k]) els[k].scrollTop = 0; }
+  } finally { detailScroll.lock = false; }
+}
+function detailScrollSync() {
+  var p = $('detail-panel');
+  var open = !!p && !!selected && !!aircraft[selected] && !p.classList.contains('hidden');
+  if (open && (!detailScroll.open || detailScroll.hex !== selected)) detailScrollReset();
+  else if (open) detailScrollRestore();
+  detailScroll.open = open;
+}
+(function () {
+  var els = detailScrollEls();
+  for (var k in els) if (els[k] && els[k].addEventListener) els[k].addEventListener('scroll', detailScrollRemember, { passive: true });
+  if (window.addEventListener) {
+    var later = function () { setTimeout(detailScrollRestore, 0); setTimeout(detailScrollRestore, 200); };
+    window.addEventListener('resize', later);
+    window.addEventListener('orientationchange', later);
+  }
+})();
+
 function renderDetail() {
+  var panelEl = $('detail-panel'), focusEl = document.activeElement;
+  var hadFocus = !!(focusEl && panelEl && panelEl.contains(focusEl));
+  renderDetailContent();
+  if (hadFocus && focusEl.isConnected !== false && document.activeElement !== focusEl && panelEl.contains(focusEl) &&
+      typeof focusEl.focus === 'function') {
+    try { focusEl.focus({ preventScroll: true }); } catch (e) { focusEl.focus(); }
+  }
+}
+function renderDetailContent() {
   var a = aircraft[selected];
   if (!a) return;
   var name = a.detailRestricted ? 'Identity withheld' : a.callsign || a.hex.toUpperCase();
-  $('detail-title').textContent = 'AIRCRAFT  /  ' + name;
+  if ($('detail-title').textContent !== 'AIRCRAFT  /  ' + name) $('detail-title').textContent = 'AIRCRAFT  /  ' + name;
   var stale = liveAircraftStale(a, Date.now());
   var dist = haversineNm(home().lat, home().lon, a.lat, a.lon);
   var now = Date.now(), emg = currentEmergency(a, now);
@@ -2844,7 +2929,7 @@ function renderDetail() {
     'Position age ' + (a.seenAt === null ? 'Unknown' : Math.max(0, (Date.now() - a.seenAt) / 1000).toFixed(1) + ' s'),
     'Distance ' + dist.toFixed(1) + ' NM',
     'Altitude ' + altitudeDetail(a),
-    'Ground speed ' + (a.gs >= 0 ? Math.round(a.gs) + ' kt' : 'Unknown'),
+    'Ground speed ' + (a.gs >= 0 ? speedKtMph(a.gs) : 'Unknown'),
     'Track ' + (a.track !== null ? pad3(Math.round(a.track)) + ' deg' : 'Unknown'),
     a.lat.toFixed(4) + ', ' + a.lon.toFixed(4),
     'Squawk ' + (currentSquawk(a, now) || 'Unknown') + (emg ? '\nEmergency: ' + emg : '') + (a.mil ? '\nMilitary' : '')
@@ -2872,8 +2957,10 @@ function renderDetail() {
   var source = $('detail-source'), footer = info.join('\n');
   if (source.textContent !== footer) source.textContent = footer;
   show(source, !!footer);
-  $('btn-follow').textContent = following ? 'Stop following' : 'Follow';
+  var followLabel = following ? 'Stop following' : 'Follow';
+  if ($('btn-follow').textContent !== followLabel) $('btn-follow').textContent = followLabel;
   $('btn-follow').classList.toggle('on', following);
+  detailScrollRestore();
 }
 function pad3(n) { return (n < 10 ? '00' : n < 100 ? '0' : '') + n; }
 
@@ -2973,7 +3060,7 @@ function renderAirportInfo(code, info) {
   if (m.available) {
     var cat = airportSafeText(m.category).toUpperCase();
     if (/^(VFR|MVFR|IFR|LIFR)$/.test(cat)) airportAdd(sec, 'span', 'airport-cat cat-' + cat.toLowerCase(), cat);
-    airportRow(sec, 'Wind', m.wind);
+    airportRow(sec, 'Wind', withMph(airportSafeText(m.wind)));
     airportRow(sec, 'Visibility', m.visibility);
     var sky = airportSafeText(m.sky);
     if (sky && typeof m.ceiling_ft === 'number') sky += ' \u00b7 ceiling ' + m.ceiling_ft.toLocaleString('en-US') + ' ft';
@@ -2995,7 +3082,7 @@ function renderAirportInfo(code, info) {
   if (t.available) {
     if (Array.isArray(t.periods)) t.periods.forEach(function (line) {
       line = airportSafeText(line);
-      if (line) airportAdd(sec, 'div', 'airport-period', line);
+      if (line) airportAdd(sec, 'div', 'airport-period', withMph(line));
     });
     airportPre(sec, t.raw, 'airport-raw');
   } else {
